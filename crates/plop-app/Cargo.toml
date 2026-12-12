@@ -1,0 +1,10 @@
+[package]
+name = "plop-app"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+gpui = "=0.3.0"
+# runtime_shaders compiles Metal shaders when the app starts, so the Xcode
+# Metal toolchain component is not needed to build.
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders"] }

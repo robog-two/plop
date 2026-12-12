@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["crates/plop-app"]
+
+# Rust 1.98 stable lacks two std features that gpui 0.3.0 uses. The vendor
+# folders hold the published 0.3.0 source with small fixes:
+# gpui-macros: str::trim_prefix replaced by strip_prefix.
+# gpui: std::mem::DropGuard replaced by a small local DropGuard in src/app.rs.
+[patch.crates-io]
+gpui-macros = { path = "vendor/gpui-macros" }
+gpui = { path = "vendor/gpui" }
