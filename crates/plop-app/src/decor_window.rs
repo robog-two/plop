@@ -114,6 +114,7 @@ fn left_button_down() -> bool {
 fn attach_child(handle: NsWindow, parent: NsWindow) {
     unsafe {
         crate::platform::never_key(handle);
+        crate::platform::make_borderless(handle);
         let _: () = msg_send![handle, setLevel: NS_NORMAL_WINDOW_LEVEL];
         let _: () = msg_send![handle, setCollectionBehavior: NS_COLLECTION_FULL_SCREEN_AUXILIARY];
         let _: () = msg_send![handle, setHidesOnDeactivate: Bool::NO];
@@ -339,6 +340,18 @@ fn check(
             println!("decor level={level} can_become_key={} has_parent={} behavior={behavior} alpha={alpha}", can_key.as_bool(), parent_of == parent);
             println!("decor document={doc:?}");
             println!("decor handle={:?} expected={:?}", frame_of(handle), decor::handle_rect(&doc));
+
+            let facts = crate::platform::facts(handle);
+            let wanted = decor::handle_rect(&doc);
+            println!(
+                "decor style_mask={} borderless={} frame_matches={} content={:?} gpui_view={:?} fills={}",
+                facts.style_mask,
+                crate::platform::is_borderless(facts.style_mask),
+                facts.frame == wanted,
+                facts.content,
+                facts.gpui_view,
+                facts.content == (facts.frame.w, facts.frame.h) && facts.gpui_view == facts.content
+            );
 
             let start = doc;
             let drag = Drag { start, grab: Point::new(3.0, 2.0) };

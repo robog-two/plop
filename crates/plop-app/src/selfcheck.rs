@@ -35,6 +35,9 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
                             f.style_mask, platform::is_borderless(f.style_mask), f.content, f.gpui_view,
                             f.content == (f.frame.w, f.frame.h) && f.gpui_view == f.content
                         );
+                        let wanted = hub.read(cx).bubbles[i].frame;
+                        let near = (f.frame.x - wanted.x).abs() <= 1.0 && (f.frame.y - wanted.y).abs() <= 1.0 && f.frame.w == wanted.w && f.frame.h == wanted.h;
+                        println!("bubble {i} frame_matches_request {near} (asked {:?})", wanted);
                     }
                     None => println!("bubble {i} not open"),
                 }

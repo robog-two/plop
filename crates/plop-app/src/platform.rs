@@ -28,6 +28,7 @@ const NS_COLLECTION_FULL_SCREEN_AUXILIARY: usize = 1 << 8;
 const NS_TITLED: usize = 1;
 const NS_FULL_SIZE_CONTENT: usize = 1 << 15;
 
+const NS_NONACTIVATING_PANEL: usize = 1 << 7;
 const NS_DRAG_OPERATION_COPY: usize = 1;
 
 /// The NSWindow behind a GPUI window.
@@ -152,11 +153,45 @@ extern "C" fn can_become_key_or_main(this: &AnyObject, sel: Sel) -> Bool {
     original_for(this, sel).map_or(Bool::YES, |original| original(this, sel))
 }
 
+/// The implementations of `constrainFrameRect:toScreen:` that were replaced.
+static CONSTRAIN_ORIGINALS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+type ConstrainFn = extern "C" fn(&AnyObject, Sel, NSRect, *mut AnyObject) -> NSRect;
+
+/// AppKit moves a window that reaches above the menu bar back down, which
+/// would shift a card or the decoration away from where it was put. Windows
+/// tagged by `never_key` are left exactly where they are asked to be.
+extern "C" fn constrain_frame(this: &AnyObject, sel: Sel, frame: NSRect, screen: *mut AnyObject) -> NSRect {
+    if is_never_key(this as *const AnyObject as *mut AnyObject) {
+        return frame;
+    }
+    let originals = CONSTRAIN_ORIGINALS.lock().unwrap();
+    let mut class = Some(this.class());
+    while let Some(c) = class {
+        if let Some((_, imp)) = originals.iter().find(|(k, _)| *k == c as *const AnyClass as usize) {
+            let original = unsafe { std::mem::transmute::<usize, ConstrainFn>(*imp) };
+            drop(originals);
+            return original(this, sel, frame, screen);
+        }
+        class = c.superclass();
+    }
+    frame
+}
+
 fn install_key_overrides() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         for class_name in [c"GPUIPanel", c"GPUIWindow"] {
             let Some(class) = AnyClass::get(class_name) else { continue };
+            unsafe {
+                let sel = sel!(constrainFrameRect:toScreen:);
+                let method = class_getInstanceMethod(class, sel);
+                if !method.is_null() {
+                    let original = method_getImplementation(method) as usize;
+                    CONSTRAIN_ORIGINALS.lock().unwrap().push((class as *const AnyClass as usize, original));
+                    class_replaceMethod(class, sel, constrain_frame as ConstrainFn as *const c_void, method_getTypeEncoding(method));
+                }
+            }
             for sel in [sel!(canBecomeKeyWindow), sel!(canBecomeMainWindow)] {
                 unsafe {
                     let method = class_getInstanceMethod(class, sel);
@@ -177,12 +212,29 @@ fn install_key_overrides() {
     });
 }
 
+/// Takes the title bar, border and rounded corners off a GPUI pop up window.
+///
+/// GPUI opens every window with a title bar that is hidden, and macOS rounds
+/// and clips the corners of such a window, which cuts off the point of the
+/// decoration and the corners of a bubble's shadow. A window without a title
+/// bar is also left where it is put instead of being moved below the menu bar.
+/// The window stays a non activating panel. The frame is set again afterwards,
+/// so the content view still fills it.
+pub fn make_borderless(window: NsWindow) {
+    unsafe {
+        let frame: NSRect = msg_send![window, frame];
+        let _: () = msg_send![window, setStyleMask: NS_NONACTIVATING_PANEL];
+        let _: () = msg_send![window, setFrame: frame, display: Bool::YES, animate: Bool::NO];
+    }
+}
+
 /// Makes a pop up window into a bubble that belongs to `parent`: normal level,
 /// behind other apps whenever the parent is, no shadow, and never key or main,
 /// so a click cannot take the keyboard from the document.
 pub fn attach_bubble(bubble: NsWindow, parent: NsWindow) {
     unsafe {
         never_key(bubble);
+        make_borderless(bubble);
 
         let _: () = msg_send![bubble, setLevel: NS_NORMAL_WINDOW_LEVEL];
         let _: () = msg_send![bubble, setCollectionBehavior: NS_COLLECTION_FULL_SCREEN_AUXILIARY];
