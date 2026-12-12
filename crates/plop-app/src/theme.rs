@@ -15,9 +15,17 @@ pub struct Theme {
     pub card_border: Hsla,
     pub bubble: Hsla,
     pub bubble_border: Hsla,
+    /// A soft light spot on the glass.
+    pub glint: Hsla,
 }
 
 impl Theme {
+    /// A fill that lets a little of what is behind show through, or a solid
+    /// one when the user asked for less transparency.
+    pub fn glass(&self, color: Hsla, reduce_transparency: bool) -> Hsla {
+        Hsla { a: if reduce_transparency { 1.0 } else { 0.86 }, ..color }
+    }
+
     pub fn for_appearance(appearance: WindowAppearance) -> Theme {
         let dark = matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark);
         let h = |c: Rgba| -> Hsla { c.into() };
@@ -34,6 +42,7 @@ impl Theme {
                 card_border: h(rgb(0x4a4a4e)),
                 bubble: h(rgb(0x3a4a66)),
                 bubble_border: h(rgb(0x6a86b8)),
+                glint: h(rgba(0xffffff2e)),
             }
         } else {
             Theme {
@@ -48,6 +57,7 @@ impl Theme {
                 card_border: h(rgb(0xc8c8cc)),
                 bubble: h(rgb(0xcfe0fb)),
                 bubble_border: h(rgb(0x7ea6e8)),
+                glint: h(rgba(0xffffff99)),
             }
         }
     }

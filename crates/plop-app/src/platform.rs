@@ -218,6 +218,15 @@ pub fn try_make_key(window: NsWindow) {
     }
 }
 
+/// Whether the user turned on Reduce Transparency in Accessibility settings.
+pub fn reduce_transparency() -> bool {
+    unsafe {
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let reduce: Bool = msg_send![workspace, accessibilityDisplayShouldReduceTransparency];
+        reduce.as_bool()
+    }
+}
+
 pub fn is_active_app() -> bool {
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
