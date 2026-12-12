@@ -7,9 +7,13 @@
 
 pub mod db;
 pub mod import;
+pub mod search;
 pub mod split;
+pub mod worker;
 
 pub use import::{Extracted, ExtractedParagraph, Importer, MarkdownImporter, PlainTextImporter};
+pub use search::{Hit, Query, Searcher, MIN_SCORE};
+pub use worker::{Indexer, Progress};
 
 /// A short stable hash of text, as 16 hex digits (FNV-1a, 64 bit). Used for
 /// the keys of vectors and dismissals, so it must never change.
