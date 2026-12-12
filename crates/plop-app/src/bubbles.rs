@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, font, img, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity, FontWeight,
+    div, font, img, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity,
     RenderImage, Role, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
+use plop_app::lens;
 use plop_app::bubble_layout::{expanded, place, Metrics, Mode, Rect, Side};
 use plop_app::sample::{passages, Passage};
 use plop_app::strings::t;
@@ -264,13 +265,13 @@ impl BubbleView {
                 Block { text: &passage.text, x: 14.0, y: 52.0, w: CARD_WIDTH - 28.0, h: 124.0, font_pt: 13.0, line_pt: 19.0, bold: false, rgba: rgba(text) },
             ];
             let flat = glass::rasterize(CARD_WIDTH, CARD_HEIGHT, scale, &blocks)?;
-            glass::to_image(glass::lens_card(&flat, 0.8, 0.6), flat.w, flat.h)?
+            glass::to_image(lens::lens_card(&flat, 0.8, 0.6), flat.w, flat.h)?
         } else {
             let canvas = 96.0;
             let blocks = [Block { text: &passage.text, x: 10.0, y: 12.0, w: canvas - 20.0, h: canvas - 24.0, font_pt: 8.5, line_pt: 10.5, bold: false, rgba: rgba(text) }];
             let flat = glass::rasterize(canvas, canvas, scale, &blocks)?;
             let out = (METRICS.size * scale) as usize;
-            glass::to_image(glass::lens_bubble(&flat, out), out, out)?
+            glass::to_image(lens::lens_bubble(&flat, out), out, out)?
         };
         RASTER_NANOS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         RASTER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

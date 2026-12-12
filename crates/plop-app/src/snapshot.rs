@@ -24,11 +24,11 @@ pub fn render(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) 
     cx.spawn(async move |cx| {
         cx.background_executor().timer(Duration::from_millis(1500)).await;
         cx.update(|cx| {
-            if let Ok(image) = handle.update(cx, |_, window, _| window.render_to_image()) {
+            if let Ok(Ok(image)) = handle.update(cx, |_, window, _| window.render_to_image()) {
                 save(image, &path);
             }
             let bubble = hub.read(cx).bubbles[0].handle;
-            if let Some(Ok(image)) = bubble.map(|h| h.update(cx, |_, window, _| window.render_to_image())) {
+            if let Some(Ok(Ok(image))) = bubble.map(|h| h.update(cx, |_, window, _| window.render_to_image())) {
                 save(image, &format!("{path}.bubble.png"));
             }
         });
@@ -37,7 +37,7 @@ pub fn render(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) 
         cx.background_executor().timer(Duration::from_millis(700)).await;
         cx.update(|cx| {
             let card = hub.read(cx).bubbles[1].handle;
-            if let Some(Ok(image)) = card.map(|h| h.update(cx, |_, window, _| window.render_to_image())) {
+            if let Some(Ok(Ok(image))) = card.map(|h| h.update(cx, |_, window, _| window.render_to_image())) {
                 save(image, &format!("{path}.card.png"));
             }
             cx.quit();

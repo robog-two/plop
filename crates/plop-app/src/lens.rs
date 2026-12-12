@@ -46,9 +46,209 @@ pub fn card_source(t: f32, core: f32, squeeze: f32) -> f32 {
     s.copysign(t)
 }
 
+/// What a cached bent image was made for. When any part changes the image is
+/// built again, and otherwise it is reused as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlassKey {
+    /// The open card rather than the small round bubble.
+    pub open: bool,
+    pub dark: bool,
+    /// The window scale factor in thousandths, so 2.0 is 2000.
+    pub scale_milli: u32,
+}
+
+impl GlassKey {
+    pub fn new(open: bool, dark: bool, scale: f32) -> GlassKey {
+        GlassKey { open, dark, scale_milli: (scale * 1000.0).round().max(1.0) as u32 }
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.scale_milli as f32 / 1000.0
+    }
+}
+
+/// How much of the text colour is kept at radius `r` of the bubble. Text
+/// fades a little toward the rim so the ball seems to turn away from the eye.
+pub fn rim_fade(r: f32) -> f32 {
+    1.0 - 0.45 * r.clamp(0.0, 1.0).powi(4)
+}
+
+/// Flat text: premultiplied RGBA, top row first.
+pub struct Flat {
+    pub w: usize,
+    pub h: usize,
+    pub rgba: Vec<u8>,
+}
+
+impl Flat {
+    /// Premultiplied colour at a position given in pixels, blended between
+    /// the four nearest pixels. Outside the canvas it is transparent.
+    pub fn sample(&self, x: f32, y: f32) -> [f32; 4] {
+        let (x, y) = (x - 0.5, y - 0.5);
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let mut out = [0.0; 4];
+        for (dx, dy, weight) in
+            [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)]
+        {
+            let (px, py) = (x0 as i64 + dx, y0 as i64 + dy);
+            if px < 0 || py < 0 || px >= self.w as i64 || py >= self.h as i64 {
+                continue;
+            }
+            let at = (py as usize * self.w + px as usize) * 4;
+            for (c, o) in out.iter_mut().enumerate() {
+                *o += self.rgba[at + c] as f32 * weight;
+            }
+        }
+        out
+    }
+}
+
+/// Writes premultiplied RGBA floats as the BGRA bytes GPUI expects.
+fn put(bgra: &mut [u8], at: usize, rgba: [f32; 4], coverage: f32) {
+    let byte = |v: f32| (v * coverage).round().clamp(0.0, 255.0) as u8;
+    bgra[at] = byte(rgba[2]);
+    bgra[at + 1] = byte(rgba[1]);
+    bgra[at + 2] = byte(rgba[0]);
+    bgra[at + 3] = byte(rgba[3]);
+}
+
+/// Bends flat text into a round lens of `out` by `out` pixels. The flat text
+/// is a square canvas; the lens reads from the circle inside it.
+pub fn lens_bubble(flat: &Flat, out: usize) -> Vec<u8> {
+    let mut bgra = vec![0u8; out * out * 4];
+    let half = out as f32 / 2.0;
+    for oy in 0..out {
+        for ox in 0..out {
+            let (x, y) = ((ox as f32 + 0.5 - half) / half, (oy as f32 + 0.5 - half) / half);
+            let Some((sx, sy)) = bubble_source(x, y) else { continue };
+            let r = x.hypot(y);
+            // Fade over the last pixel so the rim is smooth.
+            let coverage = ((1.0 - r) * half).clamp(0.0, 1.0) * rim_fade(r);
+            let px = (sx * 0.5 + 0.5) * flat.w as f32;
+            let py = (sy * 0.5 + 0.5) * flat.h as f32;
+            put(&mut bgra, (oy * out + ox) * 4, flat.sample(px, py), coverage);
+        }
+    }
+    bgra
+}
+
+/// Bends flat text for the open card, leaving its middle alone. The output has
+/// the same size as the flat canvas.
+pub fn lens_card(flat: &Flat, core: f32, squeeze: f32) -> Vec<u8> {
+    let (w, h) = (flat.w, flat.h);
+    let mut bgra = vec![0u8; w * h * 4];
+    for oy in 0..h {
+        for ox in 0..w {
+            let tx = (ox as f32 + 0.5) / w as f32 * 2.0 - 1.0;
+            let ty = (oy as f32 + 0.5) / h as f32 * 2.0 - 1.0;
+            let sx = (card_source(tx, core, squeeze) * 0.5 + 0.5) * w as f32;
+            let sy = (card_source(ty, core, squeeze) * 0.5 + 0.5) * h as f32;
+            put(&mut bgra, (oy * w + ox) * 4, flat.sample(sx, sy), 1.0);
+        }
+    }
+    bgra
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dot(w: usize, h: usize, x: usize, y: usize) -> Flat {
+        let mut rgba = vec![0u8; w * h * 4];
+        rgba[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
+        Flat { w, h, rgba }
+    }
+
+    fn alpha_at(bgra: &[u8], w: usize, x: usize, y: usize) -> u8 {
+        bgra[(y * w + x) * 4 + 3]
+    }
+
+    #[test]
+    fn sampling_a_pixel_centre_returns_that_pixel() {
+        let flat = dot(4, 4, 2, 1);
+        assert_eq!(flat.sample(2.5, 1.5), [255.0; 4]);
+        assert_eq!(flat.sample(1.5, 1.5), [0.0; 4]);
+    }
+
+    #[test]
+    fn sampling_between_pixels_blends_them() {
+        let flat = dot(4, 4, 2, 1);
+        let half = flat.sample(2.0, 1.5);
+        assert!((half[3] - 127.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn sampling_outside_the_canvas_is_transparent() {
+        let flat = dot(4, 4, 0, 0);
+        assert_eq!(flat.sample(-3.0, 2.0), [0.0; 4]);
+        assert_eq!(flat.sample(2.0, 9.0), [0.0; 4]);
+    }
+
+    #[test]
+    fn the_bubble_is_empty_outside_its_circle_and_drawn_inside() {
+        let flat = Flat { w: 8, h: 8, rgba: vec![255; 8 * 8 * 4] };
+        let out = lens_bubble(&flat, 20);
+        assert_eq!(alpha_at(&out, 20, 0, 0), 0);
+        assert_eq!(alpha_at(&out, 20, 19, 0), 0);
+        assert_eq!(alpha_at(&out, 20, 10, 10), 255);
+    }
+
+    #[test]
+    fn a_dot_off_centre_lands_farther_out_in_the_bubble_by_the_magnification() {
+        // A dot just off the centre of the flat text shows about 2.2 times
+        // as far out in the bubble.
+        let flat = dot(400, 400, 210, 200);
+        let out = lens_bubble(&flat, 100);
+        let (mut best, mut at) = (0u8, 0);
+        for x in 50..100 {
+            let a = alpha_at(&out, 100, x, 50);
+            if a > best {
+                (best, at) = (a, x);
+            }
+        }
+        let shown = (at as f32 + 0.5 - 50.0) / 50.0;
+        assert!(best > 0);
+        let flat_at = 10.5 / 200.0;
+        assert!((source_radius(shown) - flat_at).abs() < 0.012, "shown at {shown}");
+        assert!(shown > flat_at * 2.0);
+    }
+
+    #[test]
+    fn the_card_middle_is_copied_exactly() {
+        let flat = dot(40, 20, 20, 10);
+        let out = lens_card(&flat, 0.8, 0.5);
+        assert_eq!(alpha_at(&out, 40, 20, 10), 255);
+        assert_eq!(out.iter().filter(|&&b| b != 0).count(), 4);
+    }
+
+    #[test]
+    fn the_card_edge_pulls_in_text_from_farther_out() {
+        // A dot at the far edge of the flat text is moved inward in the card.
+        let flat = dot(100, 10, 95, 5);
+        let out = lens_card(&flat, 0.8, 0.5);
+        let at = (0..100).rev().find(|&x| alpha_at(&out, 100, x, 5) > 0).unwrap();
+        assert!(at < 95, "dot should move inward, found at {at}");
+    }
+
+    #[test]
+    fn text_fades_toward_the_rim_but_never_vanishes() {
+        assert_eq!(rim_fade(0.0), 1.0);
+        assert!(rim_fade(0.5) > 0.95);
+        assert!(rim_fade(1.0) > 0.5 && rim_fade(1.0) < rim_fade(0.9));
+        assert_eq!(rim_fade(2.0), rim_fade(1.0));
+    }
+
+    #[test]
+    fn the_cache_key_changes_with_size_mode_appearance_and_scale() {
+        let base = GlassKey::new(false, false, 2.0);
+        assert_eq!(base, GlassKey::new(false, false, 2.0));
+        assert_eq!(base, GlassKey::new(false, false, 2.0001));
+        assert_ne!(base, GlassKey::new(true, false, 2.0));
+        assert_ne!(base, GlassKey::new(false, true, 2.0));
+        assert_ne!(base, GlassKey::new(false, false, 1.0));
+        assert_eq!(base.scale(), 2.0);
+    }
 
     #[test]
     fn the_centre_is_magnified() {

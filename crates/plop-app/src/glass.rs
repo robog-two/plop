@@ -11,7 +11,7 @@ use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{class, msg_send};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
-use plop_app::lens;
+use plop_app::lens::Flat;
 
 /// A piece of text to draw, placed in points from the top left of the canvas.
 pub struct Block<'a> {
@@ -24,13 +24,6 @@ pub struct Block<'a> {
     pub line_pt: f32,
     pub bold: bool,
     pub rgba: [f32; 4],
-}
-
-/// Flat text: premultiplied RGBA, top row first.
-pub struct Flat {
-    pub w: usize,
-    pub h: usize,
-    pub rgba: Vec<u8>,
 }
 
 /// Draws the blocks onto a transparent canvas of `w_pt` by `h_pt` points.
@@ -95,72 +88,6 @@ pub fn rasterize(w_pt: f32, h_pt: f32, scale: f32, blocks: &[Block]) -> Option<F
         let _: () = msg_send![rep, release];
         Some(Flat { w, h, rgba })
     })
-}
-
-impl Flat {
-    /// Premultiplied colour at a position given in pixels, blended between
-    /// the four nearest pixels. Outside the canvas it is transparent.
-    fn sample(&self, x: f32, y: f32) -> [f32; 4] {
-        let (x, y) = (x - 0.5, y - 0.5);
-        let (x0, y0) = (x.floor(), y.floor());
-        let (fx, fy) = (x - x0, y - y0);
-        let mut out = [0.0; 4];
-        for (dx, dy, weight) in [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
-            let (px, py) = (x0 as i64 + dx, y0 as i64 + dy);
-            if px < 0 || py < 0 || px >= self.w as i64 || py >= self.h as i64 {
-                continue;
-            }
-            let at = (py as usize * self.w + px as usize) * 4;
-            for c in 0..4 {
-                out[c] += self.rgba[at + c] as f32 * weight;
-            }
-        }
-        out
-    }
-}
-
-/// Turns premultiplied RGBA floats into the BGRA bytes GPUI expects.
-fn put(bgra: &mut [u8], at: usize, rgba: [f32; 4], coverage: f32) {
-    bgra[at] = (rgba[2] * coverage).round().clamp(0.0, 255.0) as u8;
-    bgra[at + 1] = (rgba[1] * coverage).round().clamp(0.0, 255.0) as u8;
-    bgra[at + 2] = (rgba[0] * coverage).round().clamp(0.0, 255.0) as u8;
-    bgra[at + 3] = (rgba[3] * coverage).round().clamp(0.0, 255.0) as u8;
-}
-
-/// Bends flat text into a round lens of `out` by `out` pixels. The flat text
-/// is a square canvas; the lens reads from the circle inside it.
-pub fn lens_bubble(flat: &Flat, out: usize) -> Vec<u8> {
-    let mut bgra = vec![0u8; out * out * 4];
-    let half = out as f32 / 2.0;
-    for oy in 0..out {
-        for ox in 0..out {
-            let (x, y) = ((ox as f32 + 0.5 - half) / half, (oy as f32 + 0.5 - half) / half);
-            let Some((sx, sy)) = lens::bubble_source(x, y) else { continue };
-            // Fade over the last pixel so the rim is smooth.
-            let coverage = ((1.0 - x.hypot(y)) * half).clamp(0.0, 1.0);
-            let px = (sx * 0.5 + 0.5) * flat.w as f32;
-            let py = (sy * 0.5 + 0.5) * flat.h as f32;
-            put(&mut bgra, (oy * out + ox) * 4, flat.sample(px, py), coverage);
-        }
-    }
-    bgra
-}
-
-/// Bends flat text for the open card, leaving its middle alone. The output has
-/// the same size as the flat canvas.
-pub fn lens_card(flat: &Flat, core: f32, squeeze: f32) -> Vec<u8> {
-    let (w, h) = (flat.w, flat.h);
-    let mut bgra = vec![0u8; w * h * 4];
-    for oy in 0..h {
-        for ox in 0..w {
-            let tx = (ox as f32 + 0.5) / w as f32 * 2.0 - 1.0;
-            let ty = (oy as f32 + 0.5) / h as f32 * 2.0 - 1.0;
-            let sx = (lens::card_source(tx, core, squeeze) * 0.5 + 0.5) * w as f32;
-            let sy = (lens::card_source(ty, core, squeeze) * 0.5 + 0.5) * h as f32;
-            put(&mut bgra, (oy * w + ox) * 4, flat.sample(sx, sy), 1.0);
-        }
-    }
-    bgra
 }
 
 pub fn to_image(bgra: Vec<u8>, w: usize, h: usize) -> Option<Arc<RenderImage>> {
