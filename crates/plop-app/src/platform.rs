@@ -314,6 +314,12 @@ pub fn reduce_motion() -> bool {
     }
 }
 
+/// Where the pointer is on screen, in points from the top left of the primary screen.
+pub fn pointer_location() -> (f32, f32) {
+    let at: NSPoint = unsafe { msg_send![class!(NSEvent), mouseLocation] };
+    (at.x as f32, (primary_screen_height() - at.y) as f32)
+}
+
 pub fn is_active_app() -> bool {
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];

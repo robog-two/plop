@@ -11,6 +11,8 @@ use gpui::{
     div, img, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity, FontWeight,
     RenderImage, Role, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
+use plop_app::decor;
+use plop_app::motion::{Motion, Shift, State, Vec2};
 use plop_app::bubble_layout::{expanded, place, Metrics, Mode, Rect, Side, POPOVER_MAX_HEIGHT, POPOVER_WIDTH};
 use plop_app::droplet;
 use plop_app::fonts::Weight;
@@ -128,6 +130,37 @@ pub struct BubbleHub {
     /// Passages dismissed this session, as (paragraph text, passage id), so a
     /// search that was already running cannot bring one back.
     dismissed_here: HashSet<(String, i64)>,
+    motion: Motion,
+    glue: Glue,
+}
+
+/// What the motion was last told, so it is only woken by real changes.
+#[derive(Default)]
+struct Glue {
+    last_step: Option<Instant>,
+    window: Option<Rect>,
+    view: Option<(f32, f32)>,
+    spans: Vec<Option<(f32, f32)>>,
+    handle: Option<Rect>,
+    pointer: Option<Vec2>,
+    /// Scrolling since the last `apply`, in points down the screen.
+    scroll: f32,
+}
+
+/// Where a paragraph moved on screen between two sets of anchors: the move of
+/// the first paragraph that is on screen in both. Zero when the paragraphs
+/// themselves changed.
+fn scroll_delta(old: &[Option<f32>], new: &[Option<f32>]) -> f32 {
+    if old.len() != new.len() {
+        return 0.0;
+    }
+    old.iter().zip(new).find_map(|(o, n)| Some((*n)? - (*o)?)).unwrap_or(0.0)
+}
+
+/// Where a bubble that is not shown waits, far from everything, apart from
+/// the others so they do not push each other.
+fn parked(index: usize) -> Vec2 {
+    Vec2::new(-100_000.0, -100_000.0 + 100.0 * index as f32)
 }
 
 impl BubbleHub {
@@ -166,7 +199,7 @@ impl BubbleHub {
                 }
             })
             .collect();
-        BubbleHub { bubbles, parent: None, anchors: Vec::new(), gate: TypingGate::default(), started: Instant::now(), sample, searcher: None, dismissed_here: HashSet::new() }
+        BubbleHub { bubbles, parent: None, anchors: Vec::new(), gate: TypingGate::default(), started: Instant::now(), sample, searcher: None, dismissed_here: HashSet::new(), motion: Motion::new(BUBBLE_COUNT), glue: Glue::default() }
     }
 
     /// Opens the eight bubble windows and attaches them to the document window.
@@ -217,7 +250,57 @@ impl BubbleHub {
             })
             .detach_and_log_err(cx);
         }
+        // The pointer is read from the system about thirty times a second. This
+        // only looks; frames are asked for when a bubble starts to lean.
+        let poll = hub.downgrade();
+        cx.spawn(async move |cx| loop {
+            cx.background_executor().timer(Duration::from_millis(33)).await;
+            if poll.update(cx, |h, cx| h.poll_pointer(cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
         hub
+    }
+
+    /// Tells the motion where the pointer is, and wakes the frames if a
+    /// bubble now has somewhere to go.
+    fn poll_pointer(&mut self, cx: &mut Context<Self>) {
+        let pointer = platform::is_active_app().then(|| {
+            let (x, y) = platform::pointer_location();
+            Vec2::new(x, y)
+        });
+        if pointer == self.glue.pointer {
+            return;
+        }
+        self.glue.pointer = pointer;
+        let was_at_rest = self.motion.is_at_rest();
+        self.motion.set_pointer(pointer);
+        if was_at_rest && !self.motion.is_at_rest() {
+            cx.notify();
+        }
+    }
+
+    /// Advances the motion to now, once per display frame however many
+    /// bubble windows ask. Returns whether another frame is needed.
+    pub fn tick(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.motion.is_at_rest() {
+            self.glue.last_step = None;
+            return false;
+        }
+        let now = Instant::now();
+        let dt = self.glue.last_step.map_or(Duration::from_millis(16), |t| now - t);
+        if dt < Duration::from_millis(3) {
+            return true;
+        }
+        self.glue.last_step = Some(now);
+        self.motion.step(dt);
+        self.apply(cx);
+        let rest = self.motion.is_at_rest();
+        if rest {
+            self.glue.last_step = None;
+        }
+        !rest
     }
 
     fn now(&self) -> Duration {
@@ -272,6 +355,8 @@ impl BubbleHub {
     }
 
     pub fn set_anchors(&mut self, anchors: Vec<Anchor>, cx: &mut Context<Self>) {
+        let tops = |a: &[Anchor]| a.iter().map(|a| a.top).collect::<Vec<_>>();
+        self.glue.scroll += scroll_delta(&tops(&self.anchors), &tops(&anchors));
         self.anchors = anchors;
         if self.sample {
             // The sample bubbles go on the first body paragraphs, left and right in turn.
@@ -289,6 +374,10 @@ impl BubbleHub {
     /// heading for Copy or wobbling at the edge.
     pub fn set_hover(&mut self, index: usize, hovered: bool, cx: &mut Context<Self>) {
         let now = self.now_ms();
+        // A bubble that has shrunk too far at the edge does not react.
+        if hovered && !self.bubbles[index].expanded && !self.motion.accepts_pointer(index) {
+            return;
+        }
         let gate = &mut self.bubbles[index].hover;
         if hovered {
             gate.enter();
@@ -397,6 +486,21 @@ impl BubbleHub {
         }
     }
 
+    /// Tells the motion which bubbles are held still (open, or still closing)
+    /// and which are not shown.
+    fn sync_states(&mut self, member: &[bool], now: f64) {
+        for (i, b) in self.bubbles.iter().enumerate() {
+            let state = if !member[i] || !b.shown {
+                State::Hidden
+            } else if b.expanded || b.hover.wants_open(now) || b.frozen.map_or(b.anim.active(now), |p| p > 0.0) {
+                State::Open
+            } else {
+                State::Idle
+            };
+            self.motion.set_state(i, state);
+        }
+    }
+
     fn apply_now(&mut self, cx: &mut Context<Self>) {
         let Some(parent) = self.parent else { return };
         let window = platform::frame(parent);
@@ -406,6 +510,9 @@ impl BubbleHub {
         let now = self.now_ms();
         let reduce_motion = platform::reduce_motion();
 
+        let mut rests: Vec<Vec2> = (0..self.bubbles.len()).map(parked).collect();
+        let mut member = vec![false; self.bubbles.len()];
+        let mut spans: Vec<Option<(f32, f32)>> = vec![None; self.bubbles.len()];
         for side in [Side::Left, Side::Right] {
             let members: Vec<usize> = (0..self.bubbles.len())
                 .filter(|&i| {
@@ -424,10 +531,56 @@ impl BubbleHub {
                 b.shown = open;
                 b.mode = placement.mode;
                 b.rect = placement.rect;
+                member[i] = true;
+                rests[i] = Vec2::new(placement.rect.x, placement.rect.y);
+                let anchor = &self.anchors[b.paragraph.unwrap()];
+                spans[i] = anchor.top.zip(anchor.bottom).map(|(t, bot)| (window.y + t, window.y + bot));
             }
         }
+
+        // Tell the motion what changed, and only that, so it can go to sleep.
+        let m = &mut self.motion;
+        let g = &mut self.glue;
+        let handle = decor::handle_rect(&window);
+        if g.handle != Some(handle) {
+            g.handle = Some(handle);
+            m.set_limits(None, vec![handle]);
+        }
+        m.set_reduce_motion(reduce_motion);
+        m.set_typing(!open);
+        let view = (document.y, document.y + document.h);
+        if g.view != Some(view) {
+            g.view = Some(view);
+            m.set_visible_area(view.0, view.1);
+        }
+        if g.spans != spans {
+            g.spans = spans.clone();
+            m.set_text_spans(&spans);
+        }
+        m.set_rests(&rests);
+        let moved = g.window.filter(|w| w.w == window.w && w.h == window.h).map(|w| Vec2::new(window.x - w.x, window.y - w.y));
+        g.window = Some(window);
+        if let Some(delta) = moved.filter(|d| d.len() > 0.0) {
+            m.shifted(Shift::Window, delta);
+        }
+        let scrolled = std::mem::take(&mut g.scroll);
+        if open && scrolled != 0.0 {
+            m.shifted(Shift::Scroll, Vec2::new(0.0, scrolled));
+        }
+        self.sync_states(&member, now);
+        // A bubble held open whose text has gone is let go.
+        for i in self.motion.should_close() {
+            self.bubbles[i].hover = HoverGate::default();
+        }
+
         let mut changed = false;
-        for b in &mut self.bubbles {
+        for (i, b) in self.bubbles.iter_mut().enumerate() {
+            if member[i] {
+                let p = self.motion.position(i);
+                b.rect = Rect::new(p.x, p.y, b.rect.w, b.rect.h);
+                b.scale = self.motion.scale(i);
+                b.opacity = self.motion.fade(i);
+            }
             let want = b.shown && b.hover.wants_open(now);
             if !b.shown {
                 b.anim = Transition::default();
@@ -446,8 +599,10 @@ impl BubbleHub {
             if platform::frame(ns) != b.frame {
                 platform::set_frame(ns, &b.frame);
             }
-            platform::set_visible(ns, b.shown);
+            let gone = member[i] && self.motion.is_gone(i);
+            platform::set_visible(ns, b.shown && !gone);
         }
+        self.sync_states(&member, now);
         if changed {
             // Look again when the change is over, to give the window back its small size.
             cx.spawn(async move |this, cx| {
@@ -545,6 +700,11 @@ impl BubbleView {
         let reduce_motion = platform::reduce_motion();
         let hub = self.hub.clone();
         let index = self.index;
+        // The bubbles' motion advances once per display frame, from whichever
+        // bubble window draws first, and keeps the frames coming until it rests.
+        if hub.update(cx, |h, cx| h.tick(cx)) {
+            window.request_animation_frame();
+        }
         let m = margin();
         let (p, active, shown, passage, layout, rect, open_rect, frame, scale, opacity) = {
             let h = hub.read(cx);
@@ -718,5 +878,47 @@ impl BubbleView {
             .child(button("dismiss", 1, dismiss).on_click(move |_, _, cx| {
                 dismiss_hub.update(cx, |h, cx| h.dismiss(index, cx));
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrolling_is_the_move_of_the_first_paragraph_on_screen() {
+        let old = [None, Some(100.0), Some(160.0)];
+        let new = [None, Some(90.0), Some(150.0)];
+        assert_eq!(scroll_delta(&old, &new), -10.0);
+    }
+
+    #[test]
+    fn a_changed_number_of_paragraphs_is_not_scrolling() {
+        assert_eq!(scroll_delta(&[Some(1.0)], &[Some(5.0), Some(9.0)]), 0.0);
+        assert_eq!(scroll_delta(&[None], &[None]), 0.0);
+    }
+
+    #[test]
+    fn parked_bubbles_are_far_and_apart() {
+        assert!(parked(0).y < -50_000.0);
+        assert!(parked(1).y - parked(0).y >= 100.0);
+    }
+
+    #[test]
+    fn the_motion_sleeps_once_the_bubbles_are_placed() {
+        let mut m = Motion::new(2);
+        m.set_rests(&[Vec2::new(10.0, 10.0), Vec2::new(10.0, 80.0)]);
+        m.set_state(0, State::Idle);
+        m.set_pointer(Some(Vec2::new(60.0, 30.0)));
+        assert!(!m.is_at_rest());
+        for _ in 0..120 {
+            m.step(Duration::from_millis(16));
+        }
+        m.set_pointer(None);
+        for _ in 0..120 {
+            m.step(Duration::from_millis(16));
+        }
+        assert!(m.is_at_rest());
+        assert_eq!(m.position(0), Vec2::new(10.0, 10.0));
     }
 }

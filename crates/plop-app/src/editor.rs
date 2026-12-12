@@ -63,6 +63,8 @@ pub enum EditorEvent {
 pub struct Anchor {
     /// The top of the paragraph in points from the top of the window, or None when it is scrolled out of view.
     pub top: Option<f32>,
+    /// The bottom of the paragraph, in the same points, or None with `top`.
+    pub bottom: Option<f32>,
     pub heading: bool,
     pub empty: bool,
 }
@@ -690,6 +692,7 @@ impl Element for EditorElement {
                     let visible = y + p.height > px(0.) && y < bounds.size.height;
                     anchors.push(Anchor {
                         top: visible.then(|| f32::from(bounds.top() + y)),
+                        bottom: visible.then(|| f32::from(bounds.top() + y + p.height)),
                         heading: doc_headings.get(anchors.len()).copied().unwrap_or(0) > 0,
                         empty: p.vis.is_empty(),
                     });
