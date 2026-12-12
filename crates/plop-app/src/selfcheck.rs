@@ -177,9 +177,9 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
 
         // Link drop path.
         let (op, accepted) = platform::simulate_link_drop(main, "https://example.com/page", false);
-        println!("link drop: operation {op} accepted {accepted} received {:?}", platform::take_dropped_links());
+        println!("link drop: operation {op} accepted {accepted} received {:?}", platform::take_dropped_links(main));
         let (op, accepted) = platform::simulate_link_drop(main, "javascript:alert(1)", false);
-        println!("script drop: operation {op} accepted {accepted} received {:?}", platform::take_dropped_links());
+        println!("script drop: operation {op} accepted {accepted} received {:?}", platform::take_dropped_links(main));
         println!("registered drag types {:?}", platform::registered_drag_types(main));
 
         failures += frame_timing(handle, hub.clone(), cx, &wait).await;

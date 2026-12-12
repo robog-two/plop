@@ -40,7 +40,10 @@ use theme::Theme;
 actions!(plop, [Quit, Close, Minimize, Zoom, Save, Open, Export, Sources, Undo, Redo]);
 
 pub struct Root {
+    id: gpui::EntityId,
     editor: Entity<Editor>,
+    /// This document's window, which link drops are matched to.
+    ns_window: Option<platform::NsWindow>,
     hub: Option<Entity<BubbleHub>>,
     status: Option<String>,
     /// The status line is showing a failed save, which a good save clears.
@@ -77,6 +80,18 @@ pub struct Root {
     index_failures: Vec<String>,
 }
 
+/// Which document a new window opens.
+enum Wanted {
+    /// What the app opens at launch: the last document, or the untitled one.
+    Launch,
+    /// A new blank document, from the Dock.
+    Blank,
+    /// A document that was already checked and opened.
+    Prepared(Start),
+    /// A blank document that explains why the wanted one did not open.
+    Failed(String),
+}
+
 /// What the app opens with.
 struct Start {
     store: Option<Store>,
@@ -98,9 +113,25 @@ fn untitled_is_empty(path: &Path) -> bool {
         && std::fs::read_dir(store.sources_folder()).is_ok_and(|mut d| d.next().is_none())
 }
 
-fn start_document(support: &Path, explicit: Option<&str>, blank: bool) -> Start {
+/// Opens the package the system asked for, or says why it cannot be. Nothing
+/// on disk changes when it cannot.
+fn prepare_document(path: &Path, support: &Path) -> Result<Start, String> {
+    let fail = |error: &StoreError| problem_status("open.failed", path, error);
+    if !plop_app::opening::has_plop_ending(path) {
+        return Err(fail(&StoreError::NotAPackage(path.to_path_buf())));
+    }
+    let store = Store::open(path).map_err(|e| fail(&e))?;
+    let text = store.load_text().map_err(|e| fail(&e))?;
+    session::write_last(support, path).ok();
+    Ok(Start { store: Some(store), package: path.to_path_buf(), text, status: None })
+}
+
+fn start_document(support: &Path, explicit: Option<&str>, blank: bool, open_elsewhere: &[PathBuf]) -> Start {
     let wanted = if blank {
-        session::blank_package(support, |p| p.exists(), untitled_is_empty)
+        session::blank_package(support, |p| p.exists(), |p| {
+            // An untitled document that is open in another window is not free.
+            !open_elsewhere.iter().any(|o| plop_app::opening::same_document(o, p)) && untitled_is_empty(p)
+        })
     } else {
         session::start_package(explicit, session::read_last(support), support)
     };
@@ -152,20 +183,30 @@ fn sample_mode() -> bool {
 }
 
 impl Root {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, wanted: Wanted, cx: &mut Context<Self>) -> Self {
         let theme = Theme::current(window);
         let support = session::support_dir(
             std::env::var(session::SUPPORT_ENV).ok().as_deref(),
             std::env::var_os("HOME").map(PathBuf::from).as_deref(),
         );
         let explicit = std::env::var("PLOP_DOCUMENT").ok();
+        let open_elsewhere = open_packages(cx);
         let start = if sample_mode() {
             // The sample document and its bubbles are only for the self check
             // and the snapshots. Nothing is written.
             let package = session::start_package(explicit.as_deref(), None, &support);
             Start { store: None, package, text: plop_app::sample::DOCUMENT.to_string(), status: None }
         } else {
-            start_document(&support, explicit.as_deref(), cx.try_global::<BlankStart>().is_some_and(|b| b.0))
+            match wanted {
+                Wanted::Prepared(start) => start,
+                Wanted::Launch => start_document(&support, explicit.as_deref(), false, &open_elsewhere),
+                Wanted::Blank => start_document(&support, None, true, &open_elsewhere),
+                Wanted::Failed(message) => {
+                    let mut start = start_document(&support, None, true, &open_elsewhere);
+                    start.status = Some(message);
+                    start
+                }
+            }
         };
         let editor = cx.new(|cx| Editor::new(&start.text, theme, cx));
         window.focus(&editor.focus_handle(cx), cx);
@@ -194,7 +235,7 @@ impl Root {
         // same loop collects the answers of saves running on the writer thread.
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(100)).await;
-            for link in platform::take_dropped_links() {
+            for link in this.read_with(cx, |this, _| this.ns_window).ok().flatten().map(platform::take_dropped_links).unwrap_or_default() {
                 this.update(cx, |this, cx| {
                     this.status = Some(tf("drop.link", &[("url", &link)]));
                     this.save_failed = false;
@@ -245,7 +286,13 @@ impl Root {
                 });
             }
             root.index = None;
-            install_menus(cx, false);
+            // Other documents keep their menu items and bubbles.
+            let id = root.id;
+            let left = cx.update_global(|docs: &mut Documents, _| {
+                docs.0.retain(|d| d.id != id);
+                !docs.0.is_empty()
+            });
+            install_menus(cx, left);
         })
         .detach();
         let writer = start.store.map(Writer::start);
@@ -256,7 +303,15 @@ impl Root {
         } else {
             related::model_dir(std::env::current_exe().ok().as_deref(), std::env::current_dir().ok().as_deref())
         };
-        let model = Model::load_in_background(model_dir);
+        // One model serves every document window.
+        let model = match cx.try_global::<SharedModel>() {
+            Some(shared) => shared.0.clone(),
+            None => {
+                let model = Model::load_in_background(model_dir);
+                cx.set_global(SharedModel(model.clone()));
+                model
+            }
+        };
         let mut status = start.status;
         let index = if writer.is_some() && !sample_mode() {
             match DocIndex::open(&start.package, &model) {
@@ -269,7 +324,9 @@ impl Root {
         } else {
             None
         };
-        Root {
+        let root = Root {
+            id: cx.entity_id(),
+            ns_window: platform::ns_window(window),
             editor,
             hub: None,
             status,
@@ -296,7 +353,31 @@ impl Root {
             last_refresh: Instant::now(),
             index_status: None,
             index_failures: Vec::new(),
-        }
+        };
+        root.register(window.window_handle(), cx);
+        root
+    }
+
+    /// Records this document's window and package for the whole app.
+    fn register(&self, window: gpui::AnyWindowHandle, cx: &mut App) {
+        let (id, package) = (self.id, self.package.clone());
+        cx.update_global(|docs: &mut Documents, _| {
+            match docs.0.iter_mut().find(|d| d.id == id) {
+                Some(d) => d.package = package,
+                None => docs.0.push(OpenDoc { id, window, package }),
+            }
+        });
+    }
+
+    /// Sets the package the window shows and tells the app.
+    fn set_package(&mut self, package: PathBuf, cx: &mut Context<Self>) {
+        self.package = package;
+        let (id, package) = (self.id, self.package.clone());
+        cx.update_global(|docs: &mut Documents, _| {
+            if let Some(d) = docs.0.iter_mut().find(|d| d.id == id) {
+                d.package = package;
+            }
+        });
     }
 
     /// What the status line says. A save or open problem comes first, then
@@ -672,7 +753,7 @@ impl Root {
                     self.pending.push(writer.save(text));
                     self.writer = Some(writer);
                     self.dirty = false;
-                    self.package = target.path;
+                    self.set_package(target.path, cx);
                     session::write_last(&self.support, &self.package).ok();
                     self.status = None;
                     self.save_failed = false;
@@ -693,7 +774,7 @@ impl Root {
                 this.moving = false;
                 match result {
                     Ok(Ok(())) => {
-                        this.package = path;
+                        this.set_package(path, cx);
                         session::write_last(&this.support, &this.package).ok();
                         this.status = None;
                         this.save_failed = false;
@@ -743,7 +824,15 @@ impl Root {
     }
 
     fn open_package(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if path == self.package {
+        // A document open in another window is brought forward, not opened twice.
+        let others = other_documents(self.id, cx);
+        let paths: Vec<PathBuf> = others.iter().map(|(_, p)| p.clone()).collect();
+        if plop_app::opening::same_document(&path, &self.package) {
+            return;
+        }
+        if let plop_app::opening::OpenAction::Focus(i) = plop_app::opening::open_action(&path, &paths) {
+            session::write_last(&self.support, &paths[i]).ok();
+            bring_to_front(others[i].0, cx);
             return;
         }
         let opened = if plop_store::is_package(&path) {
@@ -780,7 +869,7 @@ impl Root {
             old.close();
         }
         self.writer = Some(Writer::start(store));
-        self.package = path;
+        self.set_package(path, cx);
         self.dirty = false;
         self.edit_count += 1;
         self.status = None;
@@ -875,8 +964,9 @@ fn action_for(command: Command) -> Box<dyn Action> {
     }
 }
 
+/// Runs on the front document window, or the newest one when no window of ours is in front.
 fn on_front_window(cx: &mut App, f: impl FnOnce(&mut Window)) {
-    if let Some(window) = cx.active_window() {
+    if let Some(window) = message_window(cx) {
         window.update(cx, |_, window, _| f(window)).ok();
     }
 }
@@ -947,18 +1037,56 @@ fn after_open(handle: WindowHandle<Root>, cx: &mut App) {
     }
 }
 
-/// True from the moment a document window is asked for until it is set up.
-struct Opening(bool);
+/// How many document windows have been asked for but are not yet set up.
+struct Opening(usize);
 impl gpui::Global for Opening {}
 
-/// True when the window being opened is a Dock reopen, which starts blank.
-struct BlankStart(bool);
-impl gpui::Global for BlankStart {}
+struct SharedModel(Model);
+impl gpui::Global for SharedModel {}
 
-/// Opens one document window. Used for the first launch and for a Dock reopen.
-fn open_document(cx: &mut App, blank: bool) {
-    cx.set_global(Opening(true));
-    cx.set_global(BlankStart(blank));
+/// One open document window and the package it shows.
+struct OpenDoc {
+    id: gpui::EntityId,
+    window: gpui::AnyWindowHandle,
+    package: PathBuf,
+}
+
+/// Every open document, in the order the windows were made.
+#[derive(Default)]
+struct Documents(Vec<OpenDoc>);
+impl gpui::Global for Documents {}
+
+/// The packages of the open documents.
+fn open_packages(cx: &App) -> Vec<PathBuf> {
+    cx.try_global::<Documents>().map(|d| d.0.iter().map(|d| d.package.clone()).collect()).unwrap_or_default()
+}
+
+/// The windows and packages of the open documents other than `id`.
+fn other_documents(id: gpui::EntityId, cx: &App) -> Vec<(gpui::AnyWindowHandle, PathBuf)> {
+    cx.try_global::<Documents>()
+        .map(|d| d.0.iter().filter(|d| d.id != id).map(|d| (d.window, d.package.clone())).collect())
+        .unwrap_or_default()
+}
+
+/// Brings a document window forward, from the Dock if it was minimized.
+fn bring_to_front(window: gpui::AnyWindowHandle, cx: &mut App) {
+    window
+        .update(cx, |_, window, _| {
+            if let Some(ns) = platform::ns_window(window) {
+                platform::bring_forward(ns);
+            }
+            window.activate_window();
+        })
+        .ok();
+}
+
+/// Opens one document window.
+fn open_document(cx: &mut App, wanted: Wanted) {
+    if !cx.has_global::<Documents>() {
+        cx.set_global(Documents::default());
+    }
+    let opening = cx.try_global::<Opening>().map_or(0, |o| o.0);
+    cx.set_global(Opening(opening + 1));
     install_menus(cx, true);
     let bounds = Bounds::centered(None, size(px(760.), px(620.)), cx);
     let window = cx.open_window(
@@ -971,12 +1099,13 @@ fn open_document(cx: &mut App, blank: bool) {
             }),
             ..Default::default()
         },
-        |window, cx| cx.new(|cx| Root::new(window, cx)),
+        move |window, cx| cx.new(|cx| Root::new(window, wanted, cx)),
     );
     cx.spawn(async move |cx| {
         let result = window.await;
         cx.update(|cx| {
-            cx.set_global(Opening(false));
+            let opening = cx.try_global::<Opening>().map_or(1, |o| o.0);
+            cx.set_global(Opening(opening.saturating_sub(1)));
             if let Ok(handle) = result {
                 after_open(handle, cx);
             }
@@ -984,6 +1113,49 @@ fn open_document(cx: &mut App, blank: bool) {
         anyhow::Ok(())
     })
     .detach_and_log_err(cx);
+}
+
+/// The document window that shows a message: the front one, else the newest.
+fn message_window(cx: &App) -> Option<gpui::AnyWindowHandle> {
+    let docs = cx.try_global::<Documents>()?;
+    let front = cx.active_window().filter(|a| docs.0.iter().any(|d| d.window == *a));
+    front.or_else(|| docs.0.last().map(|d| d.window))
+}
+
+/// Opens each document the system asked for, in its own window.
+fn open_files(paths: Vec<PathBuf>, cx: &mut App) {
+    let support = session::support_dir(
+        std::env::var(session::SUPPORT_ENV).ok().as_deref(),
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+    );
+    for path in paths {
+        let docs: Vec<(gpui::AnyWindowHandle, PathBuf)> =
+            cx.try_global::<Documents>().map(|d| d.0.iter().map(|d| (d.window, d.package.clone())).collect()).unwrap_or_default();
+        let packages: Vec<PathBuf> = docs.iter().map(|(_, p)| p.clone()).collect();
+        match plop_app::opening::open_action(&path, &packages) {
+            plop_app::opening::OpenAction::Focus(i) => {
+                session::write_last(&support, &docs[i].1).ok();
+                bring_to_front(docs[i].0, cx);
+            }
+            plop_app::opening::OpenAction::Open | plop_app::opening::OpenAction::Refuse => match prepare_document(&path, &support) {
+                Ok(start) => open_document(cx, Wanted::Prepared(start)),
+                Err(message) => match message_window(cx).and_then(|w| w.downcast::<Root>()) {
+                    // The message goes to a document that is already open, so no blank window is left behind.
+                    Some(window) => {
+                        window
+                            .update(cx, |root, _, cx| {
+                                root.status = Some(message);
+                                root.save_failed = false;
+                                cx.notify();
+                            })
+                            .ok();
+                    }
+                    None => open_document(cx, Wanted::Failed(message)),
+                },
+            },
+        }
+    }
+    cx.activate(true);
 }
 
 /// The Dock icon was clicked, or the app was opened again, with the app running.
@@ -996,9 +1168,9 @@ fn handle_reopen(cx: &mut App) {
             DocumentWindow { minimized: ns.is_some_and(platform::is_miniaturized) }
         })
         .collect();
-    let opening = cx.try_global::<Opening>().is_some_and(|o| o.0);
+    let opening = cx.try_global::<Opening>().is_some_and(|o| o.0 > 0);
     match reopen_action(&documents, opening) {
-        ReopenAction::OpenBlank => open_document(cx, true),
+        ReopenAction::OpenBlank => open_document(cx, Wanted::Blank),
         ReopenAction::Restore(i) | ReopenAction::Focus(i) => {
             handles[i]
                 .update(cx, |_, window, _| {
@@ -1017,6 +1189,13 @@ fn handle_reopen(cx: &mut App) {
 fn main() {
     let app = application();
     app.on_reopen(handle_reopen);
+    // macOS hands over the documents to open before the app finishes launching
+    // when a document starts it, and any time after when the app is running.
+    // The callback has no app context, so the files wait in a channel.
+    let (sender, files) = futures::channel::mpsc::unbounded::<Vec<String>>();
+    app.on_open_urls(move |urls| {
+        sender.unbounded_send(urls).ok();
+    });
     app.run(|cx: &mut App| {
         cx.bind_keys(editor::key_bindings());
         bind_menu_shortcuts(cx);
@@ -1024,7 +1203,25 @@ fn main() {
         cx.on_action(|_: &Close, cx| on_front_window(cx, |w| w.remove_window()));
         cx.on_action(|_: &Minimize, cx| on_front_window(cx, |w| w.minimize_window()));
         cx.on_action(|_: &Zoom, cx| on_front_window(cx, |w| w.zoom_window()));
-        open_document(cx, false);
+        let mut files = files;
+        // Files that came with the launch are read first, so only they open.
+        let mut first = Vec::new();
+        while let Ok(urls) = files.try_recv() {
+            first.extend(plop_app::opening::urls_to_paths(&urls));
+        }
+        if first.is_empty() {
+            open_document(cx, Wanted::Launch);
+        } else {
+            open_files(first, cx);
+        }
         cx.activate(true);
+        cx.spawn(async move |cx| {
+            use futures::StreamExt;
+            while let Some(urls) = files.next().await {
+                let paths = plop_app::opening::urls_to_paths(&urls);
+                cx.update(|cx| open_files(paths, cx));
+            }
+        })
+        .detach();
     });
 }

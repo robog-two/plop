@@ -7,6 +7,7 @@ pub mod lens;
 pub mod decor;
 pub mod links;
 pub mod menu;
+pub mod opening;
 pub mod motion;
 pub mod paths;
 pub mod popover;
