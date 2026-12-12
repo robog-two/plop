@@ -17,7 +17,7 @@ use crate::editor::Anchor;
 use crate::glass::{self, Block};
 use crate::platform::{self, NsWindow};
 use crate::theme::Theme;
-use crate::Root;
+use crate::{Root, TITLE_BAR_HEIGHT};
 
 /// How many times bubble views were built and how long that took, for the self check.
 pub static RENDER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -29,8 +29,6 @@ pub const BUBBLE_COUNT: usize = 8;
 const METRICS: Metrics = Metrics { size: 40.0, gap: 8.0, inset: 8.0, spacing: 8.0 };
 const CARD_WIDTH: f32 = 300.0;
 const CARD_HEIGHT: f32 = 232.0;
-/// Space above the document taken by the toolbar.
-const TOOLBAR_HEIGHT: f32 = 40.0;
 
 pub struct Bubble {
     pub side: Side,
@@ -188,7 +186,7 @@ impl BubbleHub {
         let Some(parent) = self.parent else { return };
         let window = platform::frame(parent);
         let screen = platform::screen_area(parent);
-        let document = Rect::new(window.x, window.y + TOOLBAR_HEIGHT, window.w, window.h - TOOLBAR_HEIGHT);
+        let document = Rect::new(window.x, window.y + TITLE_BAR_HEIGHT, window.w, window.h - TITLE_BAR_HEIGHT);
         let open = !self.gate.hidden(self.now());
 
         for side in [Side::Left, Side::Right] {

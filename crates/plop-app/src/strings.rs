@@ -10,7 +10,7 @@ fn table() -> &'static HashMap<String, String> {
     TABLE.get_or_init(|| flatten(EN))
 }
 
-/// Turns the two level toml file into keys such as "toolbar.save".
+/// Turns the two level toml file into keys such as "file.save".
 pub fn flatten(source: &str) -> HashMap<String, String> {
     let parsed: toml::Table = source.parse().expect("strings file is valid toml");
     let mut out = HashMap::new();

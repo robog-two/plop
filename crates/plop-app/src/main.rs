@@ -137,7 +137,7 @@ impl Render for Root {
     }
 }
 
-const TITLE_BAR_HEIGHT: f32 = 38.0;
+pub const TITLE_BAR_HEIGHT: f32 = 38.0;
 
 fn action_for(command: Command) -> Box<dyn Action> {
     match command {
