@@ -6,7 +6,7 @@ use std::ops::Range;
 use gpui::{
     actions, div, fill, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context,
     CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, FontStyle, FontWeight, GlobalElementId, Hsla, KeyBinding, KeyDownEvent, LayoutId,
+    Focusable, FontStyle, FontWeight, GlobalElementId, Hsla, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
     ScrollEvent, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
@@ -50,7 +50,9 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 /// What the rest of the app needs to know about the document.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EditorEvent {
-    /// A key was pressed in the document.
+    /// The text was edited: typing, composing, Backspace, Delete, Enter, Cut or
+    /// Paste. Moving the caret does not count, because the bubbles are hidden
+    /// only while the writer is actively editing. Undo and redo will count too.
     Key,
     /// The paragraph positions changed.
     Anchors(Vec<Anchor>),
@@ -138,6 +140,11 @@ impl Editor {
         self.doc.reveal
     }
 
+    #[cfg(test)]
+    pub fn select_for_test(&mut self, range: Range<usize>) {
+        self.sel = range;
+    }
+
     pub fn selection(&self) -> Range<usize> {
         self.sel.clone()
     }
@@ -208,6 +215,7 @@ impl Editor {
         self.goal_x = None;
         self.keep_cursor_visible = true;
         window.notify_text_input_changed(&self.focus);
+        cx.emit(EditorEvent::Key);
         cx.notify();
     }
 
@@ -483,7 +491,6 @@ impl EntityInputHandler for Editor {
             .map(|r| self.range_from_utf16(r))
             .or(self.marked.clone())
             .unwrap_or(self.sel.clone());
-        cx.emit(EditorEvent::Key);
         self.replace(range, new_text, false, window, cx);
     }
 
@@ -500,7 +507,6 @@ impl EntityInputHandler for Editor {
             .map(|r| self.range_from_utf16(r))
             .or(self.marked.clone())
             .unwrap_or(self.sel.clone());
-        cx.emit(EditorEvent::Key);
         self.replace(range.clone(), new_text, true, window, cx);
         if let Some(selected) = new_selected_utf16 {
             let start_utf16 = self.offset_to_utf16(range.start);
@@ -801,11 +807,6 @@ impl Render for Editor {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::reveal_codes))
-            .on_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
-                if !event.keystroke.modifiers.platform {
-                    cx.emit(EditorEvent::Key);
-                }
-            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
