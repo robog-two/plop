@@ -24,6 +24,8 @@ actions!(
     ]
 );
 
+/// Keys for moving and editing. Shortcuts that also appear in the menu bar
+/// are bound from the menu data instead.
 pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some("Editor");
     vec![
@@ -37,16 +39,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-right", SelectRight, ctx),
         KeyBinding::new("shift-up", SelectUp, ctx),
         KeyBinding::new("shift-down", SelectDown, ctx),
-        KeyBinding::new("cmd-a", SelectAll, ctx),
         KeyBinding::new("cmd-left", Home, ctx),
         KeyBinding::new("cmd-right", End, ctx),
         KeyBinding::new("home", Home, ctx),
         KeyBinding::new("end", End, ctx),
         KeyBinding::new("enter", Enter, ctx),
-        KeyBinding::new("cmd-v", Paste, ctx),
-        KeyBinding::new("cmd-x", Cut, ctx),
-        KeyBinding::new("cmd-c", Copy, ctx),
-        KeyBinding::new("cmd-shift-r", RevealCodes, ctx),
     ]
 }
 
@@ -80,7 +77,6 @@ struct ParaLayout {
 
 struct Layout {
     paras: Vec<ParaLayout>,
-    content_height: Pixels,
     bounds: Bounds<Pixels>,
 }
 
@@ -131,10 +127,6 @@ impl Editor {
 
     pub fn visible_text(&self) -> &str {
         &self.doc.vis
-    }
-
-    pub fn scroll_y(&self) -> f32 {
-        self.scroll_y.into()
     }
 
     pub fn set_scroll_y(&mut self, y: f32, cx: &mut Context<Self>) {
@@ -659,7 +651,7 @@ impl Element for EditorElement {
         {
             let editor = self.editor.clone();
             scroll_y = editor.update(cx, |e, cx| {
-                e.layout = Some(Layout { paras, content_height, bounds });
+                e.layout = Some(Layout { paras, bounds });
                 let max = (content_height - bounds.size.height + px(PARAGRAPH_GAP * 3.)).max(px(0.));
                 if e.keep_cursor_visible {
                     e.keep_cursor_visible = false;

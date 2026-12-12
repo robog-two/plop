@@ -53,7 +53,7 @@ mod tests {
 
     #[test]
     fn looks_up_keys() {
-        assert_eq!(t("toolbar.sources"), "Sources");
+        assert_eq!(t("file.sources"), "Sources");
     }
 
     #[test]

@@ -116,6 +116,17 @@ pub fn attach_bubble(bubble: NsWindow, parent: NsWindow) {
     }
 }
 
+/// Closes a window that is no longer needed.
+pub fn close(window: NsWindow) {
+    unsafe {
+        let parent: *mut AnyObject = msg_send![window, parentWindow];
+        if !parent.is_null() {
+            let _: () = msg_send![parent, removeChildWindow: window];
+        }
+        let _: () = msg_send![window, close];
+    }
+}
+
 /// Hides a bubble without closing it. A hidden bubble ignores the mouse.
 pub fn set_visible(window: NsWindow, visible: bool) {
     unsafe {

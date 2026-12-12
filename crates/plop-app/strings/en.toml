@@ -1,12 +1,20 @@
 [app]
 name = "Plop"
 
-[toolbar]
+[file]
 save = "Save"
 load = "Load"
 export = "Export"
 recents = "Recents"
 sources = "Sources"
+
+[edit]
+undo = "Undo"
+redo = "Redo"
+cut = "Cut"
+copy = "Copy"
+paste = "Paste"
+select_all = "Select All"
 
 [menu]
 bold = "Bold"
@@ -19,6 +27,8 @@ extract = "Extract to Bubble"
 restore = "Put Back"
 dictionary = "Add to Dictionary"
 reveal_codes = "Reveal Codes"
+file = "File"
+edit = "Edit"
 view = "View"
 quit = "Quit {name}"
 
@@ -43,5 +53,4 @@ file = "Received file {name}"
 
 [accessibility]
 document = "Document"
-toolbar = "Toolbar"
 bubble = "Related passage"

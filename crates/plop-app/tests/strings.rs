@@ -46,8 +46,26 @@ fn rust_files() -> Vec<PathBuf> {
     out
 }
 
+/// Keys written as plain string literals, as the menu data does.
+fn literal_keys() -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    let known = english();
+    for file in rust_files() {
+        if file.ends_with("strings.rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&file).unwrap();
+        for key in known.keys() {
+            if text.contains(&format!("\"{key}\"")) {
+                keys.insert(key.clone());
+            }
+        }
+    }
+    keys
+}
+
 /// Finds every key passed to t("...") or tf("...") in the source.
-fn used_keys() -> BTreeSet<String> {
+fn called_keys() -> BTreeSet<String> {
     let mut keys = BTreeSet::new();
     for file in rust_files() {
         if file.ends_with("strings.rs") {
@@ -71,6 +89,12 @@ fn used_keys() -> BTreeSet<String> {
     keys
 }
 
+fn used_keys() -> BTreeSet<String> {
+    let mut keys = called_keys();
+    keys.extend(literal_keys());
+    keys
+}
+
 fn english() -> std::collections::HashMap<String, String> {
     flatten(&fs::read_to_string(root().join("strings/en.toml")).unwrap())
 }
@@ -78,8 +102,19 @@ fn english() -> std::collections::HashMap<String, String> {
 #[test]
 fn every_key_used_in_code_exists() {
     let strings = english();
-    for key in used_keys() {
+    for key in called_keys() {
         assert!(strings.contains_key(&key), "code uses missing key {key}");
+    }
+}
+
+#[test]
+fn every_menu_label_exists() {
+    let strings = english();
+    for state in [true, false] {
+        let menus = plop_app::menu::menus(plop_app::menu::State { document_open: state });
+        for key in plop_app::menu::label_keys(&menus) {
+            assert!(strings.contains_key(key), "menu uses missing key {key}");
+        }
     }
 }
 

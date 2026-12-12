@@ -12,16 +12,18 @@ use std::time::Duration;
 use bubbles::BubbleHub;
 use editor::{Editor, EditorEvent};
 use gpui::{
-    actions, div, font, point, prelude::*, px, size, App, Bounds, Context, Entity, ExternalPaths, FocusHandle,
-    Focusable, Menu, MenuItem, Role, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
+    actions, div, font, point, prelude::*, px, size, Action, App, Bounds, Context, Entity, ExternalPaths,
+    FocusHandle, Focusable, KeyBinding, Role, TitlebarOptions, Window, WindowBounds, WindowControlArea,
+    WindowHandle, WindowOptions,
 };
 use gpui_platform::application;
 use plop_app::links::file_name;
+use plop_app::menu::{self, Command, Entry};
 use plop_app::paths::{find_sample_package, sources_folder};
 use plop_app::strings::{t, tf};
 use theme::Theme;
 
-actions!(plop, [Quit]);
+actions!(plop, [Quit, Save, Load, Export, Sources, Undo, Redo]);
 
 pub struct Root {
     editor: Entity<Editor>,
@@ -62,6 +64,14 @@ impl Root {
             }
         })
         .detach();
+        // When the document closes, its bubbles close and document menu items switch off.
+        cx.on_release(|root, cx| {
+            if let Some(hub) = root.hub.take() {
+                hub.update(cx, |h, _| h.close_all());
+            }
+            install_menus(cx, false);
+        })
+        .detach();
         let exe = std::env::current_exe().unwrap_or_default();
         let package = find_sample_package(
             std::env::var("PLOP_DOCUMENT").ok().as_deref(),
@@ -93,18 +103,6 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
         self.editor.update(cx, |e, _| e.theme = theme);
-        let button = |id: &'static str, label: String| {
-            div()
-                .id(id)
-                .role(Role::Button)
-                .aria_label(label.clone())
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .hover(move |s| s.bg(theme.button_hover))
-                .child(label)
-        };
         div()
             .size_full()
             .flex()
@@ -112,33 +110,16 @@ impl Render for Root {
             .bg(theme.background)
             .font(font(".SystemUIFont"))
             .text_color(theme.text)
+            .on_action(cx.listener(|this, _: &Sources, _, cx| this.open_sources(cx)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 if let Some(path) = paths.paths().first() {
                     this.status = Some(tf("drop.file", &[("name", &file_name(path))]));
                     cx.notify();
                 }
             }))
-            .child(
-                div()
-                    .id("toolbar")
-                    .role(Role::Toolbar)
-                    .aria_label(t("accessibility.toolbar"))
-                    .h(px(38.))
-                    .pl(px(80.))
-                    .pr_3()
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap_1()
-                    .text_size(px(13.))
-                    .child(button("save", t("toolbar.save")))
-                    .child(button("load", t("toolbar.load")))
-                    .child(button("export", t("toolbar.export")))
-                    .child(button("recents", t("toolbar.recents")))
-                    .child(
-                        button("sources", t("toolbar.sources")).on_click(cx.listener(|this, _, _, cx| this.open_sources(cx))),
-                    ),
-            )
+            // The title bar area. It is empty and keeps the window draggable, and
+            // it keeps text clear of the close, minimize and zoom buttons.
+            .child(div().h(px(TITLE_BAR_HEIGHT)).w_full().flex_shrink_0().window_control_area(WindowControlArea::Drag))
             .child(
                 div()
                     .id("document")
@@ -153,6 +134,70 @@ impl Render for Root {
                 div().h(px(28.)).px(px(72.)).flex().items_center().text_size(px(12.)).text_color(theme.muted).child(text)
             }))
     }
+}
+
+const TITLE_BAR_HEIGHT: f32 = 38.0;
+
+fn action_for(command: Command) -> Box<dyn Action> {
+    match command {
+        Command::Quit => Box::new(Quit),
+        Command::Save => Box::new(Save),
+        Command::Load => Box::new(Load),
+        Command::Export => Box::new(Export),
+        Command::Sources => Box::new(Sources),
+        Command::Undo => Box::new(Undo),
+        Command::Redo => Box::new(Redo),
+        Command::Cut => Box::new(editor::Cut),
+        Command::Copy => Box::new(editor::Copy),
+        Command::Paste => Box::new(editor::Paste),
+        Command::SelectAll => Box::new(editor::SelectAll),
+        Command::RevealCodes => Box::new(editor::RevealCodes),
+    }
+}
+
+fn label(key: &str) -> String {
+    if key == "menu.quit" {
+        tf(key, &[("name", &t("app.name"))])
+    } else {
+        t(key)
+    }
+}
+
+fn to_gpui(menu: &menu::Menu) -> gpui::Menu {
+    let items = menu
+        .entries
+        .iter()
+        .map(|entry| match entry {
+            Entry::Separator => gpui::MenuItem::separator(),
+            Entry::Submenu(m) => gpui::MenuItem::submenu(to_gpui(m)),
+            Entry::Item(i) => gpui::MenuItem::Action {
+                name: label(i.label).into(),
+                action: action_for(i.command),
+                os_action: None,
+                checked: false,
+                disabled: !i.enabled,
+            },
+        })
+        .collect();
+    gpui::Menu { name: label(menu.label).into(), items, disabled: !menu.enabled }
+}
+
+fn install_menus(cx: &mut App, document_open: bool) {
+    let menus = menu::menus(menu::State { document_open });
+    cx.set_menus(menus.iter().map(to_gpui).collect::<Vec<_>>());
+}
+
+fn bind_menu_shortcuts(cx: &mut App) {
+    let menus = menu::menus(menu::State { document_open: true });
+    let bindings: Vec<KeyBinding> = menus
+        .iter()
+        .flat_map(menu::items)
+        .filter_map(|i| {
+            let key = i.shortcut?;
+            KeyBinding::load(key, action_for(i.command), None, false, None, cx).ok()
+        })
+        .collect();
+    cx.bind_keys(bindings);
 }
 
 /// Runs once the main window exists.
@@ -177,12 +222,9 @@ fn after_open(handle: WindowHandle<Root>, cx: &mut App) {
 fn main() {
     application().run(|cx: &mut App| {
         cx.bind_keys(editor::key_bindings());
-        cx.bind_keys([gpui::KeyBinding::new("cmd-q", Quit, None)]);
+        bind_menu_shortcuts(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.set_menus(vec![
-            Menu::new(t("app.name")).items([MenuItem::action(tf("menu.quit", &[("name", &t("app.name"))]), Quit)]),
-            Menu::new(t("menu.view")).items([MenuItem::action(t("menu.reveal_codes"), editor::RevealCodes)]),
-        ]);
+        install_menus(cx, true);
         let bounds = Bounds::centered(None, size(px(760.), px(620.)), cx);
         let window = cx.open_window(
             WindowOptions {

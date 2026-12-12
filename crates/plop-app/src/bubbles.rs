@@ -133,6 +133,15 @@ impl BubbleHub {
         .detach();
     }
 
+    /// Closes the bubble windows, when the document window closes.
+    pub fn close_all(&mut self) {
+        for b in &mut self.bubbles {
+            if let Some(ns) = b.window.take() {
+                platform::close(ns);
+            }
+        }
+    }
+
     pub fn set_anchors(&mut self, anchors: Vec<Anchor>, cx: &mut Context<Self>) {
         self.anchors = anchors;
         // Anchor the bubbles to the first body paragraphs, left and right in turn.
