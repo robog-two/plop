@@ -24,6 +24,36 @@ pub const MAX_STEP: f32 = 5.0;
 pub const REST_DISTANCE: f32 = 0.02;
 /// A speed smaller than this (points per second) counts as stopped.
 pub const REST_SPEED: f32 = 0.2;
+/// Half the collapsed bubble, in points: where the center is from the corner.
+pub const BUBBLE_HALF: f32 = 20.0;
+
+/// How far from a bubble's center the pointer starts to pull it, in points.
+/// Larger makes bubbles notice the pointer from further away.
+pub const MAGNET_RADIUS: f32 = 90.0;
+/// The most a bubble leans toward the pointer, in points. Larger feels more
+/// magnetic but starts to pull bubbles away from their paragraph.
+pub const MAGNET_MAX_LEAN: f32 = 12.0;
+/// Share of the lean that is vertical. Below 1 keeps a bubble level with its
+/// paragraph while it still leans sideways.
+pub const MAGNET_VERTICAL_SHARE: f32 = 0.6;
+/// Within this distance of the center the pull fades out, so a bubble under
+/// the pointer sits still instead of trembling. Points.
+pub const MAGNET_DEAD_ZONE: f32 = 20.0;
+/// A bubble never leans further than this share of its distance to the
+/// pointer, so it cannot reach or pass the pointer and the pointer stays on
+/// the bubble it was on.
+pub const MAGNET_MAX_SHARE_OF_DISTANCE: f32 = 0.6;
+
+/// Window drag: share of each move that the bubble stays behind. Higher
+/// makes a longer, floatier trail.
+pub const WINDOW_LAG_GAIN: f32 = 0.35;
+/// Window drag: the furthest a bubble trails behind, in points.
+pub const WINDOW_LAG_MAX: f32 = 28.0;
+/// Scrolling: share of each scroll step that the bubble stays behind. Lower
+/// than the window value, so a bubble stays tied to its paragraph.
+pub const SCROLL_LAG_GAIN: f32 = 0.12;
+/// Scrolling: the furthest a bubble trails behind, in points.
+pub const SCROLL_LAG_MAX: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec2 {
@@ -80,6 +110,32 @@ pub struct Motion {
     bodies: Vec<Body>,
     typing: bool,
     reduce_motion: bool,
+    pointer: Option<Vec2>,
+}
+
+/// Which kind of movement shifted the resting places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shift {
+    /// The document window moved. macOS moves child windows with it.
+    Window,
+    /// The text scrolled inside the window.
+    Scroll,
+}
+
+/// How far a bubble centered at `center` leans toward `pointer`. Zero at and
+/// beyond the radius (with a zero slope there), at most `MAGNET_MAX_LEAN`.
+pub fn magnet_lean(center: Vec2, pointer: Vec2) -> Vec2 {
+    let d = pointer.minus(center);
+    let dist = d.len();
+    if dist < 1e-3 || dist >= MAGNET_RADIUS {
+        return Vec2::ZERO;
+    }
+    let fade = (1.0 - dist / MAGNET_RADIUS).powi(2);
+    let t = (dist / MAGNET_DEAD_ZONE).min(1.0);
+    let near = t * t * (3.0 - 2.0 * t);
+    let mag = (MAGNET_MAX_LEAN * fade * near).min(dist * MAGNET_MAX_SHARE_OF_DISTANCE);
+    let dir = d.scaled(1.0 / dist);
+    Vec2::new(dir.x * mag, dir.y * mag * MAGNET_VERTICAL_SHARE)
 }
 
 /// Stiffness scale for bubble `index`: fixed by the index, never random.
@@ -114,7 +170,7 @@ impl Motion {
                 settled: false,
             })
             .collect();
-        Self { bodies, typing: false, reduce_motion: false }
+        Self { bodies, typing: false, reduce_motion: false, pointer: None }
     }
 
     pub fn len(&self) -> usize {
@@ -167,6 +223,57 @@ impl Motion {
         }
     }
 
+    /// The pointer in screen points (y down), or None when it is away. Read it
+    /// from `NSEvent.mouseLocation`. Wakes the bubbles only if a lean changed.
+    pub fn set_pointer(&mut self, pointer: Option<Vec2>) {
+        self.pointer = pointer;
+        for i in 0..self.bodies.len() {
+            let want = self.lean_for(i);
+            let b = &mut self.bodies[i];
+            if want.minus(b.target).len() > REST_DISTANCE {
+                b.settled = false;
+            }
+        }
+    }
+
+    fn lean_for(&self, i: usize) -> Vec2 {
+        let b = &self.bodies[i];
+        match self.pointer {
+            Some(p) if b.state == State::Idle && !self.typing && !self.reduce_motion => {
+                magnet_lean(b.rest.plus(Vec2::new(BUBBLE_HALF, BUBBLE_HALF)), p)
+            }
+            _ => Vec2::ZERO,
+        }
+    }
+
+    /// The resting places moved by `delta` on screen (the caller also passes
+    /// the new places to `set_rests`). The bubbles keep their screen position
+    /// in part and trail behind. For `Window`, macOS has already moved the
+    /// child windows by `delta`, so call this once per move event and place the
+    /// bubbles from `position()` afterward; nothing else may add the move.
+    pub fn shifted(&mut self, kind: Shift, delta: Vec2) {
+        if self.reduce_motion {
+            return;
+        }
+        let (gain, cap) = match kind {
+            Shift::Window => (WINDOW_LAG_GAIN, WINDOW_LAG_MAX),
+            Shift::Scroll => (SCROLL_LAG_GAIN, SCROLL_LAG_MAX),
+        };
+        for b in &mut self.bodies {
+            if b.state != State::Idle {
+                continue;
+            }
+            let old = b.offset.len();
+            let mut new = b.offset.minus(delta.scaled(gain));
+            let limit = cap.max(old);
+            if new.len() > limit {
+                new = new.scaled(limit / new.len());
+            }
+            b.offset = new;
+            b.settled = false;
+        }
+    }
+
     /// Top left of bubble `index` right now.
     pub fn position(&self, index: usize) -> Vec2 {
         let b = &self.bodies[index];
@@ -190,7 +297,8 @@ impl Motion {
     pub fn step(&mut self, dt: Duration) {
         let t = dt.as_secs_f32().clamp(0.0, MAX_STEP);
         let still = self.typing || self.reduce_motion;
-        for b in &mut self.bodies {
+        let lean: Vec<Vec2> = (0..self.bodies.len()).map(|i| self.lean_for(i)).collect();
+        for (i, b) in self.bodies.iter_mut().enumerate() {
             if b.state == State::Open {
                 b.vel = Vec2::ZERO;
                 b.settled = true;
@@ -203,6 +311,7 @@ impl Motion {
                 b.settled = true;
                 continue;
             }
+            b.target = lean[i];
             let omega = OMEGA * b.stiffness.sqrt();
             let (ex, vx) = advance(b.offset.x - b.target.x, b.vel.x, omega, DAMPING_RATIO, t);
             let (ey, vy) = advance(b.offset.y - b.target.y, b.vel.y, omega, DAMPING_RATIO, t);
@@ -331,5 +440,127 @@ mod tests {
         let all: Vec<f32> = (0..8).map(stiffness_for).collect();
         assert!(all.windows(2).all(|w| w[0] != w[1]));
         assert!(all.iter().all(|k| (k - 1.0).abs() <= STIFFNESS_SPREAD + 1e-6));
+    }
+
+    fn at(x: f32, y: f32) -> Vec2 {
+        Vec2::new(x, y)
+    }
+
+    #[test]
+    fn magnet_is_continuous_at_the_edge_and_capped() {
+        let c = at(0.0, 0.0);
+        assert_eq!(magnet_lean(c, at(MAGNET_RADIUS, 0.0)), Vec2::ZERO);
+        assert_eq!(magnet_lean(c, at(MAGNET_RADIUS + 50.0, 0.0)), Vec2::ZERO);
+        assert!(magnet_lean(c, at(MAGNET_RADIUS - 0.01, 0.0)).len() < 0.001);
+        let mut last = 0.0;
+        for i in 0..=2000 {
+            let d = i as f32 * 0.05;
+            let l = magnet_lean(c, at(d, 0.0)).len();
+            assert!(l <= MAGNET_MAX_LEAN + 1e-4 && l <= d * MAGNET_MAX_SHARE_OF_DISTANCE + 1e-4);
+            assert!((l - last).abs() < 0.2, "jump at {d}");
+            last = l;
+        }
+    }
+
+    #[test]
+    fn magnet_points_at_the_pointer_and_never_passes_it() {
+        let c = at(50.0, 50.0);
+        for p in [at(80.0, 50.0), at(50.0, 90.0), at(20.0, 20.0), at(52.0, 51.0)] {
+            let l = magnet_lean(c, p);
+            let to = p.minus(c);
+            assert!(l.x * to.x + l.y * to.y >= 0.0);
+            assert!(l.len() < to.len());
+        }
+    }
+
+    #[test]
+    fn bubble_leans_then_returns_when_pointer_leaves() {
+        let mut m = Motion::new(1);
+        m.set_rests(&[at(100.0, 100.0)]);
+        m.set_pointer(Some(at(150.0, 120.0)));
+        for _ in 0..120 {
+            m.step(ms(16));
+        }
+        assert!(m.is_at_rest());
+        assert!(m.offset(0).x > 1.0);
+        m.set_pointer(None);
+        assert!(!m.is_at_rest());
+        for _ in 0..120 {
+            m.step(ms(16));
+        }
+        assert!(m.is_at_rest() && m.offset(0) == Vec2::ZERO);
+    }
+
+    #[test]
+    fn no_pull_while_open_hidden_or_typing() {
+        for how in 0..3 {
+            let mut m = Motion::new(1);
+            m.set_rests(&[at(100.0, 100.0)]);
+            match how {
+                0 => m.set_state(0, State::Open),
+                1 => m.set_state(0, State::Hidden),
+                _ => m.set_typing(true),
+            }
+            m.set_pointer(Some(at(150.0, 120.0)));
+            for _ in 0..60 {
+                m.step(ms(16));
+            }
+            assert_eq!(m.offset(0), Vec2::ZERO, "case {how}");
+        }
+    }
+
+    #[test]
+    fn pointer_that_does_not_change_the_lean_keeps_the_loop_stopped() {
+        let mut m = Motion::new(1);
+        m.set_rests(&[at(100.0, 100.0)]);
+        m.set_pointer(Some(at(400.0, 400.0)));
+        m.step(ms(16));
+        assert!(m.is_at_rest());
+        m.set_pointer(Some(at(401.0, 400.0)));
+        assert!(m.is_at_rest());
+    }
+
+    #[test]
+    fn window_move_trails_then_returns_without_a_double_move() {
+        let mut m = Motion::new(1);
+        m.set_rests(&[at(100.0, 100.0)]);
+        m.step(ms(16));
+        // The window moved 50 right: new rest, and macOS moved the bubble too.
+        m.set_rests(&[at(150.0, 100.0)]);
+        m.shifted(Shift::Window, at(50.0, 0.0));
+        let shown = m.position(0).x;
+        assert!((shown - (150.0 - 50.0 * WINDOW_LAG_GAIN)).abs() < 1e-4);
+        assert!(shown < 150.0 && shown > 100.0);
+        for _ in 0..120 {
+            m.step(ms(16));
+        }
+        assert_eq!(m.position(0), at(150.0, 100.0));
+    }
+
+    #[test]
+    fn scroll_is_tighter_than_window_and_trail_is_capped() {
+        let trail = |kind, d| {
+            let mut m = Motion::new(1);
+            m.set_rests(&[at(0.0, 0.0)]);
+            m.step(ms(16));
+            m.shifted(kind, at(0.0, d));
+            m.offset(0).len()
+        };
+        assert!(trail(Shift::Scroll, 30.0) < trail(Shift::Window, 30.0));
+        assert!((trail(Shift::Window, 10000.0) - WINDOW_LAG_MAX).abs() < 1e-3);
+        assert!((trail(Shift::Scroll, 10000.0) - SCROLL_LAG_MAX).abs() < 1e-3);
+    }
+
+    #[test]
+    fn shifts_do_nothing_with_reduce_motion_or_an_open_bubble() {
+        let mut m = Motion::new(2);
+        m.set_rests(&[at(0.0, 0.0), at(0.0, 80.0)]);
+        m.set_state(1, State::Open);
+        m.shifted(Shift::Window, at(40.0, 0.0));
+        assert_eq!(m.offset(1), Vec2::ZERO);
+        m.set_reduce_motion(true);
+        m.step(ms(16));
+        m.shifted(Shift::Window, at(40.0, 0.0));
+        assert_eq!(m.offset(0), Vec2::ZERO);
     }
 }
