@@ -165,6 +165,13 @@ impl Editor {
         self.sel.clone()
     }
 
+    /// The wrap width the last layout used and the number of wrapped lines, for the self check.
+    pub fn wrap_report(&self) -> Option<(f32, usize)> {
+        let layout = self.layout.as_ref()?;
+        let lines = layout.paras.iter().map(|p| p.line.as_ref().map_or(1, |l| l.wrap_boundaries().len() + 1)).sum();
+        Some((layout.bounds.size.width.into(), lines))
+    }
+
     pub fn paragraph_count(&self) -> usize {
         self.doc.paragraphs().len()
     }

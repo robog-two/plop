@@ -68,14 +68,8 @@ fn frame_of(window: NsWindow) -> Rect {
 }
 
 fn set_frame(window: NsWindow, rect: &Rect) {
-    if frame_of(window) == *rect {
-        return;
-    }
-    let y = primary_screen_height() - rect.y as f64 - rect.h as f64;
-    let frame = NSRect::new(NSPoint::new(rect.x as f64, y), NSSize::new(rect.w as f64, rect.h as f64));
-    unsafe {
-        let _: () = msg_send![window, setFrame: frame, display: Bool::YES, animate: Bool::NO];
-    }
+    // Called inside GPUI updates, so the change is queued until the App is free.
+    crate::platform::queue_frame(window, rect);
 }
 
 /// The part of the screen holding the window that is free of the menu bar and Dock.
@@ -233,6 +227,27 @@ impl Render for Handle {
     }
 }
 
+thread_local! {
+    /// The document window, the handle window and the handle's GPUI window, for the self check.
+    static ATTACHED: std::cell::RefCell<Option<(usize, usize, gpui::AnyWindowHandle)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Self check: one drag step from the document's top right corner by the given
+/// distance, as the handle does. Returns the frame it asked for.
+pub fn check_drag(dx: f32, dy: f32) -> Option<Rect> {
+    let (parent, handle, _) = ATTACHED.with(|a| *a.borrow())?;
+    let (parent, handle) = (parent as NsWindow, handle as NsWindow);
+    let start = frame_of(parent);
+    let drag = Drag { start, grab: Point::new(3.0, 2.0) };
+    let target = Point::new(start.right() + 3.0 + dx, start.y + 2.0 + dy);
+    Some(drag_step(parent, handle, &drag, target))
+}
+
+/// Self check: the handle's GPUI window.
+pub fn check_handle() -> Option<(NsWindow, gpui::AnyWindowHandle)> {
+    ATTACHED.with(|a| *a.borrow()).map(|(_, h, w)| (h as NsWindow, w))
+}
+
 /// Adds the handle to a document window. Call once for each document window.
 pub fn attach<V: 'static + Render>(document: WindowHandle<V>, cx: &mut App) {
     let Some(parent) = document.update(cx, |_, window, _| ns_window(window)).ok().flatten() else { return };
@@ -287,6 +302,7 @@ fn finish<V: 'static + Render>(
     let parent = parent_ptr as NsWindow;
     let Some(handle) = handle_window.update(cx, |_, window, _| ns_window(window)).ok().flatten() else { return };
     handle_cell.set(handle as usize);
+    ATTACHED.with(|a| *a.borrow_mut() = Some((parent_ptr, handle as usize, handle_window.into())));
     attach_child(handle, parent);
     follow(parent, handle);
 
@@ -330,7 +346,7 @@ fn check(
 ) {
     cx.spawn(async move |cx| {
         cx.background_executor().timer(std::time::Duration::from_millis(1200)).await;
-        cx.update(|cx| {
+        cx.update(|_| {
             let level: isize = unsafe { msg_send![handle, level] };
             let can_key: Bool = unsafe { msg_send![handle, canBecomeKeyWindow] };
             let parent_of: *mut AnyObject = unsafe { msg_send![handle, parentWindow] };
@@ -352,18 +368,25 @@ fn check(
                 facts.gpui_view,
                 facts.content == (facts.frame.w, facts.frame.h) && facts.gpui_view == facts.content
             );
-
-            let start = doc;
-            let drag = Drag { start, grab: Point::new(3.0, 2.0) };
-            let target = Point::new(start.right() + 3.0 + 80.0, start.y + 2.0 - 50.0);
-            let frame = drag_step(parent, handle, &drag, target);
-            println!("decor drag {start:?} -> {frame:?}");
-            println!("decor after drag document={:?} handle={:?}", frame_of(parent), frame_of(handle));
-            let small = drag_step(parent, handle, &drag, Point::new(0.0, 5000.0));
-            println!("decor shrink to minimum {small:?} bottom_left_fixed={}", small.x == start.x && small.bottom() == start.bottom());
-            let high = drag_step(parent, handle, &drag, Point::new(5000.0, -5000.0));
-            println!("decor max {high:?} screen={:?}", screen_area(parent));
-
+        });
+        // Drag steps are queued, so each is read back after the main queue has run it.
+        let doc = cx.update(|_| frame_of(parent));
+        let drag = Drag { start: doc, grab: Point::new(3.0, 2.0) };
+        let steps = [
+            ("drag", Point::new(doc.right() + 3.0 + 80.0, doc.y + 2.0 - 50.0)),
+            ("shrink to minimum", Point::new(0.0, 5000.0)),
+            ("max", Point::new(5000.0, -5000.0)),
+        ];
+        for (name, target) in steps {
+            let frame = cx.update(|_| drag_step(parent, handle, &drag, target));
+            cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+            let (document, grip) = cx.update(|_| (frame_of(parent), frame_of(handle)));
+            println!(
+                "decor {name}: asked {frame:?} document {document:?} handle {grip:?} on_corner={}",
+                grip == decor::handle_rect(&document) && document == frame
+            );
+        }
+        cx.update(|cx| {
             #[cfg(feature = "snapshot")]
             if let Ok(path) = std::env::var("PLOP_DECOR_SNAPSHOT") {
                 let result = handle_window.update(cx, |_, window, _| window.render_to_image());

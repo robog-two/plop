@@ -66,9 +66,90 @@ pub fn frame(window: NsWindow) -> Rect {
     flip(frame)
 }
 
+/// Changes a window's frame at once. Only call this when GPUI's App is not
+/// borrowed: AppKit tells GPUI about the new size before this returns, and
+/// GPUI drops that news when the App is busy, so the window would keep laying
+/// out for its old size. Code that runs inside a GPUI update uses
+/// `queue_frame` instead.
 pub fn set_frame(window: NsWindow, rect: &Rect) {
+    if frame(window) == *rect {
+        return;
+    }
     unsafe {
         let _: () = msg_send![window, setFrame: to_ns(rect), display: Bool::YES, animate: Bool::NO];
+    }
+}
+
+/// A frame and visibility waiting to be applied to one window.
+struct Pending {
+    window: usize,
+    frame: Option<Rect>,
+    visible: Option<bool>,
+}
+
+thread_local! {
+    static PENDING: std::cell::RefCell<Vec<Pending>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+extern "C" {
+    static _dispatch_main_q: c_void;
+    fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+}
+
+/// Asks for a window's frame to change, from outside any GPUI update. The
+/// change is made on the main queue, when nothing holds the App, so GPUI hears
+/// about every size change. Only the latest request for a window is kept.
+pub fn queue_frame(window: NsWindow, rect: &Rect) {
+    queue(window, Some(*rect), None);
+}
+
+/// Adds a request to the list. A window already on the list keeps one entry
+/// holding the latest frame and the latest visibility. Returns true when the
+/// request started a new entry.
+fn merge(list: &mut Vec<Pending>, window: usize, frame: Option<Rect>, visible: Option<bool>) -> bool {
+    match list.iter_mut().find(|e| e.window == window) {
+        Some(entry) => {
+            entry.frame = frame.or(entry.frame);
+            entry.visible = visible.or(entry.visible);
+            false
+        }
+        None => {
+            list.push(Pending { window, frame, visible });
+            true
+        }
+    }
+}
+
+fn queue(window: NsWindow, frame: Option<Rect>, visible: Option<bool>) {
+    let first = PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        let was_empty = p.is_empty();
+        if merge(&mut p, window as usize, frame, visible) {
+            // Keep the window alive until its change is made.
+            unsafe {
+                let _: *mut AnyObject = msg_send![window, retain];
+            }
+        }
+        was_empty
+    });
+    if first {
+        unsafe { dispatch_async_f(&_dispatch_main_q as *const c_void, std::ptr::null_mut(), flush_pending) };
+    }
+}
+
+extern "C" fn flush_pending(_: *mut c_void) {
+    let list = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    for entry in list {
+        let window = entry.window as NsWindow;
+        if let Some(rect) = entry.frame {
+            set_frame(window, &rect);
+        }
+        if let Some(visible) = entry.visible {
+            set_visible_now(window, visible);
+        }
+        unsafe {
+            let _: () = msg_send![window, release];
+        }
     }
 }
 
@@ -270,7 +351,18 @@ pub fn close(window: NsWindow) {
 }
 
 /// Hides a bubble without closing it. A hidden bubble ignores the mouse.
+/// If the window has a frame change waiting, this waits with it, so a window
+/// is never shown at the wrong size.
 pub fn set_visible(window: NsWindow, visible: bool) {
+    let waiting = PENDING.with(|p| p.borrow().iter().any(|e| e.window == window as usize));
+    if waiting {
+        queue(window, None, Some(visible));
+    } else {
+        set_visible_now(window, visible);
+    }
+}
+
+fn set_visible_now(window: NsWindow, visible: bool) {
     unsafe {
         let _: () = msg_send![window, setAlphaValue: if visible { 1.0f64 } else { 0.0f64 }];
         let _: () = msg_send![window, setIgnoresMouseEvents: Bool::new(!visible)];
@@ -607,4 +699,28 @@ fn fake_dragging_info_class() -> &'static AnyClass {
         builder.register() as *const AnyClass as usize
     });
     unsafe { &*(class as *const AnyClass) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_latest_frame_wins_and_a_window_has_one_entry() {
+        let mut list = Vec::new();
+        assert!(merge(&mut list, 1, Some(Rect::new(0.0, 0.0, 10.0, 10.0)), None));
+        assert!(merge(&mut list, 2, Some(Rect::new(5.0, 5.0, 10.0, 10.0)), None));
+        assert!(!merge(&mut list, 1, Some(Rect::new(0.0, 0.0, 99.0, 10.0)), None));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].frame, Some(Rect::new(0.0, 0.0, 99.0, 10.0)));
+    }
+
+    #[test]
+    fn visibility_waits_with_the_frame_and_does_not_erase_it() {
+        let mut list = Vec::new();
+        merge(&mut list, 1, Some(Rect::new(0.0, 0.0, 10.0, 10.0)), None);
+        merge(&mut list, 1, None, Some(true));
+        assert_eq!(list[0].frame, Some(Rect::new(0.0, 0.0, 10.0, 10.0)));
+        assert_eq!(list[0].visible, Some(true));
+    }
 }

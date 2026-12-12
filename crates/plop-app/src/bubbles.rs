@@ -619,7 +619,7 @@ impl BubbleHub {
             b.frame = inflate(if moving { &b.open_rect } else { &b.rect }, margin());
             let Some(ns) = b.window else { continue };
             if platform::frame(ns) != b.frame {
-                platform::set_frame(ns, &b.frame);
+                platform::queue_frame(ns, &b.frame);
             }
             let gone = member[i] && self.motion.is_gone(i);
             platform::set_visible(ns, b.shown && !gone);

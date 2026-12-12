@@ -15,6 +15,7 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
     cx.spawn(async move |cx| {
         let wait = |ms: u64| cx.background_executor().timer(Duration::from_millis(ms));
         wait(2500).await;
+        let mut failures = 0usize;
         let main = cx.update(|cx| handle.update(cx, |_, w, _| platform::ns_window(w)).ok().flatten()).unwrap();
         let bubble_windows = |cx: &mut App| hub.read(cx).bubbles.iter().map(|b| b.window()).collect::<Vec<_>>();
 
@@ -90,13 +91,19 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
         println!("bubble 1 accepts pointer before hover: {}", cx.update(|cx| hub.read(cx).motion.accepts_pointer(1)));
         let inside = 20.0 + plop_app::popover::margin() as f64;
         platform::post_mouse(target, 5, inside, inside);
-        wait(500).await;
+        wait(80).await;
+        // Read now: the pointer was put at the droplet's old spot, which the
+        // opened card may not cover, so the card may close again later.
+        let opened = cx.update(|cx| hub.read(cx).bubbles[1].expanded);
+        failures += cx.update(|cx| check_viewports("bubble 1 just opened", handle, &hub, cx));
+        wait(420).await;
+        failures += cx.update(|cx| check_viewports("bubble 1 open", handle, &hub, cx));
         let after = platform::frame(target);
         println!("--- hover on bubble 1: frame {:?} -> {:?}", (before.x, before.y, before.w, before.h), (after.x, after.y, after.w, after.h));
-        let expanded = cx.update(|cx| hub.read(cx).bubbles[1].expanded);
-        println!("bubble 1 expanded {expanded}");
-        if !expanded {
+        println!("bubble 1 expanded {opened}");
+        if !opened {
             println!("FAIL hovering a bubble did not open it");
+            failures += 1;
         }
         // Clicks cannot be sent from inside the process (AppKit input handling
         // ignores them), so the Copy and Dismiss actions are called directly.
@@ -125,6 +132,28 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
         platform::set_frame(main, &f);
         wait(500).await;
         cx.update(|cx| report("after resize by -120,-80", cx));
+        failures += cx.update(|cx| check_viewports("after resize", handle, &hub, cx));
+
+        // Drag the handle, as a person would, and read back the wrap.
+        let wrap = |cx: &mut App| handle.update(cx, |root, _, cx| root.editor.read(cx).wrap_report()).ok().flatten();
+        let before = cx.update(|cx| wrap(cx));
+        // Inside an update, as a real drag is, so the app is borrowed.
+        let asked = cx.update(|_| crate::decor_window::check_drag(-260.0, 0.0));
+        println!("--- handle drag asked {asked:?}");
+        wait(400).await;
+        let after = cx.update(|cx| wrap(cx));
+        println!("wrap before {before:?} after {after:?}");
+        failures += cx.update(|cx| check_viewports("after handle drag", handle, &hub, cx));
+        match (before, after) {
+            (Some(b), Some(a)) if a.0 < b.0 - 1.0 && a.1 != b.1 => println!("ok   wrap width {:.0} -> {:.0}, lines {} -> {}", b.0, a.0, b.1, a.1),
+            _ => {
+                println!("FAIL the editor did not rewrap after the handle drag");
+                failures += 1;
+            }
+        }
+        cx.update(|_| crate::decor_window::check_drag(260.0, 0.0));
+        wait(400).await;
+        failures += cx.update(|cx| check_viewports("after dragging back", handle, &hub, cx));
 
         // Scroll the document.
         cx.update(|cx| handle.update(cx, |root, _, cx| root.editor.update(cx, |e, cx| e.set_scroll_y(260.0, cx))).ok());
@@ -153,7 +182,7 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
         println!("script drop: operation {op} accepted {accepted} received {:?}", platform::take_dropped_links());
         println!("registered drag types {:?}", platform::registered_drag_types(main));
 
-        frame_timing(hub.clone(), cx, &wait).await;
+        failures += frame_timing(handle, hub.clone(), cx, &wait).await;
 
         let count = crate::bubbles::RENDER_COUNT.load(std::sync::atomic::Ordering::Relaxed);
         let nanos = crate::bubbles::RENDER_NANOS.load(std::sync::atomic::Ordering::Relaxed);
@@ -177,6 +206,10 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
         wait(800).await;
         let after = cx.update(|cx| cx.windows().len());
         println!("--- close: windows {before} -> {after}");
+        if failures > 0 {
+            println!("FAIL {failures} viewport or wrap checks failed");
+            std::process::exit(1);
+        }
         if after != 0 {
             println!("FAIL closing the document left {after} windows open");
             std::process::exit(1);
@@ -189,7 +222,13 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
 
 /// Opens and closes a bubble by hover and reports how smooth the change was,
 /// from the times bubble views were built.
-async fn frame_timing(hub: Entity<BubbleHub>, cx: &gpui::AsyncApp, wait: &impl Fn(u64) -> gpui::Task<()>) {
+async fn frame_timing(
+    handle: WindowHandle<Root>,
+    hub: Entity<BubbleHub>,
+    cx: &gpui::AsyncApp,
+    wait: &impl Fn(u64) -> gpui::Task<()>,
+) -> usize {
+    let mut failures = 0;
     use crate::bubbles::{epoch_ms, APPLY_LOG, FRAME_LOG};
     // Bubble 1 was dismissed above and bubble 2 is on the other side.
     let target = 2;
@@ -198,7 +237,10 @@ async fn frame_timing(hub: Entity<BubbleHub>, cx: &gpui::AsyncApp, wait: &impl F
         APPLY_LOG.lock().unwrap().clear();
         let start = epoch_ms();
         cx.update(|cx| hub.update(cx, |h, cx| h.set_hover(target, open, cx)));
-        wait(if open { 700 } else { 900 }).await;
+        wait(60).await;
+        failures += cx.update(|cx| check_viewports(&format!("bubble {target} {label} started"), handle, &hub, cx));
+        wait(if open { 640 } else { 840 }).await;
+        failures += cx.update(|cx| check_viewports(&format!("bubble {target} {label} finished"), handle, &hub, cx));
         let frames: Vec<(usize, f64, u64)> = FRAME_LOG.lock().unwrap().clone();
         let applies: Vec<(f64, u64)> = APPLY_LOG.lock().unwrap().clone();
         let mine: Vec<&(usize, f64, u64)> = frames.iter().filter(|f| f.0 == target).collect();
@@ -222,6 +264,39 @@ async fn frame_timing(hub: Entity<BubbleHub>, cx: &gpui::AsyncApp, wait: &impl F
             applies.len()
         );
     }
+    failures
+}
+
+/// Prints each window's GPUI viewport beside AppKit's content size and frame,
+/// and returns how many do not agree. Earlier checks compared AppKit only.
+fn check_viewports(label: &str, handle: WindowHandle<Root>, hub: &Entity<BubbleHub>, cx: &mut App) -> usize {
+    let mut rows: Vec<(String, Option<(f32, f32)>, Option<platform::NsWindow>)> = Vec::new();
+    let main = handle.update(cx, |_, w, _| (w.viewport_size(), platform::ns_window(w))).ok();
+    rows.push(("main".into(), main.map(|m| (f32::from(m.0.width), f32::from(m.0.height))), main.and_then(|m| m.1)));
+    let bubbles: Vec<_> = hub.read(cx).bubbles.iter().map(|b| b.handle).collect();
+    for (i, h) in bubbles.into_iter().enumerate() {
+        let Some(h) = h else { continue };
+        let got = h.update(cx, |_, w, _| (w.viewport_size(), platform::ns_window(w))).ok();
+        rows.push((format!("bubble {i}"), got.map(|m| (f32::from(m.0.width), f32::from(m.0.height))), got.and_then(|m| m.1)));
+    }
+    if let Some((ns, h)) = crate::decor_window::check_handle() {
+        let size = h.update(cx, |_, w, _| (f32::from(w.viewport_size().width), f32::from(w.viewport_size().height))).ok();
+        rows.push(("handle".into(), size, Some(ns)));
+    }
+    let mut bad = 0;
+    for (name, viewport, ns) in rows {
+        let (Some(viewport), Some(ns)) = (viewport, ns) else { continue };
+        let f = platform::facts(ns);
+        let ok = (viewport.0 - f.content.0).abs() < 0.5
+            && (viewport.1 - f.content.1).abs() < 0.5
+            && (f.content.0 - f.frame.w).abs() < 0.5
+            && (f.content.1 - f.frame.h).abs() < 0.5;
+        println!("viewport {label}: {name} gpui {:.0}x{:.0} content {:.0}x{:.0} frame {:.0}x{:.0} {}", viewport.0, viewport.1, f.content.0, f.content.1, f.frame.w, f.frame.h, if ok { "ok" } else { "FAIL" });
+        if !ok {
+            bad += 1;
+        }
+    }
+    bad
 }
 
 fn rss_kb() -> String {
