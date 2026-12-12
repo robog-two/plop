@@ -2,6 +2,8 @@ mod bubbles;
 mod card;
 mod editor;
 mod glass;
+#[cfg(all(test, feature = "snapshot"))]
+mod key_events_check;
 mod platform;
 mod selfcheck;
 #[cfg(feature = "snapshot")]
