@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/plop-app"]
+members = ["crates/plop-app", "crates/plop-embed", "crates/plop-index"]
 
 # Rust 1.98 stable lacks two std features that gpui 0.3.0 uses. The vendor
 # folders hold the published 0.3.0 source with small fixes:

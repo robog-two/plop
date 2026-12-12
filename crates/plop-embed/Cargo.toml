@@ -1,0 +1,9 @@
+[package]
+name = "plop-embed"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+ort = "=2.0.0-rc.15"
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+thiserror = "2"
