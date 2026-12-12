@@ -521,11 +521,14 @@ pub fn is_file_package(path: &str) -> bool {
 // subclass that accepts links and passes file drags on to the window, where GPUI
 // handles them as before. It does not touch mouse events.
 
-static DROPPED_LINKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static DROPPED_LINKS: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
 
-/// Links dropped since the last call.
-pub fn take_dropped_links() -> Vec<String> {
-    std::mem::take(&mut *DROPPED_LINKS.lock().unwrap())
+/// Links dropped on the given window since the last call. Other windows keep theirs.
+pub fn take_dropped_links(window: NsWindow) -> Vec<String> {
+    let mut all = DROPPED_LINKS.lock().unwrap();
+    let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *all).into_iter().partition(|(w, _)| *w == window as usize);
+    *all = rest;
+    mine.into_iter().map(|(_, link)| link).collect()
 }
 
 const LINK_TYPES: [&str; 3] = ["public.url", "Apple URL pasteboard type", "public.utf8-plain-text"];
@@ -606,7 +609,8 @@ extern "C" fn perform_drag(this: &AnyObject, _: Sel, info: *mut AnyObject) -> Bo
         }
         match link_on(pasteboard_of(info)) {
             Some(link) => {
-                DROPPED_LINKS.lock().unwrap().push(link);
+                let window: *mut AnyObject = msg_send![this, window];
+                DROPPED_LINKS.lock().unwrap().push((window as usize, link));
                 Bool::YES
             }
             None => Bool::NO,

@@ -4089,6 +4089,7 @@ name = "plop-app"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "futures",
  "gpui",
  "gpui_platform",
  "image",

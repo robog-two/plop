@@ -19,6 +19,7 @@ gpui_platform = { version = "=0.3.0", features = ["runtime_shaders", "font-kit"]
 raw-window-handle = "0.6"
 toml = "0.9"
 anyhow = "1"
+futures = "0.3"
 plop-store = { path = "../plop-store" }
 plop-embed = { path = "../plop-embed" }
 plop-index = { path = "../plop-index" }
