@@ -48,7 +48,18 @@ indexing = "Indexing {name}"
 no_text = "No text found in {name}"
 download_failed = "Couldn't download {url}"
 unsupported = "Can't read {extension} files"
+unsupported_unknown = "Can't read {name} because it has no file type"
+unreadable = "Couldn't read {name}"
+duplicate = "{name} is already in this document"
+embed_failed = "Couldn't finish indexing. {detail}"
+index_file_failed = "Couldn't index {name}"
+index_failed = "Couldn't start indexing for {name}. {detail}"
+no_document = "Couldn't add {name} because this document is not on disk"
+wait = "Couldn't add {name} while the document is being saved. Drop it again in a moment"
 open_failed = "Couldn't open {path}"
+
+[model]
+failed = "Couldn't load the model that finds related passages. {detail}"
 
 [document]
 untitled = "Untitled"
@@ -56,7 +67,6 @@ type_name = "Plop Document"
 
 [drop]
 link = "Received link {url}"
-file = "Received file {name}"
 
 [accessibility]
 document = "Document"

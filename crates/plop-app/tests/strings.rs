@@ -19,10 +19,7 @@ const NOT_YET_USED: &[&str] = &[
     "menu.restore",
     "menu.dictionary",
     "bubble.open",
-    "source.indexing",
-    "source.no_text",
     "source.download_failed",
-    "source.unsupported",
 ];
 
 fn root() -> PathBuf {

@@ -12,7 +12,7 @@ mod theme;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bubbles::BubbleHub;
 use editor::{Editor, EditorEvent};
@@ -25,6 +25,10 @@ use gpui_platform::application;
 use plop_app::links::file_name;
 use plop_app::menu::{self, Command, Entry};
 use plop_app::paths::sources_folder;
+use plop_app::related::{self, DocIndex, Model, ModelStatus};
+use plop_app::typing::RETURN_DELAY;
+use plop_index::db::ErrorKind;
+use plop_index::Progress;
 use plop_app::session;
 use plop_app::writer::{problem_text, Writer};
 use plop_store::{Store, StoreError};
@@ -50,6 +54,25 @@ pub struct Root {
     shown_title: String,
     close_warned: bool,
     focus: FocusHandle,
+    /// The language model, loading in the background.
+    model: Model,
+    model_seen: bool,
+    model_problem: Option<String>,
+    /// The open document's indexer and searcher. None in the self check, when
+    /// nothing could be written, and while a package is moving.
+    index: Option<DocIndex>,
+    moving: bool,
+    anchors: Vec<editor::Anchor>,
+    /// Counts searches asked for and edits, so an answer that comes after
+    /// either is thrown away.
+    search_seq: u64,
+    last_key: Option<Instant>,
+    /// The paragraphs of the last search, to see whether scrolling changed them.
+    last_search: Option<Vec<(usize, String)>>,
+    refresh_wanted: bool,
+    last_refresh: Instant,
+    index_status: Option<String>,
+    index_failures: Vec<String>,
 }
 
 /// What the app opens with.
@@ -95,6 +118,21 @@ fn start_document(support: &Path, explicit: Option<&str>) -> Start {
     }
 }
 
+fn index_open_failed(package: &Path, error: &plop_index::IndexError) -> String {
+    tf("source.index_failed", &[("name", &session::display_name(package)), ("detail", &error.to_string())])
+}
+
+/// Says in plain words why a file could not be added.
+fn failure_text(error: &ErrorKind, name: &str) -> String {
+    match error {
+        ErrorKind::Unsupported(ext) if ext.is_empty() => tf("source.unsupported_unknown", &[("name", name)]),
+        ErrorKind::Unsupported(ext) => tf("source.unsupported", &[("extension", ext)]),
+        ErrorKind::NoText => tf("source.no_text", &[("name", name)]),
+        ErrorKind::Unreadable => tf("source.unreadable", &[("name", name)]),
+        ErrorKind::Embed => tf("source.index_file_failed", &[("name", name)]),
+    }
+}
+
 fn sample_mode() -> bool {
     std::env::var("PLOP_SELFCHECK").is_ok() || std::env::var("PLOP_SNAPSHOT").is_ok()
 }
@@ -124,7 +162,11 @@ impl Root {
             let Some(hub) = this.hub.clone() else { return };
             match event {
                 EditorEvent::Key => hub.update(cx, |h, cx| h.key_pressed(cx)),
-                EditorEvent::Anchors(anchors) => hub.update(cx, |h, cx| h.set_anchors(anchors.clone(), cx)),
+                EditorEvent::Anchors(anchors) => {
+                    this.anchors = anchors.clone();
+                    hub.update(cx, |h, cx| h.set_anchors(anchors.clone(), cx));
+                    this.scrolled(cx);
+                }
             }
         })
         .detach();
@@ -146,7 +188,11 @@ impl Root {
                 })
                 .ok();
             }
-            this.update(cx, |this, cx| this.collect_saves(cx)).ok();
+            this.update(cx, |this, cx| {
+                this.collect_saves(cx);
+                this.collect_index(cx);
+            })
+            .ok();
         })
         .detach();
         // The window closing, and the app quitting, write what is not yet on disk.
@@ -166,6 +212,7 @@ impl Root {
         });
         cx.on_app_quit(|this, cx| {
             this.flush(cx);
+            this.close_index(cx);
             async {}
         })
         .detach();
@@ -178,17 +225,40 @@ impl Root {
                 writer.close();
             }
             if let Some(hub) = root.hub.take() {
-                hub.update(cx, |h, _| h.close_all());
+                hub.update(cx, |h, _| {
+                    h.set_searcher(None);
+                    h.close_all();
+                });
             }
+            root.index = None;
             install_menus(cx, false);
         })
         .detach();
         let writer = start.store.map(Writer::start);
         let save_failed = false;
+        // The model loads on its own thread, so the window opens at once.
+        let model_dir = if sample_mode() {
+            None
+        } else {
+            related::model_dir(std::env::current_exe().ok().as_deref(), std::env::current_dir().ok().as_deref())
+        };
+        let model = Model::load_in_background(model_dir);
+        let mut status = start.status;
+        let index = if writer.is_some() && !sample_mode() {
+            match DocIndex::open(&start.package, &model) {
+                Ok(index) => Some(index),
+                Err(error) => {
+                    status.get_or_insert_with(|| index_open_failed(&start.package, &error));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Root {
             editor,
             hub: None,
-            status: start.status,
+            status,
             save_failed,
             package: start.package,
             support,
@@ -199,7 +269,215 @@ impl Root {
             shown_title: String::new(),
             close_warned: false,
             focus: cx.focus_handle(),
+            model,
+            model_seen: sample_mode(),
+            model_problem: None,
+            index,
+            moving: false,
+            anchors: Vec::new(),
+            search_seq: 0,
+            last_key: None,
+            last_search: None,
+            refresh_wanted: true,
+            last_refresh: Instant::now(),
+            index_status: None,
+            index_failures: Vec::new(),
         }
+    }
+
+    /// What the status line says. A save or open problem comes first, then
+    /// what the indexer is doing and what failed, then a model problem.
+    fn status_line(&self) -> Option<String> {
+        if let Some(text) = &self.status {
+            return Some(text.clone());
+        }
+        let parts: Vec<String> = self.index_status.iter().chain(self.index_failures.iter()).cloned().collect();
+        if parts.is_empty() {
+            self.model_problem.clone()
+        } else {
+            Some(parts.join(". "))
+        }
+    }
+
+    /// Gives the bubbles the searcher of the open document.
+    fn attach_searcher(&mut self, cx: &mut Context<Self>) {
+        let searcher = self.index.as_ref().map(|i| i.searcher());
+        if let Some(hub) = self.hub.clone() {
+            hub.update(cx, |h, _| h.set_searcher(searcher));
+        }
+        self.refresh_wanted = true;
+    }
+
+    /// Stops the indexer and closes the document's database connections, so
+    /// the package can be moved or another one opened. Bubbles are emptied.
+    fn close_index(&mut self, cx: &mut Context<Self>) {
+        self.search_seq += 1;
+        if let Some(hub) = self.hub.clone() {
+            hub.update(cx, |h, cx| {
+                h.set_searcher(None);
+                h.clear(cx);
+            });
+        }
+        self.index_status = None;
+        self.index_failures.clear();
+        self.last_search = None;
+        if let Some(index) = self.index.take() {
+            index.close();
+        }
+    }
+
+    /// Starts the indexer and searcher for the current package.
+    fn start_index(&mut self, cx: &mut Context<Self>) {
+        if sample_mode() || self.writer.is_none() || self.index.is_some() {
+            return;
+        }
+        match DocIndex::open(&self.package, &self.model) {
+            Ok(index) => {
+                self.index = Some(index);
+                self.attach_searcher(cx);
+            }
+            Err(error) => {
+                self.status = Some(index_open_failed(&self.package, &error));
+                self.save_failed = false;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Files were dropped on the window. Every one is added.
+    fn add_sources(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(first) = paths.first() else { return };
+        let name = file_name(first);
+        self.index_failures.clear();
+        match &self.index {
+            Some(index) => {
+                index.add_files(&paths);
+                self.index_status = Some(tf("source.indexing", &[("name", &name)]));
+            }
+            None if self.moving => self.index_failures.push(tf("source.wait", &[("name", &name)])),
+            None => self.index_failures.push(tf("source.no_document", &[("name", &name)])),
+        }
+        cx.notify();
+    }
+
+    /// Takes what the indexer reports, and starts a refresh of the bubbles when
+    /// new passages are ready.
+    fn collect_index(&mut self, cx: &mut Context<Self>) {
+        let before = (self.index_status.clone(), self.index_failures.clone(), self.model_problem.clone());
+        if !self.model_seen {
+            match self.model.status() {
+                ModelStatus::Loading => {}
+                ModelStatus::Ready => {
+                    self.model_seen = true;
+                    self.refresh_wanted = true;
+                }
+                ModelStatus::Failed(why) => {
+                    self.model_seen = true;
+                    self.model_problem = Some(tf("model.failed", &[("detail", &why)]));
+                }
+            }
+        }
+        let reports = self.index.as_ref().map(|i| i.poll()).unwrap_or_default();
+        for report in reports {
+            match report {
+                Progress::Queued { name, .. } => self.index_status = Some(tf("source.indexing", &[("name", &name)])),
+                Progress::Duplicate { name } => self.fail_source(tf("source.duplicate", &[("name", &name)])),
+                Progress::Extracted { .. } | Progress::Embedded { .. } => self.refresh_wanted = true,
+                Progress::Failed { name, error, .. } => self.fail_source(failure_text(&error, &name)),
+                Progress::EmbedFailed { detail } => self.fail_source(tf("source.embed_failed", &[("detail", &detail)])),
+                Progress::Idle => {
+                    self.index_status = None;
+                    self.refresh_wanted = true;
+                }
+            }
+        }
+        let typing = self.last_key.is_some_and(|k| k.elapsed() < RETURN_DELAY + Duration::from_millis(150));
+        if self.refresh_wanted && !typing && self.last_refresh.elapsed() >= Duration::from_millis(1500) && self.model_seen {
+            self.refresh_wanted = false;
+            self.last_refresh = Instant::now();
+            self.last_search = None;
+            self.schedule_search(Duration::from_millis(50), cx);
+        }
+        if before != (self.index_status.clone(), self.index_failures.clone(), self.model_problem.clone()) {
+            cx.notify();
+        }
+    }
+
+    fn fail_source(&mut self, text: String) {
+        if !self.index_failures.contains(&text) {
+            self.index_failures.push(text);
+        }
+    }
+
+    /// The paragraphs on screen that are worth searching for, with their numbers.
+    fn visible_paragraphs(&self, cx: &App) -> Vec<(usize, String)> {
+        let editor = self.editor.read(cx);
+        let texts: Vec<&str> = editor.visible_text().split('\n').collect();
+        let shown: Vec<(usize, String)> = self
+            .anchors
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.top.is_some() && !a.heading && !a.empty)
+            .filter_map(|(i, _)| texts.get(i).map(|t| (i, t.to_string())))
+            .collect();
+        related::worth_searching(shown)
+    }
+
+    /// The paragraphs on screen changed because of scrolling or a window resize.
+    fn scrolled(&mut self, cx: &mut Context<Self>) {
+        if self.index.is_none() || self.last_search.as_ref() == Some(&self.visible_paragraphs(cx)) {
+            return;
+        }
+        let wait = self.last_key.map_or(Duration::ZERO, |k| (RETURN_DELAY + Duration::from_millis(50)).saturating_sub(k.elapsed()));
+        self.schedule_search(wait.max(Duration::from_millis(250)), cx);
+    }
+
+    /// Looks for passages after `delay`, unless something newer is asked for
+    /// or the text changes first.
+    fn schedule_search(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.search_seq += 1;
+        let seen = self.search_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |this, cx| {
+                if this.search_seq == seen {
+                    this.search(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Searches for the visible paragraphs off the interface thread and hands
+    /// the answer to the bubbles, if it is still current.
+    fn search(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = &self.index else { return };
+        if self.model.status() != ModelStatus::Ready {
+            return;
+        }
+        let paragraphs = self.visible_paragraphs(cx);
+        self.last_search = Some(paragraphs.clone());
+        let seen = self.search_seq;
+        let searcher = index.searcher();
+        let task = cx.background_executor().spawn(async move {
+            if paragraphs.is_empty() {
+                return Ok(Vec::new());
+            }
+            related::find_related(&searcher, &paragraphs)
+        });
+        cx.spawn(async move |this, cx| {
+            let found = task.await;
+            this.update(cx, |this, cx| {
+                if this.search_seq != seen {
+                    return;
+                }
+                let (Ok(found), Some(hub)) = (found, this.hub.clone()) else { return };
+                hub.update(cx, |h, cx| h.set_related(found, cx));
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn title(&self) -> String {
@@ -222,6 +500,11 @@ impl Root {
         self.edit_count += 1;
         self.close_warned = false;
         self.schedule_write(cx);
+        // Bubbles return one second after the last edit, with passages found
+        // for the new text.
+        self.last_key = Some(Instant::now());
+        self.last_search = None;
+        self.schedule_search(RETURN_DELAY + Duration::from_millis(50), cx);
     }
 
     fn schedule_write(&self, cx: &mut Context<Self>) {
@@ -360,6 +643,13 @@ impl Root {
             return;
         }
         let text = self.editor.read(cx).raw().to_string();
+        if self.writer.is_some() {
+            // Nothing may hold plop.db open while the folder moves, so the
+            // indexer stops and the connections close first. They start again
+            // afterwards.
+            self.close_index(cx);
+            self.moving = true;
+        }
         let Some(writer) = &self.writer else {
             // Nothing could be written before, so the package is made here.
             match Store::create(&target.path) {
@@ -372,6 +662,7 @@ impl Root {
                     session::write_last(&self.support, &self.package).ok();
                     self.status = None;
                     self.save_failed = false;
+                    self.start_index(cx);
                     cx.notify();
                 }
                 Err(error) => self.move_failed(&target.path, &error, cx),
@@ -384,16 +675,21 @@ impl Root {
         let path = target.path;
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { moved.recv() }).await;
-            this.update(cx, |this, cx| match result {
-                Ok(Ok(())) => {
-                    this.package = path;
-                    session::write_last(&this.support, &this.package).ok();
-                    this.status = None;
-                    this.save_failed = false;
-                    cx.notify();
+            this.update(cx, |this, cx| {
+                this.moving = false;
+                match result {
+                    Ok(Ok(())) => {
+                        this.package = path;
+                        session::write_last(&this.support, &this.package).ok();
+                        this.status = None;
+                        this.save_failed = false;
+                        cx.notify();
+                    }
+                    Ok(Err(error)) => this.move_failed(&path, &error, cx),
+                    Err(_) => {}
                 }
-                Ok(Err(error)) => this.move_failed(&path, &error, cx),
-                Err(_) => {}
+                // At the new place when it moved, at the old one when it did not.
+                this.start_index(cx);
             })
             .ok();
         })
@@ -463,6 +759,9 @@ impl Root {
         if !self.flush(cx) {
             return;
         }
+        // The old document's indexer stops and its connections close before
+        // the new document's start.
+        self.close_index(cx);
         if let Some(old) = self.writer.take() {
             old.close();
         }
@@ -477,6 +776,7 @@ impl Root {
             e.set_raw(&text, cx);
             e.resend_anchors(cx);
         });
+        self.start_index(cx);
         cx.notify();
     }
 
@@ -517,12 +817,7 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &Sources, _, cx| this.open_sources(cx)))
             .on_action(cx.listener(|this, _: &Save, _, cx| this.save(cx)))
             .on_action(cx.listener(|this, _: &Open, _, cx| this.open(cx)))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                if let Some(path) = paths.paths().first() {
-                    this.status = Some(tf("drop.file", &[("name", &file_name(path))]));
-                    cx.notify();
-                }
-            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_sources(paths.paths().to_vec(), cx)))
             // The title bar area. It is empty and keeps the window draggable, and
             // it keeps text clear of the close, minimize and zoom buttons.
             .child(div().h(px(TITLE_BAR_HEIGHT)).w_full().flex_shrink_0().window_control_area(WindowControlArea::Drag))
@@ -536,7 +831,7 @@ impl Render for Root {
                     .px(px(72.))
                     .child(self.editor.clone()),
             )
-            .children(self.status.clone().map(|text| {
+            .children(self.status_line().map(|text| {
                 div().h(px(28.)).px(px(72.)).flex().items_center().text_size(px(12.)).text_color(theme.muted).child(text)
             }))
     }
@@ -626,6 +921,7 @@ fn after_open(handle: WindowHandle<Root>, cx: &mut App) {
     handle
         .update(cx, |root, _, cx| {
             root.hub = Some(hub.clone());
+            root.attach_searcher(cx);
             root.editor.update(cx, |e, cx| e.resend_anchors(cx));
         })
         .ok();

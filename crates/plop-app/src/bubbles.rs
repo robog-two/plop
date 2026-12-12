@@ -3,6 +3,7 @@
 //! droplet with the passage bent inside it. Under the pointer it grows into a
 //! plain popover with the passage as regular text.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,8 +17,10 @@ use plop_app::fonts::Weight;
 use plop_app::popover::{self, Layout, PASSAGE_LINE, PASSAGE_PT, TITLE_LINE, TITLE_PT};
 use plop_app::lens::{self, GlassKey};
 use plop_app::sample::{passages, Passage};
+use plop_app::related::Related;
 use plop_app::strings::t;
 use plop_app::transition::{self, inflate, lerp_rect, HoverGate, Transition, DURATION_MS, GRACE_MS};
+use plop_index::Searcher;
 use plop_app::typing::{TypingGate, RETURN_DELAY};
 
 use crate::editor::Anchor;
@@ -49,14 +52,10 @@ pub fn epoch_ms() -> f64 {
 
 pub const BUBBLE_COUNT: usize = 8;
 
-/// The passages to show. Nothing finds real passages yet, so a normal run shows
-/// no bubbles. The sample passages are only for the self check and snapshots.
-fn real_passages() -> Vec<Passage> {
-    if std::env::var("PLOP_SELFCHECK").is_ok() || std::env::var("PLOP_SNAPSHOT").is_ok() {
-        passages()
-    } else {
-        Vec::new()
-    }
+/// The sample passages are only for the self check and snapshots. A normal run
+/// starts with empty bubbles that show nothing until real passages are found.
+fn sample_mode() -> bool {
+    std::env::var("PLOP_SELFCHECK").is_ok() || std::env::var("PLOP_SNAPSHOT").is_ok()
 }
 const METRICS: Metrics = Metrics { size: 40.0, gap: 8.0, inset: 8.0, spacing: 8.0 };
 /// The size of the square the passage is first drawn flat on, in points.
@@ -74,6 +73,14 @@ pub struct Bubble {
     pub side: Side,
     pub paragraph: Option<usize>,
     pub passage: Passage,
+    /// The bubble holds a passage. An empty bubble is never shown.
+    pub active: bool,
+    /// The passage's id in the document's index, and the paragraph text it was
+    /// found for, which Dismiss needs.
+    pub passage_id: i64,
+    pub query: String,
+    /// Counts changes of the passage, so pictures made for an older one are dropped.
+    pub revision: u64,
     pub dismissed: bool,
     /// Whether the popover is wanted open.
     pub expanded: bool,
@@ -115,20 +122,32 @@ pub struct BubbleHub {
     anchors: Vec<Anchor>,
     gate: TypingGate,
     started: Instant,
+    sample: bool,
+    /// Where Dismiss is remembered. None until a document with an index is open.
+    searcher: Option<Arc<Searcher>>,
+    /// Passages dismissed this session, as (paragraph text, passage id), so a
+    /// search that was already running cannot bring one back.
+    dismissed_here: HashSet<(String, i64)>,
 }
 
 impl BubbleHub {
     fn new() -> Self {
-        let bubbles = real_passages()
-            .into_iter()
-            .take(BUBBLE_COUNT)
-            .enumerate()
-            .map(|(i, passage)| {
+        let sample = sample_mode();
+        let mut samples = if sample { passages() } else { Vec::new() }.into_iter();
+        let bubbles = (0..BUBBLE_COUNT)
+            .map(|i| {
+                let passage = samples.next();
+                let active = passage.is_some();
+                let passage = passage.unwrap_or(Passage { title: String::new(), text: String::new() });
                 let layout = Arc::new(card::layout(&passage.title, &passage.text));
                 Bubble {
                     side: if i % 2 == 0 { Side::Left } else { Side::Right },
                     paragraph: None,
                     passage,
+                    active,
+                    passage_id: 0,
+                    query: String::new(),
+                    revision: 0,
                     dismissed: false,
                     expanded: false,
                     shown: false,
@@ -147,7 +166,7 @@ impl BubbleHub {
                 }
             })
             .collect();
-        BubbleHub { bubbles, parent: None, anchors: Vec::new(), gate: TypingGate::default(), started: Instant::now() }
+        BubbleHub { bubbles, parent: None, anchors: Vec::new(), gate: TypingGate::default(), started: Instant::now(), sample, searcher: None, dismissed_here: HashSet::new() }
     }
 
     /// Opens the eight bubble windows and attaches them to the document window.
@@ -177,7 +196,7 @@ impl BubbleHub {
                     window_background: WindowBackgroundAppearance::Transparent,
                     ..Default::default()
                 },
-                move |_, cx| cx.new(|_| BubbleView { hub: view_hub, index, glass: None, card: None }),
+                move |_, cx| cx.new(|_| BubbleView { hub: view_hub, index, revision: 0, glass: None, card: None }),
             );
             let hub = hub.clone();
             cx.spawn(async move |cx| {
@@ -228,6 +247,12 @@ impl BubbleHub {
         self.gate.key_pressed(self.now());
         for b in &mut self.bubbles {
             b.hover = HoverGate::default();
+            // The paragraphs may have moved or changed. What comes back is
+            // found again from the new text.
+            if !self.sample && b.active {
+                b.active = false;
+                b.revision += 1;
+            }
         }
         self.apply(cx);
         cx.spawn(async move |this, cx| {
@@ -248,11 +273,13 @@ impl BubbleHub {
 
     pub fn set_anchors(&mut self, anchors: Vec<Anchor>, cx: &mut Context<Self>) {
         self.anchors = anchors;
-        // Anchor the bubbles to the first body paragraphs, left and right in turn.
-        let body: Vec<usize> =
-            self.anchors.iter().enumerate().filter(|(_, a)| !a.heading && !a.empty).map(|(i, _)| i).collect();
-        for (i, b) in self.bubbles.iter_mut().enumerate() {
-            b.paragraph = body.get(i).copied();
+        if self.sample {
+            // The sample bubbles go on the first body paragraphs, left and right in turn.
+            let body: Vec<usize> =
+                self.anchors.iter().enumerate().filter(|(_, a)| !a.heading && !a.empty).map(|(i, _)| i).collect();
+            for (i, b) in self.bubbles.iter_mut().enumerate() {
+                b.paragraph = body.get(i).copied();
+            }
         }
         self.apply(cx);
     }
@@ -281,6 +308,77 @@ impl BubbleHub {
         b.dismissed = true;
         b.hover = HoverGate::default();
         b.anim = Transition::default();
+        if b.active && !self.sample {
+            let (query, id) = (b.query.clone(), b.passage_id);
+            self.dismissed_here.insert((query.clone(), id));
+            if let Some(searcher) = self.searcher.clone() {
+                // Remembered in the document, off the interface thread.
+                cx.background_executor().spawn(async move { searcher.dismiss(&query, id).ok() }).detach();
+            }
+        }
+        self.apply(cx);
+    }
+
+    /// Sets or removes the searcher Dismiss writes to.
+    pub fn set_searcher(&mut self, searcher: Option<Arc<Searcher>>) {
+        self.searcher = searcher;
+    }
+
+    /// Forgets what the previous document showed.
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.dismissed_here.clear();
+        for b in &mut self.bubbles {
+            if b.active {
+                b.active = false;
+                b.revision += 1;
+            }
+            b.hover = HoverGate::default();
+            b.expanded = false;
+            b.anim = Transition::default();
+        }
+        self.apply(cx);
+    }
+
+    /// Shows the passages found. A bubble the pointer is on keeps its passage,
+    /// and the others take the rest in order.
+    pub fn set_related(&mut self, found: Vec<Related>, cx: &mut Context<Self>) {
+        if self.sample {
+            return;
+        }
+        let now = self.now_ms();
+        let mut found: Vec<Related> =
+            found.into_iter().filter(|r| !self.dismissed_here.contains(&(r.query.clone(), r.hit.passage_id))).collect();
+        let held: Vec<usize> =
+            (0..self.bubbles.len()).filter(|&i| self.bubbles[i].active && (self.bubbles[i].expanded || self.bubbles[i].hover.wants_open(now))).collect();
+        found.retain(|r| !held.iter().any(|&i| self.bubbles[i].passage_id == r.hit.passage_id));
+        let mut incoming = found.into_iter();
+        for i in 0..self.bubbles.len() {
+            if held.contains(&i) {
+                continue;
+            }
+            let b = &mut self.bubbles[i];
+            let Some(r) = incoming.next() else {
+                if b.active {
+                    b.active = false;
+                    b.revision += 1;
+                }
+                continue;
+            };
+            let same = b.active && b.passage_id == r.hit.passage_id && b.query == r.query;
+            b.paragraph = Some(r.paragraph);
+            if same {
+                continue;
+            }
+            b.passage = Passage { title: r.hit.source_title.clone(), text: r.hit.text.clone() };
+            b.passage_id = r.hit.passage_id;
+            b.query = r.query;
+            b.layout = Arc::new(card::layout(&b.passage.title, &b.passage.text));
+            b.active = true;
+            b.dismissed = false;
+            b.hover = HoverGate::default();
+            b.anim = Transition::default();
+            b.revision += 1;
+        }
         self.apply(cx);
     }
 
@@ -312,7 +410,7 @@ impl BubbleHub {
             let members: Vec<usize> = (0..self.bubbles.len())
                 .filter(|&i| {
                     let b = &self.bubbles[i];
-                    b.side == side && !b.dismissed && b.paragraph.and_then(|p| self.anchors.get(p)).is_some_and(|a| a.top.is_some())
+                    b.side == side && b.active && !b.dismissed && b.paragraph.and_then(|p| self.anchors.get(p)).is_some_and(|a| a.top.is_some())
                 })
                 .collect();
             let tops: Vec<f32> =
@@ -365,6 +463,8 @@ impl BubbleHub {
 pub struct BubbleView {
     hub: Entity<BubbleHub>,
     index: usize,
+    /// The passage revision the pictures below were made for.
+    revision: u64,
     /// The droplet picture, kept until the appearance, transparency setting
     /// or screen scale changes.
     glass: Option<(GlassKey, Arc<RenderImage>)>,
@@ -449,6 +549,11 @@ impl BubbleView {
         let (p, active, shown, passage, layout, rect, open_rect, frame, scale, opacity) = {
             let h = hub.read(cx);
             let b = &h.bubbles[index];
+            if self.revision != b.revision {
+                self.revision = b.revision;
+                self.glass = None;
+                self.card = None;
+            }
             let active = b.frozen.is_none() && b.anim.active(h.now_ms());
             (h.progress(index), active, b.shown, b.passage.clone(), b.layout.clone(), b.rect, b.open_rect, b.frame, b.scale, b.opacity)
         };

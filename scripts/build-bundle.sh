@@ -64,6 +64,16 @@ if [ -f crates/plop-app/assets/icon/Plop.icns ]; then
   cp crates/plop-app/assets/icon/Plop.icns "$app/Contents/Resources/Plop.icns"
 fi
 
+# The embedding model, which the app looks for in Resources/models first. It is
+# fetched by scripts/fetch-model.sh into models/ and is not in git.
+model=models/granite-embedding-small-english-r2
+if [ -f "$model/model_quantized.onnx" ] && [ -f "$model/tokenizer.json" ]; then
+  mkdir -p "$app/Contents/Resources/models"
+  cp -Rc "$model" "$app/Contents/Resources/models/" 2>/dev/null || cp -R "$model" "$app/Contents/Resources/models/"
+else
+  echo "No model in $model, so the app will not find related passages. Run scripts/fetch-model.sh" >&2
+fi
+
 # The sample document package: a folder with a sources folder inside.
 : > "$sample/plop.db"
 cp crates/plop-app/sample/document.txt "$sample/sources/notes.txt"
