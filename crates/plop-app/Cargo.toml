@@ -20,11 +20,11 @@ raw-window-handle = "0.6"
 toml = "0.9"
 anyhow = "1"
 unicode-segmentation = "1"
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+image = { version = "0.25", default-features = false }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSString", "NSArray", "NSObject", "NSURL"] }
 
 [features]
 # Lets the app draw its own window to a PNG file (PLOP_SNAPSHOT=path), using
 # GPUI's offscreen renderer. It does not capture the screen.
-snapshot = ["dep:image", "gpui/test-support", "gpui_platform/test-support"]
+snapshot = ["image/png", "gpui/test-support", "gpui_platform/test-support"]

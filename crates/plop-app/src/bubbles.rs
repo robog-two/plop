@@ -1,11 +1,12 @@
 //! The eight bubbles. Each is a small window of its own, attached to the
 //! document window, anchored to a paragraph.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, font, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity, FontWeight,
-    Role, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    div, font, img, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity, FontWeight,
+    RenderImage, Role, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 use plop_app::bubble_layout::{expanded, place, Metrics, Mode, Rect, Side};
 use plop_app::sample::{passages, Passage};
@@ -13,18 +14,21 @@ use plop_app::strings::t;
 use plop_app::typing::{TypingGate, RETURN_DELAY};
 
 use crate::editor::Anchor;
+use crate::glass::{self, Block};
 use crate::platform::{self, NsWindow};
 use crate::theme::Theme;
 use crate::Root;
 
 /// How many times bubble views were built and how long that took, for the self check.
 pub static RENDER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static RASTER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static RASTER_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static RENDER_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub const BUBBLE_COUNT: usize = 8;
 const METRICS: Metrics = Metrics { size: 40.0, gap: 8.0, inset: 8.0, spacing: 8.0 };
 const CARD_WIDTH: f32 = 300.0;
-const CARD_HEIGHT: f32 = 214.0;
+const CARD_HEIGHT: f32 = 232.0;
 /// Space above the document taken by the toolbar.
 const TOOLBAR_HEIGHT: f32 = 40.0;
 
@@ -39,6 +43,7 @@ pub struct Bubble {
     pub mode: Mode,
     pub rect: Rect,
     window: Option<NsWindow>,
+    pub handle: Option<WindowHandle<BubbleView>>,
 }
 
 impl Bubble {
@@ -71,6 +76,7 @@ impl BubbleHub {
                 mode: Mode::Outside,
                 rect: Rect::new(0.0, 0.0, METRICS.size, METRICS.size),
                 window: None,
+                handle: None,
             })
             .collect();
         BubbleHub { bubbles, parent: None, anchors: Vec::new(), gate: TypingGate::default(), started: Instant::now() }
@@ -95,7 +101,7 @@ impl BubbleHub {
                     window_background: WindowBackgroundAppearance::Transparent,
                     ..Default::default()
                 },
-                move |_, cx| cx.new(|_| BubbleView { hub: view_hub, index }),
+                move |_, cx| cx.new(|_| BubbleView { hub: view_hub, index, glass: None }),
             );
             let hub = hub.clone();
             cx.spawn(async move |cx| {
@@ -107,6 +113,7 @@ impl BubbleHub {
                         platform::set_visible(ns, false);
                         hub.update(cx, |h, cx| {
                             h.bubbles[index].window = Some(ns);
+                            h.bubbles[index].handle = Some(handle);
                             h.apply(cx);
                         });
                     }
@@ -223,6 +230,8 @@ impl BubbleHub {
 pub struct BubbleView {
     hub: Entity<BubbleHub>,
     index: usize,
+    /// The bent text, kept until the size or appearance changes.
+    glass: Option<((bool, bool), Arc<RenderImage>)>,
 }
 
 impl Render for BubbleView {
@@ -236,8 +245,44 @@ impl Render for BubbleView {
 }
 
 impl BubbleView {
+    /// The passage drawn flat and bent by the lens, as an image of `w` by `h` points.
+    fn bent_text(&mut self, open: bool, theme: &Theme, passage: &Passage) -> Option<Arc<RenderImage>> {
+        let key = (open, theme.dark);
+        if let Some((cached, image)) = &self.glass {
+            if *cached == key {
+                return Some(image.clone());
+            }
+        }
+        let started = Instant::now();
+        let text = theme.text;
+        let rgba = |c: gpui::Hsla| {
+            let c = gpui::Rgba::from(c);
+            [c.r, c.g, c.b, c.a]
+        };
+        let scale = 2.0;
+        let image = if open {
+            let blocks = [
+                Block { text: &passage.title, x: 14.0, y: 14.0, w: CARD_WIDTH - 28.0, h: 32.0, font_pt: 12.0, line_pt: 15.0, bold: true, rgba: rgba(theme.muted) },
+                Block { text: &passage.text, x: 14.0, y: 52.0, w: CARD_WIDTH - 28.0, h: 124.0, font_pt: 13.0, line_pt: 19.0, bold: false, rgba: rgba(text) },
+            ];
+            let flat = glass::rasterize(CARD_WIDTH, CARD_HEIGHT, scale, &blocks)?;
+            glass::to_image(glass::lens_card(&flat, 0.8, 0.6), flat.w, flat.h)?
+        } else {
+            let canvas = 96.0;
+            let blocks = [Block { text: &passage.text, x: 10.0, y: 12.0, w: canvas - 20.0, h: canvas - 24.0, font_pt: 8.5, line_pt: 10.5, bold: false, rgba: rgba(text) }];
+            let flat = glass::rasterize(canvas, canvas, scale, &blocks)?;
+            let out = (METRICS.size * scale) as usize;
+            glass::to_image(glass::lens_bubble(&flat, out), out, out)?
+        };
+        RASTER_NANOS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        RASTER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.glass = Some((key, image.clone()));
+        Some(image)
+    }
+
     fn build(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::for_appearance(window.appearance());
+        let reduce = platform::reduce_transparency();
         let hub = self.hub.clone();
         let index = self.index;
         let (open, passage) = {
@@ -245,6 +290,7 @@ impl BubbleView {
             let b = &h.bubbles[index];
             (b.expanded && b.shown, b.passage.clone())
         };
+        let image = self.bent_text(open, &theme, &passage);
         let hover_hub = hub.clone();
         let root = div()
             .id(("bubble", index))
@@ -256,9 +302,27 @@ impl BubbleView {
             .on_hover(move |hovered, _, cx| {
                 hover_hub.update(cx, |h, cx| h.set_hover(index, *hovered, cx));
             });
+        let glint = |left: f32, top: f32, w: f32, h: f32| {
+            div().absolute().left(px(left)).top(px(top)).w(px(w)).h(px(h)).rounded_full().bg(theme.glint)
+        };
         if !open {
             return root
-                .child(div().size(px(METRICS.size)).rounded_full().bg(theme.bubble).border_1().border_color(theme.bubble_border))
+                .child(
+                    div()
+                        .relative()
+                        .size(px(METRICS.size))
+                        .child(
+                            div()
+                                .absolute()
+                                .size_full()
+                                .rounded_full()
+                                .bg(theme.glass(theme.bubble, reduce))
+                                .border_1()
+                                .border_color(theme.bubble_border),
+                        )
+                        .children(image.map(|i| img(gpui::ImageSource::Render(i)).absolute().size_full()))
+                        .child(glint(9.0, 4.0, 14.0, 5.0)),
+                )
                 .into_any_element();
         }
         let button = |id: &'static str, label: String| {
@@ -278,19 +342,20 @@ impl BubbleView {
         let dismiss_hub = hub;
         root.child(
             div()
+                .relative()
                 .size_full()
-                .rounded(px(14.))
-                .bg(theme.card)
+                .rounded(px(16.))
+                .overflow_hidden()
+                .bg(theme.glass(theme.card, reduce))
                 .border_1()
                 .border_color(theme.card_border)
-                .p(px(14.))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(theme.muted).child(passage.title))
-                .child(div().flex_1().overflow_hidden().text_size(px(13.)).line_height(px(19.)).child(passage.text))
+                .children(image.map(|i| img(gpui::ImageSource::Render(i)).absolute().size_full()))
+                .child(glint(18.0, 3.0, 90.0, 5.0))
                 .child(
                     div()
+                        .absolute()
+                        .left(px(14.))
+                        .bottom(px(12.))
                         .flex()
                         .gap_1()
                         .child(button("copy", t("bubble.copy")).on_click(move |_, _, cx| {

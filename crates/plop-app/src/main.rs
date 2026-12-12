@@ -1,5 +1,6 @@
 mod bubbles;
 mod editor;
+mod glass;
 mod platform;
 mod selfcheck;
 #[cfg(feature = "snapshot")]
@@ -213,7 +214,7 @@ fn after_open(handle: WindowHandle<Root>, cx: &mut App) {
         })
         .ok();
     #[cfg(feature = "snapshot")]
-    snapshot::render(handle, cx);
+    snapshot::render(handle, hub.clone(), cx);
     if std::env::var("PLOP_SELFCHECK").is_ok() {
         selfcheck::run(handle, hub, cx);
     }
