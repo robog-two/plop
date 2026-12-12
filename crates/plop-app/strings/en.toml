@@ -71,6 +71,7 @@ link = "Received link {url}"
 [accessibility]
 document = "Document"
 bubble = "Related passage"
+resize_window = "Resize window"
 
 [save]
 failed = "Couldn't save {name}. {problem} Your text is still in the window"

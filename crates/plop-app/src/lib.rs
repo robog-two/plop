@@ -4,6 +4,7 @@ pub mod bubble_layout;
 pub mod droplet;
 pub mod fonts;
 pub mod lens;
+pub mod decor;
 pub mod links;
 pub mod menu;
 pub mod paths;

@@ -1,5 +1,6 @@
 mod bubbles;
 mod card;
+mod decor_window;
 mod editor;
 mod glass;
 #[cfg(all(test, feature = "snapshot"))]
@@ -925,6 +926,7 @@ fn after_open(handle: WindowHandle<Root>, cx: &mut App) {
             root.editor.update(cx, |e, cx| e.resend_anchors(cx));
         })
         .ok();
+    decor_window::attach(handle, cx);
     #[cfg(feature = "snapshot")]
     snapshot::render(handle, hub.clone(), cx);
     if std::env::var("PLOP_SELFCHECK").is_ok() {
