@@ -6,8 +6,8 @@
 use crate::bubble_layout::Rect;
 
 /// The artwork's natural size in points, from assets/windowdecor.svg.
-pub const ART_WIDTH: f32 = 74.836868;
-pub const ART_HEIGHT: f32 = 44.220303;
+pub const ART_WIDTH: f32 = 74.83687;
+pub const ART_HEIGHT: f32 = 44.2203;
 
 /// How big the artwork is drawn, as a multiple of its natural size.
 pub const ART_SCALE: f32 = 1.0;

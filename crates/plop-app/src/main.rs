@@ -1,3 +1,4 @@
+mod decor_window;
 mod editor;
 #[cfg(feature = "snapshot")]
 mod snapshot;
@@ -51,7 +52,7 @@ impl Render for Root {
 
 /// Runs once the main window exists.
 fn after_open(handle: WindowHandle<Root>, cx: &mut App) {
-    let _ = &handle;
+    decor_window::attach(handle, cx);
     #[cfg(feature = "snapshot")]
     snapshot::render(handle, cx);
     let _ = cx;
