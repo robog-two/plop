@@ -346,6 +346,32 @@ impl Doc {
         runs
     }
 
+    /// Like `runs`, but cuts the runs at the edges of `mark`, the text an input
+    /// method is composing, and reports whether each piece is inside it.
+    pub fn runs_with_mark(&self, vis: Range<usize>, mark: Option<&Range<usize>>) -> Vec<(usize, Style, bool)> {
+        let mut out = Vec::new();
+        let mut at = vis.start;
+        for (len, style) in self.runs(vis) {
+            let end = at + len;
+            let mut cuts = vec![at];
+            if let Some(m) = mark {
+                for edge in [m.start, m.end] {
+                    if edge > at && edge < end {
+                        cuts.push(edge);
+                    }
+                }
+            }
+            cuts.sort_unstable();
+            cuts.push(end);
+            for pair in cuts.windows(2) {
+                let inside = mark.is_some_and(|m| pair[0] >= m.start && pair[1] <= m.end);
+                out.push((pair[1] - pair[0], style.clone(), inside));
+            }
+            at = end;
+        }
+        out
+    }
+
     pub fn paragraphs(&self) -> Vec<Paragraph> {
         let mut out = Vec::new();
         let mut start = 0;
@@ -531,6 +557,20 @@ mod tests {
     fn runs_cover_a_paragraph_range_only() {
         let doc = parse("<Bold>ab</Bold>\ncd");
         assert_eq!(doc.runs(3..5), vec![(2, Style::default())]);
+    }
+
+    #[test]
+    fn marked_text_is_cut_out_of_runs() {
+        let doc = parse("a<Bold>bcd</Bold>e");
+        let runs = doc.runs_with_mark(0..5, Some(&(2..4)));
+        let shape: Vec<_> = runs.iter().map(|r| (r.0, r.1.bold, r.2)).collect();
+        assert_eq!(shape, vec![(1, false, false), (1, true, false), (2, true, true), (1, false, false)]);
+    }
+
+    #[test]
+    fn runs_without_a_mark_are_not_marked() {
+        let doc = parse("abc");
+        assert_eq!(doc.runs_with_mark(0..3, None), vec![(3, Style::default(), false)]);
     }
 
     #[test]
