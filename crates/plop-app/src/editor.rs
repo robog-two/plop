@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use gpui::{
-    actions, div, fill, font, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context,
+    actions, div, fill, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context,
     CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, FontStyle, FontWeight, GlobalElementId, Hsla, KeyBinding, KeyDownEvent, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
@@ -780,7 +780,7 @@ impl Render for Editor {
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
             .size_full()
-            .font(font(".SystemUIFont"))
+            .font(plop_app::fonts::default_font())
             .text_size(px(17.))
             .text_color(self.theme.text)
             .on_action(cx.listener(Self::backspace))

@@ -1,6 +1,7 @@
 //! Pure logic for the M0 prototype. Nothing here needs a window.
 
 pub mod bubble_layout;
+pub mod fonts;
 pub mod lens;
 pub mod links;
 pub mod menu;

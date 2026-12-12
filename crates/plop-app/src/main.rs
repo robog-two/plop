@@ -13,7 +13,7 @@ use std::time::Duration;
 use bubbles::BubbleHub;
 use editor::{Editor, EditorEvent};
 use gpui::{
-    actions, div, font, point, prelude::*, px, size, Action, App, Bounds, Context, Entity, ExternalPaths,
+    actions, div, point, prelude::*, px, size, Action, App, Bounds, Context, Entity, ExternalPaths,
     FocusHandle, Focusable, KeyBinding, Role, TitlebarOptions, Window, WindowBounds, WindowControlArea,
     WindowHandle, WindowOptions,
 };
@@ -109,7 +109,7 @@ impl Render for Root {
             .flex()
             .flex_col()
             .bg(theme.background)
-            .font(font(".SystemUIFont"))
+            .font(plop_app::fonts::default_font())
             .text_color(theme.text)
             .on_action(cx.listener(|this, _: &Sources, _, cx| this.open_sources(cx)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
