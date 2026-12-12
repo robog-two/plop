@@ -50,9 +50,9 @@ pub struct State {
     pub document_open: bool,
 }
 
-/// Commands the prototype does not do yet. They are shown disabled.
+/// Commands that do not work yet. They are shown disabled.
 fn implemented(command: Command) -> bool {
-    !matches!(command, Command::Save | Command::Open | Command::Export | Command::Undo | Command::Redo)
+    !matches!(command, Command::Export | Command::Undo | Command::Redo)
 }
 
 /// Commands that act on the front document.
@@ -224,12 +224,12 @@ mod tests {
     }
 
     #[test]
-    fn only_sources_works_among_the_file_items() {
+    fn save_open_and_sources_work_and_export_waits() {
         let m = menus(OPEN);
-        assert!(find(&m, Command::Sources).enabled);
-        for c in [Command::Save, Command::Open, Command::Export] {
-            assert!(!find(&m, c).enabled, "{c:?}");
+        for c in [Command::Save, Command::Open, Command::Sources] {
+            assert!(find(&m, c).enabled, "{c:?}");
         }
+        assert!(!find(&m, Command::Export).enabled);
         let open_recent = match &m[1].entries[4] {
             Entry::Submenu(menu) => menu.clone(),
             other => panic!("{other:?}"),

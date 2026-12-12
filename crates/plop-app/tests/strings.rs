@@ -23,7 +23,6 @@ const NOT_YET_USED: &[&str] = &[
     "source.no_text",
     "source.download_failed",
     "source.unsupported",
-    "document.untitled",
 ];
 
 fn root() -> PathBuf {

@@ -1,0 +1,140 @@
+//! Disk writes happen on their own thread so typing never waits for them.
+//! The thread owns the store and handles jobs in order.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread::JoinHandle;
+
+use plop_store::{Store, StoreError};
+
+use crate::strings::tf;
+
+enum Job {
+    Save(String, Sender<Result<i64, StoreError>>),
+    Move(PathBuf, bool, Sender<Result<(), StoreError>>),
+}
+
+pub struct Writer {
+    jobs: Option<Sender<Job>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Writer {
+    pub fn start(mut store: Store) -> Writer {
+        let (tx, rx) = channel::<Job>();
+        let thread = std::thread::spawn(move || {
+            while let Ok(job) = rx.recv() {
+                match job {
+                    Job::Save(text, reply) => {
+                        reply.send(store.save_text(&text)).ok();
+                    }
+                    Job::Move(target, replace, reply) => {
+                        reply.send(store.move_to(&target, replace)).ok();
+                    }
+                }
+            }
+        });
+        Writer { jobs: Some(tx), thread: Some(thread) }
+    }
+
+    /// Queues a save and returns where the answer will arrive.
+    pub fn save(&self, text: String) -> Receiver<Result<i64, StoreError>> {
+        let (tx, rx) = channel();
+        if let Some(jobs) = &self.jobs {
+            jobs.send(Job::Save(text, tx)).ok();
+        }
+        rx
+    }
+
+    pub fn move_to(&self, target: &Path, replace: bool) -> Receiver<Result<(), StoreError>> {
+        let (tx, rx) = channel();
+        if let Some(jobs) = &self.jobs {
+            jobs.send(Job::Move(target.to_path_buf(), replace, tx)).ok();
+        }
+        rx
+    }
+
+    /// Finishes every queued job and closes the store.
+    pub fn close(mut self) {
+        self.jobs = None;
+        if let Some(thread) = self.thread.take() {
+            thread.join().ok();
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.jobs = None;
+        if let Some(thread) = self.thread.take() {
+            thread.join().ok();
+        }
+    }
+}
+
+/// Says what went wrong in plain words, from the strings file.
+pub fn problem_text(error: &StoreError) -> String {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    match error {
+        StoreError::Missing(p) => tf("problem.missing", &[("name", &name(p))]),
+        StoreError::NotAPackage(p) => tf("problem.not_a_package", &[("name", &name(p))]),
+        StoreError::Corrupt(p) => tf("problem.damaged", &[("name", &name(p))]),
+        StoreError::TooNew(p) => tf("problem.too_new", &[("name", &name(p))]),
+        StoreError::Exists(p) => tf("problem.exists", &[("name", &name(p))]),
+        other => tf("problem.disk", &[("detail", &other.to_string())]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_run_in_order_and_close_waits_for_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("A.plop");
+        let writer = Writer::start(Store::create(&path).unwrap());
+        let first = writer.save("one".into());
+        let second = writer.save("two \u{e9}".into());
+        writer.close();
+        assert_eq!(first.recv().unwrap().unwrap(), 1);
+        assert_eq!(second.recv().unwrap().unwrap(), 2);
+        assert_eq!(Store::open(&path).unwrap().load_text().unwrap(), "two \u{e9}");
+    }
+
+    #[test]
+    fn a_move_goes_between_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("A.plop");
+        let to = dir.path().join("B.plop");
+        let writer = Writer::start(Store::create(&from).unwrap());
+        writer.save("before".into());
+        let moved = writer.move_to(&to, false);
+        let after = writer.save("after".into());
+        assert!(moved.recv().unwrap().is_ok());
+        assert!(after.recv().unwrap().is_ok());
+        writer.close();
+        assert!(!from.exists());
+        assert_eq!(Store::open(&to).unwrap().load_text().unwrap(), "after");
+    }
+
+    #[test]
+    fn problems_read_as_plain_sentences() {
+        let text = problem_text(&StoreError::Exists(PathBuf::from("/a/B.plop")));
+        assert_eq!(text, "B.plop already exists");
+        assert!(!problem_text(&StoreError::Missing(PathBuf::from("/a/B.plop"))).contains('{'));
+    }
+
+    #[test]
+    fn a_blocked_move_reports_and_keeps_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("A.plop");
+        let other = dir.path().join("B.plop");
+        Store::create(&other).unwrap();
+        let writer = Writer::start(Store::create(&from).unwrap());
+        assert!(matches!(writer.move_to(&other, false).recv().unwrap(), Err(StoreError::Exists(_))));
+        assert!(writer.save("still here".into()).recv().unwrap().is_ok());
+        writer.close();
+        assert_eq!(Store::open(&from).unwrap().load_text().unwrap(), "still here");
+    }
+}

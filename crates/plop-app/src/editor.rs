@@ -127,6 +127,20 @@ impl Editor {
         &self.doc.raw
     }
 
+    /// Puts a whole new text in the editor, as when another document opens.
+    /// It does not count as an edit.
+    pub fn set_raw(&mut self, raw: &str, cx: &mut Context<Self>) {
+        self.doc = tags::parse(&tags::normalize(raw));
+        self.sel = 0..0;
+        self.reversed = false;
+        self.marked = None;
+        self.goal_x = None;
+        self.scroll_y = px(0.);
+        self.keep_cursor_visible = true;
+        self.last_anchors.clear();
+        cx.notify();
+    }
+
     pub fn visible_text(&self) -> &str {
         &self.doc.vis
     }

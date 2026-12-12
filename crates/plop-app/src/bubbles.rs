@@ -48,6 +48,16 @@ pub fn epoch_ms() -> f64 {
 }
 
 pub const BUBBLE_COUNT: usize = 8;
+
+/// The passages to show. Nothing finds real passages yet, so a normal run shows
+/// no bubbles. The sample passages are only for the self check and snapshots.
+fn real_passages() -> Vec<Passage> {
+    if std::env::var("PLOP_SELFCHECK").is_ok() || std::env::var("PLOP_SNAPSHOT").is_ok() {
+        passages()
+    } else {
+        Vec::new()
+    }
+}
 const METRICS: Metrics = Metrics { size: 40.0, gap: 8.0, inset: 8.0, spacing: 8.0 };
 /// The size of the square the passage is first drawn flat on, in points.
 const DROPLET_CANVAS: f32 = 96.0;
@@ -109,7 +119,7 @@ pub struct BubbleHub {
 
 impl BubbleHub {
     fn new() -> Self {
-        let bubbles = passages()
+        let bubbles = real_passages()
             .into_iter()
             .take(BUBBLE_COUNT)
             .enumerate()
@@ -152,7 +162,8 @@ impl BubbleHub {
         } else {
             (METRICS.size + 2.0 * margin(), METRICS.size + 2.0 * margin())
         };
-        for index in 0..BUBBLE_COUNT {
+        let count = hub.read(cx).bubbles.len();
+        for index in 0..count {
             let view_hub = hub.clone();
             let opened = cx.open_window(
                 WindowOptions {
