@@ -68,6 +68,19 @@ pub fn start_package(explicit: Option<&str>, last: Option<PathBuf>, support: &Pa
     last.unwrap_or_else(|| untitled_package(support))
 }
 
+/// Which package a new blank document uses: an existing untitled one that is
+/// still empty, else a fresh untitled name. Never the last open document.
+pub fn blank_package(support: &Path, exists: impl Fn(&Path) -> bool, is_empty: impl Fn(&Path) -> bool) -> PathBuf {
+    let mut n = 1;
+    loop {
+        let path = if n == 1 { untitled_package(support) } else { support.join(format!("Untitled {n}.plop")) };
+        if !exists(&path) || is_empty(&path) {
+            return path;
+        }
+        n += 1;
+    }
+}
+
 /// Result of turning a name from the save panel into a package path.
 #[derive(Debug, PartialEq, Eq)]
 pub struct SaveTarget {
@@ -139,6 +152,17 @@ mod tests {
         assert_eq!(fresh_untitled(s, |_| false), PathBuf::from("/s/Untitled.plop"));
         let taken = |p: &Path| p == Path::new("/s/Untitled.plop") || p == Path::new("/s/Untitled 2.plop");
         assert_eq!(fresh_untitled(s, taken), PathBuf::from("/s/Untitled 3.plop"));
+    }
+
+    #[test]
+    fn launch_reopens_the_last_document_but_reopen_starts_blank() {
+        let s = Path::new("/s");
+        let last = Some(PathBuf::from("/a/Essay.plop"));
+        assert_eq!(start_package(None, last, s), PathBuf::from("/a/Essay.plop"));
+        let taken = |p: &Path| p == Path::new("/s/Untitled.plop");
+        assert_eq!(blank_package(s, taken, |_| false), PathBuf::from("/s/Untitled 2.plop"));
+        assert_eq!(blank_package(s, taken, |_| true), PathBuf::from("/s/Untitled.plop"));
+        assert_eq!(blank_package(s, |_| false, |_| false), PathBuf::from("/s/Untitled.plop"));
     }
 
     #[test]
