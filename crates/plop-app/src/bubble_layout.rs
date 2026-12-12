@@ -18,6 +18,9 @@ impl Rect {
     pub fn bottom(&self) -> f32 {
         self.y + self.h
     }
+    pub fn intersects(&self, other: &Rect) -> bool {
+        self.x < other.right() && other.x < self.right() && self.y < other.bottom() && other.y < self.bottom()
+    }
     pub fn contains_rect(&self, other: &Rect) -> bool {
         other.x >= self.x && other.y >= self.y && other.right() <= self.right() && other.bottom() <= self.bottom()
     }
@@ -64,8 +67,9 @@ pub fn has_room(side: Side, window: &Rect, screen: &Rect, m: &Metrics) -> bool {
 /// Places the bubbles of one side. `anchors` holds the top of each bubble's
 /// paragraph, in screen points, and the result keeps that order. Bubbles keep
 /// their anchor height, are pushed down when they would overlap, and stay inside
-/// the window's height.
-pub fn place(side: Side, window: &Rect, screen: &Rect, m: &Metrics, anchors: &[f32]) -> Vec<Placement> {
+/// the window's height. Bubbles also stay clear of the `avoid` rectangles, for
+/// example a resize handle in a corner.
+pub fn place(side: Side, window: &Rect, screen: &Rect, m: &Metrics, anchors: &[f32], avoid: &[Rect]) -> Vec<Placement> {
     let mode = if has_room(side, window, screen, m) { Mode::Outside } else { Mode::Inner };
     let x = match (side, mode) {
         (Side::Left, Mode::Outside) => window.x - m.gap - m.size,
@@ -78,7 +82,10 @@ pub fn place(side: Side, window: &Rect, screen: &Rect, m: &Metrics, anchors: &[f
     let mut ys = vec![0.0; anchors.len()];
     let mut next_free = window.y;
     for i in order {
-        let y = anchors[i].max(next_free);
+        let mut y = anchors[i].max(next_free);
+        while let Some(blocker) = avoid.iter().find(|a| Rect::new(x, y, m.size, m.size).intersects(a)) {
+            y = blocker.bottom() + m.spacing;
+        }
         ys[i] = y;
         next_free = y + m.size + m.spacing;
     }
@@ -89,6 +96,10 @@ pub fn place(side: Side, window: &Rect, screen: &Rect, m: &Metrics, anchors: &[f
     for i in order {
         if ys[i] > limit {
             ys[i] = limit;
+        }
+        // Moving up may land on a blocker, so go above it.
+        while let Some(blocker) = avoid.iter().find(|a| Rect::new(x, ys[i], m.size, m.size).intersects(a)) {
+            ys[i] = blocker.y - m.size - m.spacing;
         }
         limit = ys[i] - m.size - m.spacing;
     }
@@ -122,8 +133,8 @@ mod tests {
     #[test]
     fn bubbles_sit_beside_the_window_when_there_is_room() {
         let window = Rect::new(300.0, 100.0, 800.0, 600.0);
-        let left = place(Side::Left, &window, &screen(), &M, &[200.0]);
-        let right = place(Side::Right, &window, &screen(), &M, &[200.0]);
+        let left = place(Side::Left, &window, &screen(), &M, &[200.0], &[]);
+        let right = place(Side::Right, &window, &screen(), &M, &[200.0], &[]);
         assert_eq!(left[0].mode, Mode::Outside);
         assert_eq!(left[0].rect.right(), 292.0);
         assert_eq!(right[0].rect.x, 1108.0);
@@ -133,8 +144,8 @@ mod tests {
     #[test]
     fn a_side_with_no_room_uses_the_inner_margin() {
         let window = Rect::new(10.0, 100.0, 800.0, 600.0);
-        let left = place(Side::Left, &window, &screen(), &M, &[200.0]);
-        let right = place(Side::Right, &window, &screen(), &M, &[200.0]);
+        let left = place(Side::Left, &window, &screen(), &M, &[200.0], &[]);
+        let right = place(Side::Right, &window, &screen(), &M, &[200.0], &[]);
         assert_eq!(left[0].mode, Mode::Inner);
         assert_eq!(left[0].rect.x, 18.0);
         assert_eq!(right[0].mode, Mode::Outside);
@@ -143,8 +154,8 @@ mod tests {
     #[test]
     fn a_full_screen_window_puts_both_sides_in_the_margin() {
         let window = screen();
-        let left = place(Side::Left, &window, &screen(), &M, &[100.0]);
-        let right = place(Side::Right, &window, &screen(), &M, &[100.0]);
+        let left = place(Side::Left, &window, &screen(), &M, &[100.0], &[]);
+        let right = place(Side::Right, &window, &screen(), &M, &[100.0], &[]);
         assert_eq!(left[0].mode, Mode::Inner);
         assert_eq!(right[0].mode, Mode::Inner);
         assert_eq!(right[0].rect.right(), 1432.0);
@@ -163,7 +174,7 @@ mod tests {
     #[test]
     fn close_anchors_are_pushed_apart_in_order() {
         let window = Rect::new(300.0, 100.0, 800.0, 600.0);
-        let out = place(Side::Left, &window, &screen(), &M, &[300.0, 310.0, 305.0]);
+        let out = place(Side::Left, &window, &screen(), &M, &[300.0, 310.0, 305.0], &[]);
         assert_eq!(out[0].rect.y, 300.0);
         assert_eq!(out[2].rect.y, 346.0);
         assert_eq!(out[1].rect.y, 392.0);
@@ -172,7 +183,7 @@ mod tests {
     #[test]
     fn bubbles_stay_inside_the_window_height() {
         let window = Rect::new(300.0, 100.0, 800.0, 600.0);
-        let out = place(Side::Left, &window, &screen(), &M, &[690.0, 695.0, 80.0]);
+        let out = place(Side::Left, &window, &screen(), &M, &[690.0, 695.0, 80.0], &[]);
         for p in &out {
             assert!(p.rect.y >= 100.0 && p.rect.bottom() <= 700.0, "{:?}", p.rect);
         }
@@ -182,12 +193,34 @@ mod tests {
     }
 
     #[test]
+    fn bubbles_stay_clear_of_a_corner_handle() {
+        let window = Rect::new(300.0, 100.0, 800.0, 600.0);
+        // A 30 point handle at the top right corner, partly over the right margin.
+        let handle = Rect::new(1090.0, 100.0, 30.0, 30.0);
+        let out = place(Side::Right, &window, &screen(), &M, &[105.0], &[handle]);
+        assert!(!out[0].rect.intersects(&handle));
+        assert_eq!(out[0].rect.y, 136.0);
+        // Away from the handle nothing changes.
+        let out = place(Side::Right, &window, &screen(), &M, &[300.0], &[handle]);
+        assert_eq!(out[0].rect.y, 300.0);
+    }
+
+    #[test]
+    fn a_bubble_pushed_up_does_not_land_on_a_handle() {
+        let window = Rect::new(300.0, 100.0, 800.0, 600.0);
+        let handle = Rect::new(1090.0, 650.0, 30.0, 30.0);
+        let out = place(Side::Right, &window, &screen(), &M, &[690.0], &[handle]);
+        assert!(!out[0].rect.intersects(&handle));
+        assert!(out[0].rect.y >= window.y && out[0].rect.bottom() <= window.bottom());
+    }
+
+    #[test]
     fn expanded_card_grows_away_from_the_document() {
         let window = Rect::new(500.0, 100.0, 600.0, 600.0);
-        let left = place(Side::Left, &window, &screen(), &M, &[200.0])[0];
+        let left = place(Side::Left, &window, &screen(), &M, &[200.0], &[])[0];
         let card = expanded(Side::Left, left.mode, &left.rect, 300.0, 160.0, &screen());
         assert_eq!(card.right(), left.rect.right());
-        let right = place(Side::Right, &window, &screen(), &M, &[200.0])[0];
+        let right = place(Side::Right, &window, &screen(), &M, &[200.0], &[])[0];
         let card = expanded(Side::Right, right.mode, &right.rect, 300.0, 160.0, &screen());
         assert_eq!(card.x, right.rect.x);
     }
@@ -195,10 +228,10 @@ mod tests {
     #[test]
     fn inner_cards_grow_into_the_document() {
         let window = screen();
-        let left = place(Side::Left, &window, &screen(), &M, &[200.0])[0];
+        let left = place(Side::Left, &window, &screen(), &M, &[200.0], &[])[0];
         let card = expanded(Side::Left, left.mode, &left.rect, 300.0, 160.0, &screen());
         assert_eq!(card.x, left.rect.x);
-        let right = place(Side::Right, &window, &screen(), &M, &[200.0])[0];
+        let right = place(Side::Right, &window, &screen(), &M, &[200.0], &[])[0];
         let card = expanded(Side::Right, right.mode, &right.rect, 300.0, 160.0, &screen());
         assert_eq!(card.right(), right.rect.right());
     }
