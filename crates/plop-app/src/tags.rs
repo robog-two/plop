@@ -181,6 +181,95 @@ pub fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;")
 }
 
+const KNOWN_TAGS: [&str; 6] = ["Bold", "Italic", "Color", "H1", "H2", "H3"];
+
+/// True when the text holds anything but tags.
+fn visible_before(text: &str) -> bool {
+    let mut i = 0;
+    while i < text.len() {
+        match read_tag(&text[i..]) {
+            Some(tag) => i += tag.len,
+            None => return true,
+        }
+    }
+    false
+}
+
+/// The tags the editor knows that are open at the end of `text`, which starts
+/// somewhere in a line, as the text of their opening tags. Only the last line
+/// of `text` counts.
+fn open_tags(text: &str) -> Vec<String> {
+    let line = &text[text.rfind('\n').map_or(0, |i| i + 1)..];
+    let mut open: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+    while i < line.len() {
+        let rest = &line[i..];
+        if let Some(tag) = read_tag(rest) {
+            if KNOWN_TAGS.contains(&tag.name) {
+                if tag.closing {
+                    if let Some(at) = open.iter().rposition(|(n, _)| n == tag.name) {
+                        open.remove(at);
+                    }
+                } else {
+                    open.push((tag.name.to_string(), rest[..tag.len].to_string()));
+                }
+            }
+            i += tag.len;
+        } else if let Some((_, len)) = read_entity(rest) {
+            i += len;
+        } else {
+            i += rest.chars().next().unwrap().len_utf8();
+        }
+    }
+    open.into_iter().map(|(_, text)| text).collect()
+}
+
+fn tag_name(open: &str) -> &str {
+    let inner = &open[1..];
+    &inner[..inner.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(inner.len())]
+}
+
+/// Closing tags for `open`, innermost first, leaving the first `keep` open.
+fn closers(open: &[String], keep: usize) -> String {
+    open[keep.min(open.len())..].iter().rev().map(|t| format!("</{}>", tag_name(t))).collect()
+}
+
+fn openers(open: &[String], skip: usize) -> String {
+    open[skip.min(open.len())..].concat()
+}
+
+/// Makes one line a single heading level, the level of its first character.
+/// Used after two lines are joined: the joined line takes the heading level of
+/// the first line.
+fn one_heading(line: &str) -> String {
+    let doc = parse(line);
+    let Some(first) = doc.atoms.first() else { return line.to_string() };
+    let level = first.style.heading;
+    if doc.atoms.iter().all(|a| a.style.heading == level) {
+        return line.to_string();
+    }
+    let mut out = String::new();
+    let mut i = 0;
+    while i < line.len() {
+        let rest = &line[i..];
+        match read_tag(rest) {
+            Some(tag) => {
+                if !matches!(tag.name, "H1" | "H2" | "H3") {
+                    out.push_str(&rest[..tag.len]);
+                }
+                i += tag.len;
+            }
+            None => {
+                let c = rest.chars().next().unwrap();
+                out.push(c);
+                i += c.len_utf8();
+            }
+        }
+    }
+    let out = if level > 0 { format!("<H{level}>{out}</H{level}>") } else { out };
+    normalize(&out)
+}
+
 /// Escapes each `<` and `&` that does not start a tag or an escape. Also maps
 /// two raw offsets, which must sit between tags, escapes and characters.
 fn escape_strays(raw: &str, marks: [usize; 2]) -> (String, [usize; 2]) {
@@ -226,7 +315,6 @@ pub fn normalize(raw: &str) -> String {
 }
 
 fn normalize_line(line: &str) -> String {
-    const KNOWN: [&str; 6] = ["Bold", "Italic", "Color", "H1", "H2", "H3"];
     enum Piece {
         Text(String),
         Open(String),
@@ -241,7 +329,7 @@ fn normalize_line(line: &str) -> String {
     while i < line.len() {
         let rest = &line[i..];
         if let Some(tag) = read_tag(rest) {
-            if KNOWN.contains(&tag.name) {
+            if KNOWN_TAGS.contains(&tag.name) {
                 if tag.closing {
                     if let Some(at) = stack.iter().rposition(|(n, _, _)| n == tag.name) {
                         let (_, opener, seen) = stack.remove(at);
@@ -376,11 +464,48 @@ impl Doc {
         // Stray brackets are escaped before the edit, so that the edit cannot
         // join them into a tag.
         let (clean, cut) = escape_strays(&self.raw, [at.start, at.end]);
-        let mut raw = String::with_capacity(clean.len() + text.len());
-        raw.push_str(&clean[..cut[0]]);
-        raw.push_str(&escape(text));
-        raw.push_str(&clean[cut[1]..]);
-        normalize(&raw)
+        let [mut start, end] = cut;
+        let joins_lines = clean[start..end].contains('\n');
+        if joins_lines {
+            // A removal that begins at the first character of a line and runs
+            // past its line break takes the whole line, tags included, so the
+            // next line does not inherit them.
+            let line_start = clean[..start].rfind('\n').map_or(0, |i| i + 1);
+            if !visible_before(&clean[line_start..start]) {
+                start = line_start;
+            }
+        }
+        let before = open_tags(&clean[..start]);
+        let mut middle = String::new();
+        let typed = escape(text);
+        let mut lines = typed.split('\n');
+        middle.push_str(lines.next().unwrap_or(""));
+        for line in lines {
+            // A line break inside styled text closes the styles on the first
+            // half and opens them again on the second.
+            middle.push_str(&closers(&before, 0));
+            middle.push('\n');
+            middle.push_str(&openers(&before, 0));
+            middle.push_str(line);
+        }
+        if joins_lines {
+            // The text after the removal keeps the styles it had.
+            let after = open_tags(&clean[..end]);
+            let common = before.iter().zip(&after).take_while(|(a, b)| a == b).count();
+            middle.push_str(&closers(&before, common));
+            middle.push_str(&openers(&after, common));
+        }
+        let first_line = clean[..start].matches('\n').count();
+        let touched = first_line + middle.matches('\n').count();
+        let raw = normalize(&format!("{}{}{}", &clean[..start], middle, &clean[end..]));
+        if !joins_lines {
+            return raw;
+        }
+        raw.split('\n')
+            .enumerate()
+            .map(|(n, line)| if (first_line..=touched).contains(&n) { one_heading(line) } else { line.to_string() })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Style runs for a visible range, as (length in bytes, style).
