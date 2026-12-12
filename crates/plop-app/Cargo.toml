@@ -20,6 +20,8 @@ raw-window-handle = "0.6"
 toml = "0.9"
 anyhow = "1"
 plop-store = { path = "../plop-store" }
+plop-embed = { path = "../plop-embed" }
+plop-index = { path = "../plop-index" }
 unicode-segmentation = "1"
 image = { version = "0.25", default-features = false }
 objc2 = "0.6"

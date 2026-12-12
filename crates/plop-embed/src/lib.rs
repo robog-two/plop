@@ -9,7 +9,7 @@ mod fake;
 mod granite;
 
 pub use fake::FakeEmbedder;
-pub use granite::{GraniteConfig, GraniteEmbedder};
+pub use granite::{GraniteConfig, GraniteEmbedder, GRANITE_MODEL_ID};
 
 /// Number of dimensions in every vector.
 pub const DIM: usize = 384;

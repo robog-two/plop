@@ -8,6 +8,7 @@ pub mod links;
 pub mod menu;
 pub mod paths;
 pub mod popover;
+pub mod related;
 pub mod sample;
 pub mod session;
 pub mod strings;

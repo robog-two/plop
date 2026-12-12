@@ -5,6 +5,9 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use tokenizers::Tokenizer;
 
+/// The id stored with every vector this model makes.
+pub const GRANITE_MODEL_ID: &str = "granite-embedding-small-english-r2-q8-cls-v1";
+
 const MODEL_FILE: &str = "model_quantized.onnx";
 const TOKENIZER_FILE: &str = "tokenizer.json";
 
@@ -138,7 +141,7 @@ impl GraniteEmbedder {
 impl Embedder for GraniteEmbedder {
     fn model_id(&self) -> &str {
         // Bump the suffix if pooling, truncation or normalization change.
-        "granite-embedding-small-english-r2-q8-cls-v1"
+        GRANITE_MODEL_ID
     }
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vector>, EmbedError> {

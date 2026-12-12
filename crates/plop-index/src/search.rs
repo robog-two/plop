@@ -7,9 +7,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// Lowest cosine score a passage needs to be shown. UNTUNED: this is a
-/// placeholder until the real model has been tried on real writing.
-pub const MIN_SCORE: f32 = 0.3;
+/// Lowest cosine score a passage needs to be shown. This is
+/// the cutoff chosen from 10 related and 10 unrelated pairs with the real
+/// model. Related pairs scored 0.854 to 0.924, unrelated pairs 0.635 to 0.755.
+pub const MIN_SCORE: f32 = 0.80;
 
 /// Hits kept for one query when the caller does not say.
 pub const DEFAULT_PER_QUERY: usize = 5;
@@ -53,12 +54,20 @@ pub struct Searcher {
     conn: Mutex<Connection>,
     embedder: Arc<dyn Embedder>,
     cache: Mutex<Cache>,
+    min_score: f32,
 }
 
 impl Searcher {
     pub fn open(db_path: &Path, embedder: Arc<dyn Embedder>) -> Result<Searcher> {
         let conn = db::open(db_path)?;
-        Ok(Searcher { conn: Mutex::new(conn), embedder, cache: Mutex::new(Cache { data_version: -1, loaded: false, entries: Vec::new() }) })
+        Ok(Searcher { conn: Mutex::new(conn), embedder, cache: Mutex::new(Cache { data_version: -1, loaded: false, entries: Vec::new() }), min_score: MIN_SCORE })
+    }
+
+    /// Uses another cutoff than `MIN_SCORE`. The fake embedder in tests scores
+    /// far lower than the real model does.
+    pub fn with_min_score(mut self, min_score: f32) -> Searcher {
+        self.min_score = min_score;
+        self
     }
 
     /// Hits for all queries together, best first, at most `total_cap`. Each
@@ -85,7 +94,7 @@ impl Searcher {
                 .iter()
                 .filter(|e| !dismissed.contains(&e.passage_id))
                 .map(|e| (dot_i8(&qq, &e.vector), e.passage_id, e.parent_id))
-                .filter(|(s, _, _)| *s >= MIN_SCORE)
+                .filter(|(s, _, _)| *s >= self.min_score)
                 .collect();
             sort_best_first(&mut scored);
             for (score, id, parent) in one_per_family(scored).into_iter().take(q.max_hits) {

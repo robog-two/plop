@@ -58,7 +58,7 @@ fn an_indexed_text_file_is_found_by_a_related_query() {
     let (ix, _rx) = start(&dir, e.clone());
     ix.add_file(&file);
     ix.wait_idle();
-    let s = Searcher::open(&db_path(&dir), e).unwrap();
+    let s = Searcher::open(&db_path(&dir), e).unwrap().with_min_score(0.3);
     let hits = s.search(&[Query::new("does coffee caffeine improve alertness")], 5).unwrap();
     assert!(!hits.is_empty());
     assert!(hits[0].text.contains("alertness"));
@@ -137,13 +137,13 @@ fn a_dismissed_passage_stays_gone_after_reopening() {
     drop(ix);
     let q = "does coffee caffeine improve alertness";
     let id = {
-        let s = Searcher::open(&db_path(&dir), e.clone()).unwrap();
+        let s = Searcher::open(&db_path(&dir), e.clone()).unwrap().with_min_score(0.3);
         let id = s.search(&[Query::new(q)], 5).unwrap()[0].passage_id;
         s.dismiss(q, id).unwrap();
         assert!(s.search(&[Query::new(q)], 5).unwrap().iter().all(|h| h.passage_id != id));
         id
     };
-    let s = Searcher::open(&db_path(&dir), e).unwrap();
+    let s = Searcher::open(&db_path(&dir), e).unwrap().with_min_score(0.3);
     assert!(s.search(&[Query::new(q)], 5).unwrap().iter().all(|h| h.passage_id != id));
     // Other query texts still see it.
     let other = s.search(&[Query::new("Does coffee caffeine improve alertness?")], 5).unwrap();
