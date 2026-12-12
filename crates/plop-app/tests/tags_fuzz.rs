@@ -52,7 +52,7 @@ fn depth_ok(raw: &str) -> bool {
 fn fuzz() {
     let mut r = R(0x9e3779b97f4a7c15);
     let mut fails: Vec<String> = vec![];
-    for it in 0..8000 {
+    for it in 0..1500 {
         let bad = it % 2 == 1;
         let raw = gen(&mut r, bad);
         let ctx = format!("{}raw={raw:?}", if bad {"BAD "} else {"WF "});

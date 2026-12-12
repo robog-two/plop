@@ -140,7 +140,7 @@ impl Editor {
         self.doc.reveal
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "snapshot"))]
     pub fn select_for_test(&mut self, range: Range<usize>) {
         self.sel = range;
     }

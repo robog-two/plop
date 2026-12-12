@@ -153,6 +153,20 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
         let cards = crate::bubbles::CARD_COUNT.load(std::sync::atomic::Ordering::Relaxed);
         let card_nanos = crate::bubbles::CARD_NANOS.load(std::sync::atomic::Ordering::Relaxed);
         println!("--- popover pictures built {cards} average {} microseconds", card_nanos / cards.max(1) / 1000);
+        // Closing the document closes its bubble windows. This crashed once
+        // when the bubble windows had their class switched, so it stays checked.
+        let before = cx.update(|cx| cx.windows().len());
+        cx.update(|cx| {
+            handle.update(cx, |_, w, _| w.remove_window()).ok();
+        });
+        wait(800).await;
+        let after = cx.update(|cx| cx.windows().len());
+        println!("--- close: windows {before} -> {after}");
+        if after != 0 {
+            println!("FAIL closing the document left {after} windows open");
+            std::process::exit(1);
+        }
+        println!("ok   closing the document closes every window without crashing");
         cx.update(|cx| cx.quit());
     })
     .detach();

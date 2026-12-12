@@ -5,6 +5,7 @@
 //! window is opened that way, then given a normal level, attached to the
 //! document window as a child, and made unable to become the key window.
 
+use std::ffi::c_void;
 use std::sync::Mutex;
 
 use gpui::Window;
@@ -84,8 +85,93 @@ pub fn is_key_window(window: NsWindow) -> bool {
     key.as_bool()
 }
 
-extern "C" fn no(_: &AnyObject, _: Sel) -> Bool {
-    Bool::NO
+/// Marks a window so that it can never become the key or main window, and
+/// leaves its class alone.
+///
+/// The obvious way is to give the window a subclass that answers NO, by
+/// switching its class with `object_setClass`. That crashes when the window is
+/// closed. AppKit watches a window with key value observing (it registers an
+/// observer for `_windowLayerContext` on the window itself), and key value
+/// observing works by switching the object's class to a hidden subclass. The
+/// class switch replaces that hidden subclass, so when the window is released
+/// AppKit tries to remove its observer, finds none, and throws. The exception
+/// passes through GPUI's `dealloc_window`, which cannot unwind, and the whole
+/// process aborts.
+///
+/// So the class is left alone. The two methods are replaced once on GPUI's own
+/// window classes, and answer NO only for windows carrying a tag set here.
+pub fn never_key(window: NsWindow) {
+    install_key_overrides();
+    unsafe {
+        let yes: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: Bool::YES];
+        objc_setAssociatedObject(window, &NEVER_KEY_TAG as *const u8 as *const c_void, yes, OBJC_ASSOCIATION_RETAIN);
+    }
+}
+
+/// Whether `never_key` was called for the window.
+pub fn is_never_key(window: NsWindow) -> bool {
+    unsafe { !objc_getAssociatedObject(window, &NEVER_KEY_TAG as *const u8 as *const c_void).is_null() }
+}
+
+static NEVER_KEY_TAG: u8 = 0;
+const OBJC_ASSOCIATION_RETAIN: usize = 0x301;
+
+extern "C" {
+    fn objc_setAssociatedObject(object: *mut AnyObject, key: *const c_void, value: *mut AnyObject, policy: usize);
+    fn objc_getAssociatedObject(object: *mut AnyObject, key: *const c_void) -> *mut AnyObject;
+    fn class_getInstanceMethod(class: *const AnyClass, name: Sel) -> *const c_void;
+    fn method_getImplementation(method: *const c_void) -> *const c_void;
+    fn method_getTypeEncoding(method: *const c_void) -> *const std::ffi::c_char;
+    fn class_replaceMethod(class: *const AnyClass, name: Sel, imp: *const c_void, types: *const std::ffi::c_char) -> *const c_void;
+}
+
+type Originals = Vec<(usize, Sel, usize)>;
+/// The replaced methods: class, selector and the implementation that was there.
+static ORIGINALS: Mutex<Originals> = Mutex::new(Vec::new());
+
+fn original_for(this: &AnyObject, sel: Sel) -> Option<extern "C" fn(&AnyObject, Sel) -> Bool> {
+    let originals = ORIGINALS.lock().unwrap();
+    let mut class = Some(this.class());
+    while let Some(c) = class {
+        let found = originals.iter().find(|(k, s, _)| *k == c as *const AnyClass as usize && *s == sel);
+        if let Some((_, _, imp)) = found {
+            return Some(unsafe { std::mem::transmute::<usize, extern "C" fn(&AnyObject, Sel) -> Bool>(*imp) });
+        }
+        class = c.superclass();
+    }
+    None
+}
+
+extern "C" fn can_become_key_or_main(this: &AnyObject, sel: Sel) -> Bool {
+    if is_never_key(this as *const AnyObject as *mut AnyObject) {
+        return Bool::NO;
+    }
+    original_for(this, sel).map_or(Bool::YES, |original| original(this, sel))
+}
+
+fn install_key_overrides() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for class_name in [c"GPUIPanel", c"GPUIWindow"] {
+            let Some(class) = AnyClass::get(class_name) else { continue };
+            for sel in [sel!(canBecomeKeyWindow), sel!(canBecomeMainWindow)] {
+                unsafe {
+                    let method = class_getInstanceMethod(class, sel);
+                    if method.is_null() {
+                        continue;
+                    }
+                    let original = method_getImplementation(method) as usize;
+                    ORIGINALS.lock().unwrap().push((class as *const AnyClass as usize, sel, original));
+                    class_replaceMethod(
+                        class,
+                        sel,
+                        can_become_key_or_main as extern "C" fn(&AnyObject, Sel) -> Bool as *const c_void,
+                        method_getTypeEncoding(method),
+                    );
+                }
+            }
+        }
+    });
 }
 
 /// Makes a pop up window into a bubble that belongs to `parent`: normal level,
@@ -93,15 +179,7 @@ extern "C" fn no(_: &AnyObject, _: Sel) -> Bool {
 /// so a click cannot take the keyboard from the document.
 pub fn attach_bubble(bubble: NsWindow, parent: NsWindow) {
     unsafe {
-        static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let class = *CLASS.get_or_init(|| {
-            let base: &AnyClass = (*bubble).class();
-            let mut builder = ClassBuilder::new(c"PlopBubblePanel", base).expect("class name is free");
-            builder.add_method(sel!(canBecomeKeyWindow), no as extern "C" fn(_, _) -> Bool);
-            builder.add_method(sel!(canBecomeMainWindow), no as extern "C" fn(_, _) -> Bool);
-            builder.register() as *const AnyClass as usize
-        });
-        object_setClass(bubble, class as *const AnyClass);
+        never_key(bubble);
 
         let _: () = msg_send![bubble, setLevel: NS_NORMAL_WINDOW_LEVEL];
         let _: () = msg_send![bubble, setCollectionBehavior: NS_COLLECTION_FULL_SCREEN_AUXILIARY];
