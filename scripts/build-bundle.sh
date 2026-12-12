@@ -10,7 +10,8 @@
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-out="$root/target/m0"
+target_dir="${CARGO_TARGET_DIR:-$root/target}"
+out="$target_dir/m0"
 app="$out/Plop.app"
 sample="$out/Sample.plop"
 
@@ -58,7 +59,7 @@ cargo build --release -p plop-app
 
 rm -rf "$app" "$sample"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$sample/sources"
-cp target/release/plop-app "$app/Contents/MacOS/plop-app"
+cp "$target_dir/release/plop-app" "$app/Contents/MacOS/plop-app"
 write_plist "$app/Contents/Info.plist"
 if [ -f crates/plop-app/assets/icon/Plop.icns ]; then
   cp crates/plop-app/assets/icon/Plop.icns "$app/Contents/Resources/Plop.icns"
