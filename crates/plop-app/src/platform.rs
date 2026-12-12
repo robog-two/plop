@@ -1,0 +1,414 @@
+//! The parts of macOS that GPUI does not cover: bubble windows that belong to
+//! the document window, and dropped web links.
+//!
+//! GPUI opens a pop up window above every app and on every Space. A bubble
+//! window is opened that way, then given a normal level, attached to the
+//! document window as a child, and made unable to become the key window.
+
+use std::sync::Mutex;
+
+use gpui::Window;
+use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+use objc2::{class, msg_send, sel};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use plop_app::bubble_layout::Rect;
+use plop_app::links::extract_url;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+pub type NsWindow = *mut AnyObject;
+
+extern "C" {
+    fn object_setClass(object: *mut AnyObject, class: *const AnyClass) -> *const AnyClass;
+}
+
+const NS_WINDOW_ABOVE: isize = 1;
+const NS_NORMAL_WINDOW_LEVEL: isize = 0;
+const NS_COLLECTION_FULL_SCREEN_AUXILIARY: usize = 1 << 8;
+const NS_DRAG_OPERATION_COPY: usize = 1;
+
+/// The NSWindow behind a GPUI window.
+pub fn ns_window(window: &Window) -> Option<NsWindow> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return None };
+    let view = handle.ns_view.as_ptr() as *mut AnyObject;
+    let ns_window: NsWindow = unsafe { msg_send![view, window] };
+    (!ns_window.is_null()).then_some(ns_window)
+}
+
+fn primary_screen_height() -> f64 {
+    unsafe {
+        let screens: *mut AnyObject = msg_send![class!(NSScreen), screens];
+        let first: *mut AnyObject = msg_send![screens, objectAtIndex: 0usize];
+        let frame: NSRect = msg_send![first, frame];
+        frame.size.height
+    }
+}
+
+/// Converts between AppKit's rectangles (origin at the bottom left of the
+/// primary screen) and ours (origin at the top left).
+fn flip(frame: NSRect) -> Rect {
+    let top = primary_screen_height() - frame.origin.y - frame.size.height;
+    Rect::new(frame.origin.x as f32, top as f32, frame.size.width as f32, frame.size.height as f32)
+}
+
+fn to_ns(rect: &Rect) -> NSRect {
+    let y = primary_screen_height() - rect.y as f64 - rect.h as f64;
+    NSRect::new(NSPoint::new(rect.x as f64, y), NSSize::new(rect.w as f64, rect.h as f64))
+}
+
+pub fn frame(window: NsWindow) -> Rect {
+    let frame: NSRect = unsafe { msg_send![window, frame] };
+    flip(frame)
+}
+
+pub fn set_frame(window: NsWindow, rect: &Rect) {
+    unsafe {
+        let _: () = msg_send![window, setFrame: to_ns(rect), display: Bool::YES, animate: Bool::NO];
+    }
+}
+
+/// The part of the screen holding the window that is free of the menu bar and Dock.
+pub fn screen_area(window: NsWindow) -> Rect {
+    unsafe {
+        let mut screen: *mut AnyObject = msg_send![window, screen];
+        if screen.is_null() {
+            screen = msg_send![class!(NSScreen), mainScreen];
+        }
+        let visible: NSRect = msg_send![screen, visibleFrame];
+        flip(visible)
+    }
+}
+
+pub fn is_key_window(window: NsWindow) -> bool {
+    let key: Bool = unsafe { msg_send![window, isKeyWindow] };
+    key.as_bool()
+}
+
+extern "C" fn no(_: &AnyObject, _: Sel) -> Bool {
+    Bool::NO
+}
+
+/// Makes a pop up window into a bubble that belongs to `parent`: normal level,
+/// behind other apps whenever the parent is, no shadow, and never key or main,
+/// so a click cannot take the keyboard from the document.
+pub fn attach_bubble(bubble: NsWindow, parent: NsWindow) {
+    unsafe {
+        static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let class = *CLASS.get_or_init(|| {
+            let base: &AnyClass = (*bubble).class();
+            let mut builder = ClassBuilder::new(c"PlopBubblePanel", base).expect("class name is free");
+            builder.add_method(sel!(canBecomeKeyWindow), no as extern "C" fn(_, _) -> Bool);
+            builder.add_method(sel!(canBecomeMainWindow), no as extern "C" fn(_, _) -> Bool);
+            builder.register() as *const AnyClass as usize
+        });
+        object_setClass(bubble, class as *const AnyClass);
+
+        let _: () = msg_send![bubble, setLevel: NS_NORMAL_WINDOW_LEVEL];
+        let _: () = msg_send![bubble, setCollectionBehavior: NS_COLLECTION_FULL_SCREEN_AUXILIARY];
+        let _: () = msg_send![bubble, setHidesOnDeactivate: Bool::NO];
+        let _: () = msg_send![bubble, setBecomesKeyOnlyIfNeeded: Bool::YES];
+        let _: () = msg_send![bubble, setFloatingPanel: Bool::NO];
+        let _: () = msg_send![bubble, setHasShadow: Bool::NO];
+        let _: () = msg_send![bubble, setOpaque: Bool::NO];
+        let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
+        let _: () = msg_send![bubble, setBackgroundColor: clear];
+        let _: () = msg_send![parent, addChildWindow: bubble, ordered: NS_WINDOW_ABOVE];
+    }
+}
+
+/// Hides a bubble without closing it. A hidden bubble ignores the mouse.
+pub fn set_visible(window: NsWindow, visible: bool) {
+    unsafe {
+        let _: () = msg_send![window, setAlphaValue: if visible { 1.0f64 } else { 0.0f64 }];
+        let _: () = msg_send![window, setIgnoresMouseEvents: Bool::new(!visible)];
+    }
+}
+
+/// Facts about a window, for the self check.
+#[derive(Debug)]
+pub struct WindowFacts {
+    pub level: isize,
+    pub is_key: bool,
+    pub can_become_key: bool,
+    pub alpha: f64,
+    pub ignores_mouse: bool,
+    pub has_parent: bool,
+    pub child_count: usize,
+    pub collection_behavior: usize,
+    pub frame: Rect,
+}
+
+pub fn facts(window: NsWindow) -> WindowFacts {
+    unsafe {
+        let level: isize = msg_send![window, level];
+        let can_become_key: Bool = msg_send![window, canBecomeKeyWindow];
+        let alpha: f64 = msg_send![window, alphaValue];
+        let ignores: Bool = msg_send![window, ignoresMouseEvents];
+        let parent: *mut AnyObject = msg_send![window, parentWindow];
+        let children: *mut AnyObject = msg_send![window, childWindows];
+        let child_count: usize = if children.is_null() { 0 } else { msg_send![children, count] };
+        let collection_behavior: usize = msg_send![window, collectionBehavior];
+        WindowFacts {
+            level,
+            is_key: is_key_window(window),
+            can_become_key: can_become_key.as_bool(),
+            alpha,
+            ignores_mouse: ignores.as_bool(),
+            has_parent: !parent.is_null(),
+            child_count,
+            collection_behavior,
+            frame: frame(window),
+        }
+    }
+}
+
+/// Sends a mouse event to a window's GPUI view, as if the
+/// pointer were at `x`, `y` points from the window's top left. `kind` is 5 for
+/// a move, 1 for a button press and 2 for a release.
+pub fn post_mouse(window: NsWindow, kind: usize, x: f64, y: f64) {
+    unsafe {
+        let height = frame(window).h as f64;
+        let number: isize = msg_send![window, windowNumber];
+        let event: *mut AnyObject = msg_send![
+            class!(NSEvent),
+            mouseEventWithType: kind,
+            location: NSPoint::new(x, height - y),
+            modifierFlags: 0usize,
+            timestamp: 0.0f64,
+            windowNumber: number,
+            context: std::ptr::null_mut::<AnyObject>(),
+            eventNumber: 0isize,
+            clickCount: 1isize,
+            pressure: 1.0f32
+        ];
+        // Hand the event to GPUI's view the way AppKit does after hit testing.
+        // Sending it to the window would drop it, since no real pointer is involved.
+        let content: *mut AnyObject = msg_send![window, contentView];
+        let views: *mut AnyObject = msg_send![content, subviews];
+        let view: *mut AnyObject = msg_send![views, firstObject];
+        match kind {
+            5 => {
+                let _: () = msg_send![view, mouseMoved: event];
+            }
+            1 => {
+                let _: () = msg_send![view, mouseDown: event];
+            }
+            _ => {
+                let _: () = msg_send![view, mouseUp: event];
+            }
+        }
+    }
+}
+
+/// Asks AppKit to make a window key, as a click on it would.
+pub fn try_make_key(window: NsWindow) {
+    unsafe {
+        let _: () = msg_send![window, makeKeyWindow];
+    }
+}
+
+pub fn is_active_app() -> bool {
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let active: Bool = msg_send![app, isActive];
+        active.as_bool()
+    }
+}
+
+pub fn is_file_package(path: &str) -> bool {
+    unsafe {
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let path = NSString::from_str(path);
+        let package: Bool = msg_send![workspace, isFilePackageAtPath: &*path];
+        package.as_bool()
+    }
+}
+
+// Dragged links.
+//
+// GPUI registers its window for file drops only. A drag from a browser carries
+// a link instead, so nothing arrives. The window's content view sits above GPUI's
+// view in the view tree, and AppKit offers a drag to the views under the pointer
+// from the inside out, then to the window. This gives the content view a
+// subclass that accepts links and passes file drags on to the window, where GPUI
+// handles them as before. It does not touch mouse events.
+
+static DROPPED_LINKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Links dropped since the last call.
+pub fn take_dropped_links() -> Vec<String> {
+    std::mem::take(&mut *DROPPED_LINKS.lock().unwrap())
+}
+
+const LINK_TYPES: [&str; 3] = ["public.url", "Apple URL pasteboard type", "public.utf8-plain-text"];
+const FILE_TYPE: &str = "NSFilenamesPboardType";
+
+unsafe fn pasteboard_string(pasteboard: *mut AnyObject, kind: &str) -> Option<String> {
+    let kind = NSString::from_str(kind);
+    let text: Option<objc2::rc::Retained<NSString>> = msg_send![pasteboard, stringForType: &*kind];
+    text.map(|t| t.to_string())
+}
+
+unsafe fn pasteboard_has(pasteboard: *mut AnyObject, kind: &str) -> bool {
+    let kind = NSString::from_str(kind);
+    let data: *mut AnyObject = msg_send![pasteboard, dataForType: &*kind];
+    !data.is_null()
+}
+
+/// The link on a pasteboard, if it holds one and no files.
+unsafe fn link_on(pasteboard: *mut AnyObject) -> Option<String> {
+    if pasteboard_has(pasteboard, FILE_TYPE) {
+        return None;
+    }
+    LINK_TYPES.iter().find_map(|kind| pasteboard_string(pasteboard, kind).and_then(|t| extract_url(&t)))
+}
+
+unsafe fn pasteboard_of(info: *mut AnyObject) -> *mut AnyObject {
+    msg_send![info, draggingPasteboard]
+}
+
+unsafe fn carries_files(info: *mut AnyObject) -> bool {
+    pasteboard_has(pasteboard_of(info), FILE_TYPE)
+}
+
+extern "C" fn dragging_entered(this: &AnyObject, _: Sel, info: *mut AnyObject) -> usize {
+    unsafe {
+        if carries_files(info) {
+            let window: *mut AnyObject = msg_send![this, window];
+            return msg_send![window, draggingEntered: info];
+        }
+        if link_on(pasteboard_of(info)).is_some() { NS_DRAG_OPERATION_COPY } else { 0 }
+    }
+}
+
+extern "C" fn dragging_updated(this: &AnyObject, _: Sel, info: *mut AnyObject) -> usize {
+    unsafe {
+        if carries_files(info) {
+            let window: *mut AnyObject = msg_send![this, window];
+            return msg_send![window, draggingUpdated: info];
+        }
+        if link_on(pasteboard_of(info)).is_some() { NS_DRAG_OPERATION_COPY } else { 0 }
+    }
+}
+
+extern "C" fn dragging_exited(this: &AnyObject, _: Sel, info: *mut AnyObject) {
+    unsafe {
+        if !info.is_null() && carries_files(info) {
+            let window: *mut AnyObject = msg_send![this, window];
+            let _: () = msg_send![window, draggingExited: info];
+        }
+    }
+}
+
+extern "C" fn prepare_for_drag(this: &AnyObject, _: Sel, info: *mut AnyObject) -> Bool {
+    unsafe {
+        if carries_files(info) {
+            let window: *mut AnyObject = msg_send![this, window];
+            return msg_send![window, prepareForDragOperation: info];
+        }
+        Bool::new(link_on(pasteboard_of(info)).is_some())
+    }
+}
+
+extern "C" fn perform_drag(this: &AnyObject, _: Sel, info: *mut AnyObject) -> Bool {
+    unsafe {
+        if carries_files(info) {
+            let window: *mut AnyObject = msg_send![this, window];
+            return msg_send![window, performDragOperation: info];
+        }
+        match link_on(pasteboard_of(info)) {
+            Some(link) => {
+                DROPPED_LINKS.lock().unwrap().push(link);
+                Bool::YES
+            }
+            None => Bool::NO,
+        }
+    }
+}
+
+extern "C" fn conclude_drag(this: &AnyObject, _: Sel, info: *mut AnyObject) {
+    unsafe {
+        if carries_files(info) {
+            let window: *mut AnyObject = msg_send![this, window];
+            let _: () = msg_send![window, concludeDragOperation: info];
+        }
+    }
+}
+
+/// Lets the window accept dragged web links, as described above.
+pub fn accept_dropped_links(window: NsWindow) {
+    unsafe {
+        let content: *mut AnyObject = msg_send![window, contentView];
+        let base: &AnyClass = (*content).class();
+        let mut builder = ClassBuilder::new(c"PlopLinkDropView", base).expect("class name is free");
+        builder.add_method(sel!(draggingEntered:), dragging_entered as extern "C" fn(_, _, _) -> usize);
+        builder.add_method(sel!(draggingUpdated:), dragging_updated as extern "C" fn(_, _, _) -> usize);
+        builder.add_method(sel!(draggingExited:), dragging_exited as extern "C" fn(_, _, _));
+        builder.add_method(sel!(prepareForDragOperation:), prepare_for_drag as extern "C" fn(_, _, _) -> Bool);
+        builder.add_method(sel!(performDragOperation:), perform_drag as extern "C" fn(_, _, _) -> Bool);
+        builder.add_method(sel!(concludeDragOperation:), conclude_drag as extern "C" fn(_, _, _));
+        let class = builder.register();
+        object_setClass(content, class as *const AnyClass);
+
+        let types: Vec<_> = LINK_TYPES.iter().map(|t| NSString::from_str(t)).collect();
+        let refs: Vec<&NSString> = types.iter().map(|t| &**t).collect();
+        let array = objc2_foundation::NSArray::from_slice(&refs);
+        let _: () = msg_send![content, registerForDraggedTypes: &*array];
+    }
+}
+
+/// The types the content view is registered for, for the self check.
+pub fn registered_drag_types(window: NsWindow) -> Vec<String> {
+    unsafe {
+        let content: *mut AnyObject = msg_send![window, contentView];
+        let types: *mut AnyObject = msg_send![content, registeredDraggedTypes];
+        let count: usize = msg_send![types, count];
+        (0..count)
+            .map(|i| {
+                let item: *mut NSString = msg_send![types, objectAtIndex: i];
+                (*item).to_string()
+            })
+            .collect()
+    }
+}
+
+/// Sends a drag with the given link through the same code AppKit calls, using
+/// a stand in for the drag. This checks the pasteboard handling, not the
+/// routing of a real drag.
+pub fn simulate_link_drop(window: NsWindow, link: &str, files: bool) -> (usize, bool) {
+    unsafe {
+        let pasteboard: *mut AnyObject = msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
+        let _: isize = msg_send![pasteboard, clearContents];
+        let kind = NSString::from_str(LINK_TYPES[0]);
+        let text = NSString::from_str(link);
+        let _: Bool = msg_send![pasteboard, setString: &*text, forType: &*kind];
+        if files {
+            let kind = NSString::from_str(FILE_TYPE);
+            let bytes = NSString::from_str("[]");
+            let _: Bool = msg_send![pasteboard, setString: &*bytes, forType: &*kind];
+        }
+        FAKE_PASTEBOARD.store(pasteboard as usize, std::sync::atomic::Ordering::SeqCst);
+        let class = fake_dragging_info_class();
+        let info: *mut AnyObject = msg_send![class as *const AnyClass as *mut AnyObject, new];
+        let content: *mut AnyObject = msg_send![window, contentView];
+        let operation: usize = msg_send![content, draggingEntered: info];
+        let accepted: Bool = if operation != 0 || !files { msg_send![content, performDragOperation: info] } else { Bool::NO };
+        (operation, accepted.as_bool())
+    }
+}
+
+static FAKE_PASTEBOARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+extern "C" fn fake_pasteboard(_: &AnyObject, _: Sel) -> *mut AnyObject {
+    FAKE_PASTEBOARD.load(std::sync::atomic::Ordering::SeqCst) as *mut AnyObject
+}
+
+fn fake_dragging_info_class() -> &'static AnyClass {
+    static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let class = *CLASS.get_or_init(|| {
+        let mut builder = ClassBuilder::new(c"PlopFakeDraggingInfo", class!(NSObject)).expect("class name is free");
+        unsafe { builder.add_method(sel!(draggingPasteboard), fake_pasteboard as extern "C" fn(_, _) -> *mut AnyObject) };
+        builder.register() as *const AnyClass as usize
+    });
+    unsafe { &*(class as *const AnyClass) }
+}
