@@ -10,20 +10,23 @@ pub struct Theme {
     pub muted: Hsla,
     pub selection: Hsla,
     pub caret: Hsla,
-    pub button_hover: Hsla,
+    /// The popover: opaque white, or the dark system window color.
     pub card: Hsla,
-    pub card_border: Hsla,
-    pub bubble: Hsla,
-    pub bubble_border: Hsla,
-    /// A soft light spot on the glass.
-    pub glint: Hsla,
+    /// The face of the small buttons in the popover.
+    pub button: Hsla,
 }
 
 impl Theme {
-    /// A fill that lets a little of what is behind show through, or a solid
-    /// one when the user asked for less transparency.
-    pub fn glass(&self, color: Hsla, reduce_transparency: bool) -> Hsla {
-        Hsla { a: if reduce_transparency { 1.0 } else { 0.86 }, ..color }
+    /// The theme for a window. For development snapshots, PLOP_APPEARANCE
+    /// set to dark or light decides instead of the system.
+    pub fn current(window: &gpui::Window) -> Theme {
+        #[cfg(feature = "snapshot")]
+        match std::env::var("PLOP_APPEARANCE").as_deref() {
+            Ok("dark") => return Theme::for_appearance(WindowAppearance::Dark),
+            Ok("light") => return Theme::for_appearance(WindowAppearance::Light),
+            _ => {}
+        }
+        Theme::for_appearance(window.appearance())
     }
 
     pub fn for_appearance(appearance: WindowAppearance) -> Theme {
@@ -37,12 +40,8 @@ impl Theme {
                 muted: h(rgb(0x9a9a9a)),
                 selection: h(rgba(0x4a7bd466)),
                 caret: h(rgb(0x6aa0f0)),
-                button_hover: h(rgba(0xffffff1a)),
-                card: h(rgb(0x2b2b2d)),
-                card_border: h(rgb(0x4a4a4e)),
-                bubble: h(rgb(0x3a4a66)),
-                bubble_border: h(rgb(0x6a86b8)),
-                glint: h(rgba(0xffffff2e)),
+                card: h(rgb(0x2c2c2e)),
+                button: h(rgb(0x4a4a4d)),
             }
         } else {
             Theme {
@@ -52,12 +51,8 @@ impl Theme {
                 muted: h(rgb(0x6e6e73)),
                 selection: h(rgba(0x3a78e055)),
                 caret: h(rgb(0x1a5fd0)),
-                button_hover: h(rgba(0x0000001a)),
-                card: h(rgb(0xf7f7f8)),
-                card_border: h(rgb(0xc8c8cc)),
-                bubble: h(rgb(0xcfe0fb)),
-                bubble_border: h(rgb(0x7ea6e8)),
-                glint: h(rgba(0xffffff99)),
+                card: h(rgb(0xffffff)),
+                button: h(rgb(0xe9e9ec)),
             }
         }
     }

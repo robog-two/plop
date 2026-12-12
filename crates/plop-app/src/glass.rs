@@ -11,6 +11,7 @@ use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{class, msg_send};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use plop_app::fonts;
 use plop_app::lens::Flat;
 
 /// A piece of text to draw, placed in points from the top left of the canvas.
@@ -22,8 +23,33 @@ pub struct Block<'a> {
     pub h: f32,
     pub font_pt: f32,
     pub line_pt: f32,
-    pub bold: bool,
     pub rgba: [f32; 4],
+}
+
+/// How tall `text` is when wrapped to `width_pt` in the default font at
+/// `font_pt` with lines `line_pt` apart.
+pub fn measure(text: &str, width_pt: f32, font_pt: f32, line_pt: f32, weight: fonts::Weight) -> f32 {
+    autoreleasepool(|_| unsafe {
+        let name = NSString::from_str(fonts::face_name(weight, false));
+        let mut font: *mut AnyObject = msg_send![class!(NSFont), fontWithName: &*name, size: font_pt as f64];
+        if font.is_null() {
+            font = msg_send![class!(NSFont), systemFontOfSize: font_pt as f64];
+        }
+        let string = NSString::from_str(text);
+        let font_key = NSString::from_str("NSFont");
+        let keys = objc2_foundation::NSArray::from_slice(&[&*font_key]);
+        let values: [*mut AnyObject; 1] = [font];
+        let values: *mut AnyObject = msg_send![class!(NSArray), arrayWithObjects: values.as_ptr(), count: 1usize];
+        let attributes: *mut AnyObject = msg_send![class!(NSDictionary), dictionaryWithObjects: values, forKeys: &*keys];
+        // Options: uses line fragment origin (1) so the width is respected.
+        let rect: NSRect = msg_send![&*string, boundingRectWithSize: NSSize::new(width_pt as f64, 100000.0), options: 1isize, attributes: attributes];
+        let ascender: f64 = msg_send![font, ascender];
+        let descender: f64 = msg_send![font, descender];
+        let leading: f64 = msg_send![font, leading];
+        let natural = (ascender - descender + leading).max(1.0) as f32;
+        let lines = (rect.size.height as f32 / natural).round().max(1.0);
+        lines * line_pt
+    })
 }
 
 /// Draws the blocks onto a transparent canvas of `w_pt` by `h_pt` points.
@@ -56,8 +82,11 @@ pub fn rasterize(w_pt: f32, h_pt: f32, scale: f32, blocks: &[Block]) -> Option<F
 
         for block in blocks {
             let size = (block.font_pt * scale) as f64;
-            let weight: f64 = if block.bold { 0.3 } else { 0.0 };
-            let font: *mut AnyObject = msg_send![class!(NSFont), systemFontOfSize: size, weight: weight];
+            let name = NSString::from_str(fonts::face_name(fonts::Weight::Regular, false));
+            let mut font: *mut AnyObject = msg_send![class!(NSFont), fontWithName: &*name, size: size];
+            if font.is_null() {
+                font = msg_send![class!(NSFont), systemFontOfSize: size];
+            }
             let [r, g, b, a] = block.rgba;
             let color: *mut AnyObject = msg_send![
                 class!(NSColor),

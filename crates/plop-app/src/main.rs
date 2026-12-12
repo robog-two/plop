@@ -36,7 +36,7 @@ pub struct Root {
 
 impl Root {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let theme = Theme::for_appearance(window.appearance());
+        let theme = Theme::current(window);
         let editor = cx.new(|cx| Editor::new(plop_app::sample::DOCUMENT, theme, cx));
         window.focus(&editor.focus_handle(cx), cx);
         cx.subscribe_in(&editor, window, |this, _, event: &EditorEvent, _, cx| {
@@ -102,7 +102,7 @@ impl Focusable for Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::for_appearance(window.appearance());
+        let theme = Theme::current(window);
         self.editor.update(cx, |e, _| e.theme = theme);
         div()
             .size_full()

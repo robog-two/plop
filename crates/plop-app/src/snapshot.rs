@@ -1,8 +1,9 @@
 //! Development aid. With PLOP_SNAPSHOT set to a file path, the app draws its
 //! own windows to PNG files through GPUI's offscreen renderer and quits. It
-//! writes the document to that path, and a resting and an open bubble to the
-//! same path with .bubble.png and .card.png added. It reads no pixels from
-//! the screen.
+//! writes the document to that path, and a resting bubble, the open popover
+//! and some frames in between to the same path with a suffix added. With
+//! PLOP_APPEARANCE set to dark or light, it uses that appearance. It reads no
+//! pixels from the screen.
 
 use std::time::Duration;
 
@@ -11,37 +12,47 @@ use gpui::{App, Entity, WindowHandle};
 use crate::bubbles::BubbleHub;
 use crate::Root;
 
-/// Saves a rendered window. The renderer returns bytes in BGRA order.
-fn save(mut image: image::RgbaImage, name: &str) {
+/// Saves a rendered window. The renderer returns premultiplied RGBA bytes, and the
+/// transparent parts of a bubble are laid over the page color so they show.
+fn save(mut image: image::RgbaImage, name: &str, backdrop: Option<[u8; 3]>) {
     for pixel in image.pixels_mut() {
-        pixel.0.swap(0, 2);
+        if let Some(b) = backdrop {
+            let k = 255 - pixel.0[3] as u32;
+            for (v, back) in pixel.0.iter_mut().zip(b) {
+                *v = (*v as u32 + back as u32 * k / 255).min(255) as u8;
+            }
+            pixel.0[3] = 255;
+        }
     }
     image.save(name).ok();
 }
 
 pub fn render(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
     let Ok(path) = std::env::var("PLOP_SNAPSHOT") else { return };
+    let backdrop = if std::env::var("PLOP_APPEARANCE").as_deref() == Ok("dark") { [0x1e, 0x1e, 0x1e] } else { [0xff, 0xff, 0xff] };
     cx.spawn(async move |cx| {
         cx.background_executor().timer(Duration::from_millis(1500)).await;
         cx.update(|cx| {
             if let Ok(Ok(image)) = handle.update(cx, |_, window, _| window.render_to_image()) {
-                save(image, &path);
+                save(image, &path, None);
             }
             let bubble = hub.read(cx).bubbles[0].handle;
             if let Some(Ok(Ok(image))) = bubble.map(|h| h.update(cx, |_, window, _| window.render_to_image())) {
-                save(image, &format!("{path}.bubble.png"));
+                save(image, &format!("{path}.rest.png"), Some(backdrop));
             }
         });
-        // Open a bubble the way hovering does, give it a moment, then draw it.
-        cx.update(|cx| hub.update(cx, |h, cx| h.set_hover(1, true, cx)));
-        cx.background_executor().timer(Duration::from_millis(700)).await;
-        cx.update(|cx| {
-            let card = hub.read(cx).bubbles[1].handle;
-            if let Some(Ok(Ok(image))) = card.map(|h| h.update(cx, |_, window, _| window.render_to_image())) {
-                save(image, &format!("{path}.card.png"));
-            }
-            cx.quit();
-        });
+        // Hold one bubble at moments of the change and draw each.
+        for (name, p) in [("t25", 0.25), ("t45", 0.45), ("t65", 0.65), ("t85", 0.85), ("open", 1.0)] {
+            cx.update(|cx| hub.update(cx, |h, cx| h.freeze(1, Some(p), cx)));
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+            cx.update(|cx| {
+                let view = hub.read(cx).bubbles[1].handle;
+                if let Some(Ok(Ok(image))) = view.map(|h| h.update(cx, |_, window, _| window.render_to_image())) {
+                    save(image, &format!("{path}.{name}.png"), Some(backdrop));
+                }
+            });
+        }
+        cx.update(|cx| cx.quit());
     })
     .detach();
 }

@@ -139,7 +139,14 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
 
         let count = crate::bubbles::RENDER_COUNT.load(std::sync::atomic::Ordering::Relaxed);
         let nanos = crate::bubbles::RENDER_NANOS.load(std::sync::atomic::Ordering::Relaxed);
-        println!("--- cost: rss_kb {} bubble view builds {count} average {} microseconds", rss_kb(), nanos / count.max(1) / 1000);
+        let rasters = crate::bubbles::RASTER_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        let raster_nanos = crate::bubbles::RASTER_NANOS.load(std::sync::atomic::Ordering::Relaxed);
+        println!(
+            "--- cost: rss_kb {} bubble view builds {count} average {} microseconds; droplet pictures built {rasters} average {} microseconds",
+            rss_kb(),
+            nanos / count.max(1) / 1000,
+            raster_nanos / rasters.max(1) / 1000
+        );
         cx.update(|cx| cx.quit());
     })
     .detach();

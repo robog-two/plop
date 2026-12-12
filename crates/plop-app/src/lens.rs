@@ -30,36 +30,20 @@ pub fn bubble_source(x: f32, y: f32) -> Option<(f32, f32)> {
     Some((x * scale, y * scale))
 }
 
-/// A one dimensional map for the open card: the middle `core` of the card is
-/// untouched, so text there reads normally, and toward the edge the source
-/// moves faster than the picture so the edge text is squeezed. `t` runs from
-/// minus one to one across the card and the result is the source position on
-/// the same scale, reaching `1 + squeeze` at the edge, where the flat text
-/// holds blank margin.
-pub fn card_source(t: f32, core: f32, squeeze: f32) -> f32 {
-    let a = t.abs();
-    if a <= core {
-        return t;
-    }
-    let u = ((a - core) / (1.0 - core)).clamp(0.0, 1.0);
-    let s = core + (1.0 - core) * (u + squeeze * u * u);
-    s.copysign(t)
-}
-
 /// What a cached bent image was made for. When any part changes the image is
 /// built again, and otherwise it is reused as it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GlassKey {
-    /// The open card rather than the small round bubble.
-    pub open: bool,
     pub dark: bool,
+    /// Reduce Transparency is on, so the glass is drawn solid.
+    pub solid: bool,
     /// The window scale factor in thousandths, so 2.0 is 2000.
     pub scale_milli: u32,
 }
 
 impl GlassKey {
-    pub fn new(open: bool, dark: bool, scale: f32) -> GlassKey {
-        GlassKey { open, dark, scale_milli: (scale * 1000.0).round().max(1.0) as u32 }
+    pub fn new(dark: bool, solid: bool, scale: f32) -> GlassKey {
+        GlassKey { dark, solid, scale_milli: (scale * 1000.0).round().max(1.0) as u32 }
     }
 
     pub fn scale(&self) -> f32 {
@@ -133,23 +117,6 @@ pub fn lens_bubble(flat: &Flat, out: usize) -> Vec<u8> {
     bgra
 }
 
-/// Bends flat text for the open card, leaving its middle alone. The output has
-/// the same size as the flat canvas.
-pub fn lens_card(flat: &Flat, core: f32, squeeze: f32) -> Vec<u8> {
-    let (w, h) = (flat.w, flat.h);
-    let mut bgra = vec![0u8; w * h * 4];
-    for oy in 0..h {
-        for ox in 0..w {
-            let tx = (ox as f32 + 0.5) / w as f32 * 2.0 - 1.0;
-            let ty = (oy as f32 + 0.5) / h as f32 * 2.0 - 1.0;
-            let sx = (card_source(tx, core, squeeze) * 0.5 + 0.5) * w as f32;
-            let sy = (card_source(ty, core, squeeze) * 0.5 + 0.5) * h as f32;
-            put(&mut bgra, (oy * w + ox) * 4, flat.sample(sx, sy), 1.0);
-        }
-    }
-    bgra
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,23 +182,6 @@ mod tests {
     }
 
     #[test]
-    fn the_card_middle_is_copied_exactly() {
-        let flat = dot(40, 20, 20, 10);
-        let out = lens_card(&flat, 0.8, 0.5);
-        assert_eq!(alpha_at(&out, 40, 20, 10), 255);
-        assert_eq!(out.iter().filter(|&&b| b != 0).count(), 4);
-    }
-
-    #[test]
-    fn the_card_edge_pulls_in_text_from_farther_out() {
-        // A dot at the far edge of the flat text is moved inward in the card.
-        let flat = dot(100, 10, 95, 5);
-        let out = lens_card(&flat, 0.8, 0.5);
-        let at = (0..100).rev().find(|&x| alpha_at(&out, 100, x, 5) > 0).unwrap();
-        assert!(at < 95, "dot should move inward, found at {at}");
-    }
-
-    #[test]
     fn text_fades_toward_the_rim_but_never_vanishes() {
         assert_eq!(rim_fade(0.0), 1.0);
         assert!(rim_fade(0.5) > 0.95);
@@ -240,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_key_changes_with_size_mode_appearance_and_scale() {
+    fn the_cache_key_changes_with_appearance_transparency_and_scale() {
         let base = GlassKey::new(false, false, 2.0);
         assert_eq!(base, GlassKey::new(false, false, 2.0));
         assert_eq!(base, GlassKey::new(false, false, 2.0001));
@@ -317,31 +267,4 @@ mod tests {
         assert!((sx / sy - 0.3 / -0.4).abs() < 1e-5);
     }
 
-    #[test]
-    fn the_card_core_is_not_distorted() {
-        for i in -8..=8 {
-            let t = i as f32 / 10.0;
-            assert_eq!(card_source(t, 0.8, 0.5), t);
-        }
-    }
-
-    #[test]
-    fn the_card_edge_is_squeezed_and_the_map_is_monotonic() {
-        let mut last = -1.0;
-        for i in 0..=100 {
-            let t = i as f32 / 100.0;
-            let s = card_source(t, 0.8, 0.5);
-            assert!(s >= last);
-            if t > 0.8 {
-                assert!(s >= t, "edge source should run ahead of the picture at {t}");
-            }
-            last = s;
-        }
-        assert!((card_source(1.0, 0.8, 0.5) - 1.1).abs() < 1e-6);
-    }
-
-    #[test]
-    fn the_card_map_is_symmetric() {
-        assert_eq!(card_source(-0.95, 0.8, 0.5), -card_source(0.95, 0.8, 0.5));
-    }
 }
