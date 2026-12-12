@@ -1,0 +1,175 @@
+use plop_embed::{EmbedError, Embedder, FakeEmbedder, Vector};
+use plop_index::db::{self, ErrorKind, Status};
+use plop_index::{Indexer, Progress, Query, Searcher};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("plop-index-it-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, text).unwrap();
+    p
+}
+
+fn db_path(dir: &Path) -> PathBuf {
+    dir.join("package").join("plop.db")
+}
+
+fn start(dir: &Path, e: Arc<dyn Embedder>) -> (Indexer, std::sync::mpsc::Receiver<Progress>) {
+    std::fs::create_dir_all(dir.join("package")).unwrap();
+    Indexer::start(&db_path(dir), e).unwrap()
+}
+
+const COFFEE: &str = "Coffee improves alertness in tired adults. The caffeine in coffee blocks adenosine receptors in the brain.\n\n\
+Granite quarries in Vermont supply stone for buildings and monuments across the country.";
+
+/// Fails after letting a fixed number of texts through.
+struct Limited {
+    inner: FakeEmbedder,
+    left: AtomicUsize,
+}
+
+impl Embedder for Limited {
+    fn model_id(&self) -> &str {
+        self.inner.model_id()
+    }
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Vector>, EmbedError> {
+        if self.left.load(Ordering::SeqCst) < texts.len() {
+            return Err(EmbedError::Runtime("stopped".into()));
+        }
+        self.left.fetch_sub(texts.len(), Ordering::SeqCst);
+        self.inner.embed(texts)
+    }
+}
+
+#[test]
+fn an_indexed_text_file_is_found_by_a_related_query() {
+    let dir = temp("find");
+    let file = write(&dir, "in/coffee.txt", COFFEE);
+    let e = Arc::new(FakeEmbedder::new());
+    let (ix, _rx) = start(&dir, e.clone());
+    ix.add_file(&file);
+    ix.wait_idle();
+    let s = Searcher::open(&db_path(&dir), e).unwrap();
+    let hits = s.search(&[Query::new("does coffee caffeine improve alertness")], 5).unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits[0].text.contains("alertness"));
+    assert_eq!(hits[0].source_title, "coffee");
+    assert_eq!(hits[0].source_path, "sources/coffee.txt");
+    assert!(hits.iter().all(|h| !h.text.contains("Granite")));
+    // A sentence and its own paragraph are never both returned.
+    let all = s.search(&[Query::new("coffee caffeine alertness adenosine brain adults")], 10).unwrap();
+    assert_eq!(all.iter().filter(|h| h.text.contains("adenosine")).count(), 1);
+    assert!(dir.join("package/sources/coffee.txt").exists());
+}
+
+#[test]
+fn the_same_text_is_embedded_once_even_after_reopening() {
+    let dir = temp("once");
+    let para = "The very same paragraph appears in more than one place here.";
+    let a = write(&dir, "in/a.txt", &format!("{para}\n\n{para}\n\nAnother distinct paragraph about rivers and lakes."));
+    let b = write(&dir, "in/b.txt", &format!("{para}\n\nA third paragraph about mountains and valleys."));
+    let e = Arc::new(FakeEmbedder::new());
+    {
+        let (ix, _rx) = start(&dir, e.clone());
+        ix.add_file(&a);
+        ix.add_file(&b);
+        ix.wait_idle();
+    }
+    assert_eq!(e.texts_embedded(), 3);
+    let e2 = Arc::new(FakeEmbedder::new());
+    {
+        let (ix, _rx) = start(&dir, e2.clone());
+        ix.add_file(&a);
+        ix.wait_idle();
+    }
+    assert_eq!(e2.texts_embedded(), 0);
+    assert_eq!(db::list_sources(&db::open(&db_path(&dir)).unwrap()).unwrap().len(), 2);
+}
+
+#[test]
+fn stopping_midway_and_reopening_finishes_without_duplicates() {
+    let dir = temp("resume");
+    let text: String = (0..40).map(|i| format!("Paragraph number {i} talks about subject{i} in some useful detail.\n\n")).collect();
+    let file = write(&dir, "in/long.txt", &text);
+    let limited = Arc::new(Limited { inner: FakeEmbedder::new(), left: AtomicUsize::new(16) });
+    {
+        let (ix, rx) = start(&dir, limited);
+        ix.add_file(&file);
+        ix.wait_idle();
+        let events: Vec<Progress> = rx.try_iter().collect();
+        assert!(events.iter().any(|p| matches!(p, Progress::EmbedFailed { .. })));
+    }
+    let conn = db::open(&db_path(&dir)).unwrap();
+    assert_eq!(db::pending_count(&conn, "fake-v1").unwrap(), 24);
+    // A second source stored but not yet extracted is picked up too.
+    write(&dir, "package/sources/late.txt", "A late paragraph that was copied in but never read.");
+    db::add_source(&conn, &db::NewSource { kind: "txt", title: "late", origin_url: None, path: "sources/late.txt", content_hash: "late" }).unwrap();
+    drop(conn);
+    let e = Arc::new(FakeEmbedder::new());
+    {
+        let (ix, _rx) = start(&dir, e.clone());
+        ix.wait_idle();
+    }
+    assert_eq!(e.texts_embedded(), 25);
+    let conn = db::open(&db_path(&dir)).unwrap();
+    assert_eq!(db::passage_count(&conn).unwrap(), 41);
+    assert_eq!(db::pending_count(&conn, "fake-v1").unwrap(), 0);
+    assert_eq!(db::list_sources(&conn).unwrap().len(), 2);
+}
+
+#[test]
+fn a_dismissed_passage_stays_gone_after_reopening() {
+    let dir = temp("dismiss");
+    let file = write(&dir, "in/coffee.txt", COFFEE);
+    let e = Arc::new(FakeEmbedder::new());
+    let (ix, _rx) = start(&dir, e.clone());
+    ix.add_file(&file);
+    ix.wait_idle();
+    drop(ix);
+    let q = "does coffee caffeine improve alertness";
+    let id = {
+        let s = Searcher::open(&db_path(&dir), e.clone()).unwrap();
+        let id = s.search(&[Query::new(q)], 5).unwrap()[0].passage_id;
+        s.dismiss(q, id).unwrap();
+        assert!(s.search(&[Query::new(q)], 5).unwrap().iter().all(|h| h.passage_id != id));
+        id
+    };
+    let s = Searcher::open(&db_path(&dir), e).unwrap();
+    assert!(s.search(&[Query::new(q)], 5).unwrap().iter().all(|h| h.passage_id != id));
+    // Other query texts still see it.
+    let other = s.search(&[Query::new("Does coffee caffeine improve alertness?")], 5).unwrap();
+    assert!(other.iter().any(|h| h.passage_id == id));
+}
+
+#[test]
+fn failures_are_stored_and_reported_and_names_do_not_collide() {
+    let dir = temp("fail");
+    let pdf = write(&dir, "in/paper.pdf", "not really a pdf");
+    let empty = write(&dir, "in/empty.txt", "tiny");
+    let one = write(&dir, "in/x/notes.txt", COFFEE);
+    let two = write(&dir, "in/y/notes.txt", &format!("{COFFEE}\n\nA different file with the same name as the first."));
+    let e = Arc::new(FakeEmbedder::new());
+    let (ix, rx) = start(&dir, e);
+    for f in [&pdf, &empty, &one, &two, &one] {
+        ix.add_file(f);
+    }
+    ix.wait_idle();
+    let events: Vec<Progress> = rx.try_iter().collect();
+    assert!(events.iter().any(|p| matches!(p, Progress::Failed { error: ErrorKind::Unsupported(x), .. } if x == "pdf")));
+    assert!(events.iter().any(|p| matches!(p, Progress::Failed { error: ErrorKind::NoText, .. })));
+    assert!(events.iter().any(|p| matches!(p, Progress::Duplicate { .. })));
+    let sources = db::list_sources(&db::open(&db_path(&dir)).unwrap()).unwrap();
+    assert_eq!(sources.len(), 4);
+    assert_eq!(sources.iter().filter(|s| s.status == Status::Failed).count(), 2);
+    assert!(dir.join("package/sources/notes.txt").exists());
+    assert!(dir.join("package/sources/notes 2.txt").exists());
+}
