@@ -52,6 +52,7 @@ open_failed = "Couldn't open {path}"
 
 [document]
 untitled = "Untitled"
+type_name = "Plop Document"
 
 [drop]
 link = "Received link {url}"

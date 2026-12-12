@@ -14,6 +14,33 @@ out="$root/target/m0"
 app="$out/Plop.app"
 sample="$out/Sample.plop"
 
+# Reads one string from strings/en.toml, given its section and key. Every word
+# the bundle shows comes from that file.
+string_for() {
+  awk -v section="$1" -v key="$2" '
+    /^\[/ { current = $0; gsub(/[\[\]]/, "", current); next }
+    current == section && $1 == key {
+      value = $0; sub(/^[^=]*= *"/, "", value); sub(/" *$/, "", value); print value; found = 1; exit
+    }
+    END { if (!found) exit 1 }
+  ' "$root/crates/plop-app/strings/en.toml"
+}
+
+# Writes Info.plist with the names filled in from the strings file.
+write_plist() {
+  app_name=$(string_for app name) || { echo "app.name is missing from en.toml" >&2; exit 1; }
+  type_name=$(string_for document type_name) || { echo "document.type_name is missing from en.toml" >&2; exit 1; }
+  sed -e "s/@APP_NAME@/$app_name/g" -e "s/@DOCUMENT_TYPE_NAME@/$type_name/g" \
+    "$root/crates/plop-app/macos/Info.plist" > "$1"
+  if grep -q '@[A-Z_]*@' "$1"; then echo "Info.plist still has a placeholder" >&2; exit 1; fi
+}
+
+# scripts/build-bundle.sh --plist FILE writes only the Info.plist, for the tests.
+if [ "${1:-}" = "--plist" ]; then
+  write_plist "$2"
+  exit 0
+fi
+
 # On this machine cargo can fail to start because Homebrew's libgit2 wants an
 # older libllhttp. Point it at the installed one through a folder under target,
 # without changing anything else.
@@ -32,9 +59,9 @@ cargo build --release -p plop-app
 rm -rf "$app" "$sample"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$sample/sources"
 cp target/release/plop-app "$app/Contents/MacOS/plop-app"
-cp crates/plop-app/macos/Info.plist "$app/Contents/Info.plist"
-if [ -f crates/plop-app/assets/plop.icns ]; then
-  cp crates/plop-app/assets/plop.icns "$app/Contents/Resources/plop.icns"
+write_plist "$app/Contents/Info.plist"
+if [ -f crates/plop-app/assets/icon/Plop.icns ]; then
+  cp crates/plop-app/assets/icon/Plop.icns "$app/Contents/Resources/Plop.icns"
 fi
 
 # The sample document package: a folder with a sources folder inside.

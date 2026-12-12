@@ -89,9 +89,27 @@ fn called_keys() -> BTreeSet<String> {
     keys
 }
 
+/// Keys the bundle script reads, such as `string_for app name`.
+fn script_keys() -> BTreeSet<String> {
+    let text = fs::read_to_string(root().join("../../scripts/build-bundle.sh")).unwrap();
+    let mut keys = BTreeSet::new();
+    for line in text.lines() {
+        let mut words = line.split(|c: char| c.is_whitespace() || c == '$' || c == '(' || c == ')');
+        while let Some(word) = words.next() {
+            if word == "string_for" {
+                if let (Some(a), Some(b)) = (words.next(), words.next()) {
+                    keys.insert(format!("{a}.{b}"));
+                }
+            }
+        }
+    }
+    keys
+}
+
 fn used_keys() -> BTreeSet<String> {
     let mut keys = called_keys();
     keys.extend(literal_keys());
+    keys.extend(script_keys());
     keys
 }
 
