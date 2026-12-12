@@ -120,9 +120,40 @@ pub fn expanded(side: Side, mode: Mode, bubble: &Rect, card_w: f32, card_h: f32,
     Rect::new(x, y, card_w, card_h)
 }
 
+
+/// The width of the open popover, in points.
+pub const POPOVER_WIDTH: f32 = 300.0;
+/// Space between the popover's edge and its content.
+pub const POPOVER_PAD: f32 = 14.0;
+/// Space between the title and the passage.
+pub const POPOVER_TITLE_GAP: f32 = 6.0;
+/// Space between the passage and the buttons.
+pub const POPOVER_BUTTON_GAP: f32 = 12.0;
+pub const POPOVER_BUTTON_HEIGHT: f32 = 24.0;
+/// The tallest the popover gets; a longer passage scrolls.
+pub const POPOVER_MAX_HEIGHT: f32 = 320.0;
+
+/// The height of the popover and of the part of it that shows the passage,
+/// given the heights the title and the whole passage need.
+pub fn popover_height(title_h: f32, text_h: f32) -> (f32, f32) {
+    let fixed = POPOVER_PAD * 2.0 + title_h + POPOVER_TITLE_GAP + POPOVER_BUTTON_GAP + POPOVER_BUTTON_HEIGHT;
+    let total = (fixed + text_h).min(POPOVER_MAX_HEIGHT);
+    (total, total - fixed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_popover_fits_a_short_passage_and_scrolls_a_long_one() {
+        let (h, text) = popover_height(16.0, 100.0);
+        assert_eq!(text, 100.0);
+        assert!(h < POPOVER_MAX_HEIGHT);
+        let (h, text) = popover_height(16.0, 2000.0);
+        assert_eq!(h, POPOVER_MAX_HEIGHT);
+        assert!(text > 100.0 && text < 2000.0, "the passage area is the rest of the popover");
+    }
 
     const M: Metrics = Metrics { size: 40.0, gap: 8.0, inset: 8.0, spacing: 6.0 };
 
