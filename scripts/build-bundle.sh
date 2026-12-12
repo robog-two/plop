@@ -94,8 +94,11 @@ codesign --force --sign - "$app" >/dev/null 2>&1 || true
 lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 # Launch Services keeps the first definition of our document type that it saw for a
 # bundle id and version, so an older copy with the same id (and no document icon)
-# can keep the plain icon alive. Each build has a rising CFBundleVersion, and older
-# registered copies of this bundle id are unregistered here.
+# can keep the plain icon alive. The icon service also caches a plain icon per type
+# id, and that cache outlives re-registering, so the type id app.plop.package is
+# new: the earlier id app.plop.document stayed plain in Finder. Each build has a
+# rising CFBundleVersion, and older registered copies of this bundle id are
+# unregistered here.
 new_version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$app/Contents/Info.plist")
 bundle_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Contents/Info.plist")
 mdfind "kMDItemCFBundleIdentifier == '$bundle_id'" | while IFS= read -r other; do

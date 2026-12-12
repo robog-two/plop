@@ -37,7 +37,7 @@
 			<true/>
 			<key>LSItemContentTypes</key>
 			<array>
-				<string>app.plop.document</string>
+				<string>app.plop.package</string>
 			</array>
 		</dict>
 	</array>
@@ -45,7 +45,7 @@
 	<array>
 		<dict>
 			<key>UTTypeIdentifier</key>
-			<string>app.plop.document</string>
+			<string>app.plop.package</string>
 			<key>UTTypeDescription</key>
 			<string>@DOCUMENT_TYPE_NAME@</string>
 			<key>UTTypeIconFile</key>
