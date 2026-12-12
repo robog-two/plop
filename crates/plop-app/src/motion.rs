@@ -4,6 +4,7 @@
 //! Each bubble is stored as an offset from its resting place, so a change of
 //! resting place moves the bubble rigidly and only the offset springs.
 
+use crate::bubble_layout::Rect;
 use std::time::Duration;
 
 // ---- Tuning. Everything that changes the feel lives here. ----
@@ -43,6 +44,13 @@ pub const MAGNET_DEAD_ZONE: f32 = 20.0;
 /// pointer, so it cannot reach or pass the pointer and the pointer stays on
 /// the bubble it was on.
 pub const MAGNET_MAX_SHARE_OF_DISTANCE: f32 = 0.6;
+
+/// Diameter of a collapsed bubble, in points.
+pub const BUBBLE_SIZE: f32 = BUBBLE_HALF * 2.0;
+/// Least space kept between two leaning bubbles, in points. Larger keeps
+/// neighbours visibly apart; resting bubbles are never pushed by it unless
+/// they already overlap.
+pub const MIN_GAP: f32 = 1.0;
 
 /// Window drag: share of each move that the bubble stays behind. Higher
 /// makes a longer, floatier trail.
@@ -111,6 +119,8 @@ pub struct Motion {
     typing: bool,
     reduce_motion: bool,
     pointer: Option<Vec2>,
+    bounds: Option<Rect>,
+    avoid: Vec<Rect>,
 }
 
 /// Which kind of movement shifted the resting places.
@@ -170,7 +180,7 @@ impl Motion {
                 settled: false,
             })
             .collect();
-        Self { bodies, typing: false, reduce_motion: false, pointer: None }
+        Self { bodies, typing: false, reduce_motion: false, pointer: None, bounds: None, avoid: Vec::new() }
     }
 
     pub fn len(&self) -> usize {
@@ -190,6 +200,7 @@ impl Motion {
                 b.settled = false;
             }
         }
+        self.constrain();
     }
 
     pub fn set_state(&mut self, index: usize, state: State) {
@@ -220,6 +231,124 @@ impl Motion {
     fn mark_all_unsettled(&mut self) {
         for b in &mut self.bodies {
             b.settled = false;
+        }
+    }
+
+    /// Where bubbles may go: a bounds rectangle they stay inside (the screen
+    /// area) and rectangles they stay out of (the corner handle). These always
+    /// win over the spring and the magnet.
+    pub fn set_limits(&mut self, bounds: Option<Rect>, avoid: Vec<Rect>) {
+        self.bounds = bounds;
+        self.avoid = avoid;
+        self.mark_all_unsettled();
+        self.constrain();
+    }
+
+    fn rect_of(&self, i: usize) -> Rect {
+        let p = self.position(i);
+        Rect::new(p.x, p.y, BUBBLE_SIZE, BUBBLE_SIZE)
+    }
+
+    /// Moves bubble `i` to satisfy the limits. Returns the shift made.
+    fn apply_limits(&self, i: usize) -> Vec2 {
+        let start = self.position(i);
+        let mut r = self.rect_of(i);
+        for _ in 0..4 {
+            for a in &self.avoid {
+                if r.intersects(a) {
+                    let options = [
+                        (a.x - r.right(), 0.0),
+                        (a.right() - r.x, 0.0),
+                        (0.0, a.y - r.bottom()),
+                        (0.0, a.bottom() - r.y),
+                    ];
+                    let best = options
+                        .iter()
+                        .filter(|(dx, dy)| match self.bounds {
+                            Some(b) => b.contains_rect(&Rect::new(r.x + dx, r.y + dy, r.w, r.h)),
+                            None => true,
+                        })
+                        .min_by(|a, b| (a.0.abs() + a.1.abs()).total_cmp(&(b.0.abs() + b.1.abs())))
+                        .or_else(|| options.iter().min_by(|a, b| (a.0.abs() + a.1.abs()).total_cmp(&(b.0.abs() + b.1.abs()))))
+                        .copied()
+                        .unwrap_or((0.0, 0.0));
+                    r.x += best.0;
+                    r.y += best.1;
+                }
+            }
+            if let Some(b) = self.bounds {
+                r.x = r.x.min(b.right() - r.w).max(b.x);
+                r.y = r.y.min(b.bottom() - r.h).max(b.y);
+            }
+        }
+        Vec2::new(r.x, r.y).minus(start)
+    }
+
+    /// Applies the limits, and keeps leaning bubbles from overlapping.
+    fn constrain(&mut self) {
+        let n = self.bodies.len();
+        let mut moved = vec![Vec2::ZERO; n];
+        for pass in 0..6 {
+            let mut changed = false;
+            for i in 0..n {
+                let d = self.apply_limits(i);
+                if d != Vec2::ZERO {
+                    self.bodies[i].offset = self.bodies[i].offset.plus(d);
+                    moved[i] = moved[i].plus(d);
+                    changed = true;
+                }
+            }
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let (a, b) = (self.rect_of(i), self.rect_of(j));
+                    let g = MIN_GAP / 2.0;
+                    let (ia, ib) = (Rect::new(a.x - g, a.y - g, a.w + 2.0 * g, a.h + 2.0 * g), Rect::new(b.x - g, b.y - g, b.w + 2.0 * g, b.h + 2.0 * g));
+                    if !ia.intersects(&ib) {
+                        continue;
+                    }
+                    let px = (a.right().min(b.right()) - a.x.max(b.x)) + MIN_GAP;
+                    let py = (a.bottom().min(b.bottom()) - a.y.max(b.y)) + MIN_GAP;
+                    let push = if py <= px {
+                        let s = if a.y + a.h / 2.0 <= b.y + b.h / 2.0 { -1.0 } else { 1.0 };
+                        Vec2::new(0.0, s * py)
+                    } else {
+                        let s = if a.x + a.w / 2.0 <= b.x + b.w / 2.0 { -1.0 } else { 1.0 };
+                        Vec2::new(s * px, 0.0)
+                    };
+                    // An open bubble does not move; the other one gives way.
+                    let (wa, wb) = match (self.bodies[i].state, self.bodies[j].state) {
+                        (State::Open, State::Open) => (0.0, 0.0),
+                        (State::Open, _) => (0.0, 1.0),
+                        (_, State::Open) => (1.0, 0.0),
+                        _ => (0.5, 0.5),
+                    };
+                    self.bodies[i].offset = self.bodies[i].offset.plus(push.scaled(wa));
+                    self.bodies[j].offset = self.bodies[j].offset.minus(push.scaled(wb));
+                    moved[i] = moved[i].plus(push.scaled(wa));
+                    moved[j] = moved[j].minus(push.scaled(wb));
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+            if pass == 5 {
+                // Limits win: one last pass with no overlap push after it.
+                for i in 0..n {
+                    let d = self.apply_limits(i);
+                    self.bodies[i].offset = self.bodies[i].offset.plus(d);
+                    moved[i] = moved[i].plus(d);
+                }
+            }
+        }
+        for (b, m) in self.bodies.iter_mut().zip(moved) {
+            // A wall or a neighbour takes the speed that pointed into it.
+            if m.x != 0.0 && b.vel.x * m.x < 0.0 {
+                b.vel.x = 0.0;
+            }
+            if m.y != 0.0 && b.vel.y * m.y < 0.0 {
+                b.vel.y = 0.0;
+            }
         }
     }
 
@@ -272,6 +401,7 @@ impl Motion {
             b.offset = new;
             b.settled = false;
         }
+        self.constrain();
     }
 
     /// Top left of bubble `index` right now.
@@ -325,6 +455,7 @@ impl Motion {
                 b.settled = false;
             }
         }
+        self.constrain();
     }
 }
 
@@ -562,5 +693,77 @@ mod tests {
         m.step(ms(16));
         m.shifted(Shift::Window, at(40.0, 0.0));
         assert_eq!(m.offset(0), Vec2::ZERO);
+    }
+
+    fn rect(m: &Motion, i: usize) -> Rect {
+        let p = m.position(i);
+        Rect::new(p.x, p.y, BUBBLE_SIZE, BUBBLE_SIZE)
+    }
+
+    #[test]
+    fn limits_win_over_the_spring_and_the_magnet() {
+        let bounds = Rect::new(0.0, 0.0, 300.0, 300.0);
+        let handle = Rect::new(120.0, 100.0, 30.0, 30.0);
+        let mut m = Motion::new(1);
+        m.set_limits(Some(bounds), vec![handle]);
+        m.set_rests(&[at(255.0, 100.0)]);
+        // The pointer is to the right and below: leans into the screen edge.
+        m.set_pointer(Some(at(330.0, 140.0)));
+        for _ in 0..100 {
+            m.step(ms(16));
+            let r = rect(&m, 0);
+            assert!(bounds.contains_rect(&r), "{r:?}");
+        }
+        // Kicked into the avoided rectangle, it is pushed out at once.
+        m.set_rests(&[at(100.0, 100.0)]);
+        m.shifted(Shift::Window, at(-60.0, 0.0));
+        assert!(!rect(&m, 0).intersects(&handle));
+        assert!(bounds.contains_rect(&rect(&m, 0)));
+        for _ in 0..100 {
+            m.step(ms(16));
+            assert!(!rect(&m, 0).intersects(&handle));
+        }
+    }
+
+    #[test]
+    fn leaning_bubbles_do_not_overlap() {
+        let mut m = Motion::new(3);
+        // Spaced 8 points apart, as the layout does.
+        m.set_rests(&[at(0.0, 0.0), at(0.0, 48.0), at(0.0, 96.0)]);
+        m.set_pointer(Some(at(30.0, 68.0)));
+        for _ in 0..200 {
+            m.step(ms(16));
+            for (i, j) in [(0, 1), (1, 2), (0, 2)] {
+                assert!(!rect(&m, i).intersects(&rect(&m, j)), "{i} {j}");
+            }
+        }
+        // A window drag that pushes them together also keeps them apart.
+        m.shifted(Shift::Window, at(40.0, 0.0));
+        for (i, j) in [(0, 1), (1, 2)] {
+            assert!(!rect(&m, i).intersects(&rect(&m, j)));
+        }
+    }
+
+    #[test]
+    fn an_open_bubble_does_not_give_way() {
+        let mut m = Motion::new(2);
+        m.set_rests(&[at(0.0, 0.0), at(0.0, 48.0)]);
+        m.set_state(0, State::Open);
+        m.bodies[1].offset = at(0.0, -20.0);
+        m.constrain();
+        assert_eq!(m.position(0), at(0.0, 0.0));
+        assert!(!rect(&m, 0).intersects(&rect(&m, 1)));
+    }
+
+    #[test]
+    fn a_wall_takes_the_speed_pointing_into_it() {
+        let mut m = Motion::new(1);
+        m.set_limits(Some(Rect::new(0.0, 0.0, 200.0, 200.0)), vec![]);
+        m.set_rests(&[at(160.0, 50.0)]);
+        m.bodies[0].offset = at(5.0, 0.0);
+        m.bodies[0].vel = at(100.0, 0.0);
+        m.constrain();
+        assert_eq!(m.velocity(0).x, 0.0);
+        assert_eq!(m.position(0).x, 160.0);
     }
 }
