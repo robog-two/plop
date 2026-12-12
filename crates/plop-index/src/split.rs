@@ -150,18 +150,20 @@ pub struct Piece {
     pub sentences: Vec<String>,
 }
 
+/// The piece for one paragraph, or none when it is too short to be useful.
+pub fn piece(paragraph: &str) -> Option<Piece> {
+    if !is_useful_paragraph(paragraph) {
+        return None;
+    }
+    let all: Vec<String> = sentences(paragraph).into_iter().filter(|s| is_useful_sentence(s)).collect();
+    let sentences = if all.len() <= 1 { Vec::new() } else { all };
+    Some(Piece { text: paragraph.to_string(), sentences })
+}
+
 /// Paragraphs worth keeping, each with its useful sentences. A paragraph with
 /// a single useful sentence has no sentence entries, so its text is stored once.
 pub fn pieces(text: &str) -> Vec<Piece> {
-    paragraphs(text)
-        .into_iter()
-        .filter(|p| is_useful_paragraph(p))
-        .map(|p| {
-            let all: Vec<String> = sentences(&p).into_iter().filter(|s| is_useful_sentence(s)).collect();
-            let sentences = if all.len() <= 1 { Vec::new() } else { all };
-            Piece { text: p, sentences }
-        })
-        .collect()
+    paragraphs(text).iter().filter_map(|p| piece(p)).collect()
 }
 
 #[cfg(test)]

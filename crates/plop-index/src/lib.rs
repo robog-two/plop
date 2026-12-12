@@ -5,6 +5,7 @@
 //! a background thread, and searched for passages related to what the user is
 //! writing. Everything runs on this machine.
 
+pub mod db;
 pub mod import;
 pub mod split;
 

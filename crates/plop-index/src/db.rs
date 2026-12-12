@@ -1,0 +1,347 @@
+//! The index tables inside the document's plop.db.
+//!
+//! The file is shared with another crate that owns its own tables, so this
+//! module only creates its own tables, never touches `user_version`, and
+//! keeps its schema version in `index_meta`.
+
+use crate::{IndexError, Result};
+use plop_embed::{quantize, DIM};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+use std::time::Duration;
+
+pub const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS source (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    origin_url TEXT,
+    path TEXT NOT NULL,
+    content_hash TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL,
+    error TEXT
+);
+CREATE TABLE IF NOT EXISTS passage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id INTEGER NOT NULL REFERENCES source(id) ON DELETE CASCADE,
+    parent_id INTEGER REFERENCES passage(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    text_hash TEXT NOT NULL,
+    locator TEXT NOT NULL DEFAULT '',
+    embed_order INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS passage_source ON passage(source_id);
+CREATE INDEX IF NOT EXISTS passage_text_hash ON passage(text_hash);
+CREATE TABLE IF NOT EXISTS embedding (
+    text_hash TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    vector BLOB NOT NULL,
+    PRIMARY KEY (text_hash, model_id)
+);
+CREATE TABLE IF NOT EXISTS dismissal (
+    query_hash TEXT NOT NULL,
+    passage_id INTEGER NOT NULL REFERENCES passage(id) ON DELETE CASCADE,
+    PRIMARY KEY (query_hash, passage_id)
+);
+";
+
+/// Opens the file with the settings every connection to it should use.
+pub fn open(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    conn.execute_batch(SCHEMA)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO index_meta (key, value) VALUES ('schema_version', ?1)",
+        [SCHEMA_VERSION.to_string()],
+    )?;
+    Ok(conn)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// The file is stored but its text is not extracted yet.
+    Queued,
+    /// Passages are stored. They are searchable as their vectors arrive.
+    Ready,
+    Failed,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Queued => "queued",
+            Status::Ready => "ready",
+            Status::Failed => "failed",
+        }
+    }
+    fn parse(s: &str) -> Status {
+        match s {
+            "ready" => Status::Ready,
+            "failed" => Status::Failed,
+            _ => Status::Queued,
+        }
+    }
+}
+
+/// Why a source failed. Data only: the app turns it into words from its
+/// translation file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// No importer for this file extension (given in lowercase, may be empty).
+    Unsupported(String),
+    /// The file was read but held no usable passages.
+    NoText,
+    /// The file could not be read or copied.
+    Unreadable,
+    /// The embedding model failed.
+    Embed,
+}
+
+impl ErrorKind {
+    /// The stored form, such as `no_text` or `unsupported:pdf`.
+    pub fn code(&self) -> String {
+        match self {
+            ErrorKind::Unsupported(ext) => format!("unsupported:{ext}"),
+            ErrorKind::NoText => "no_text".into(),
+            ErrorKind::Unreadable => "unreadable".into(),
+            ErrorKind::Embed => "embed".into(),
+        }
+    }
+    pub fn from_code(code: &str) -> ErrorKind {
+        match code {
+            "no_text" => ErrorKind::NoText,
+            "embed" => ErrorKind::Embed,
+            c if c.starts_with("unsupported:") => ErrorKind::Unsupported(c["unsupported:".len()..].to_string()),
+            _ => ErrorKind::Unreadable,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub id: i64,
+    pub kind: String,
+    pub title: String,
+    pub origin_url: Option<String>,
+    /// Relative to the package folder.
+    pub path: String,
+    pub content_hash: String,
+    pub status: Status,
+    pub error: Option<ErrorKind>,
+}
+
+pub struct NewSource<'a> {
+    pub kind: &'a str,
+    pub title: &'a str,
+    pub origin_url: Option<&'a str>,
+    pub path: &'a str,
+    pub content_hash: &'a str,
+}
+
+/// A paragraph with its sentences, ready to store.
+pub struct NewParagraph {
+    pub text: String,
+    pub locator: String,
+    pub sentences: Vec<String>,
+}
+
+pub fn source_id_by_hash(conn: &Connection, content_hash: &str) -> Result<Option<i64>> {
+    Ok(conn.query_row("SELECT id FROM source WHERE content_hash = ?1", [content_hash], |r| r.get(0)).optional()?)
+}
+
+/// Adds a queued source. Returns `None` and changes nothing when a source with
+/// the same content hash is already present.
+pub fn add_source(conn: &Connection, s: &NewSource) -> Result<Option<i64>> {
+    let n = conn.execute(
+        "INSERT OR IGNORE INTO source (kind, title, origin_url, path, content_hash, status)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'queued')",
+        params![s.kind, s.title, s.origin_url, s.path, s.content_hash],
+    )?;
+    Ok(if n == 0 { None } else { Some(conn.last_insert_rowid()) })
+}
+
+fn row_to_source(r: &rusqlite::Row) -> rusqlite::Result<Source> {
+    let status: String = r.get(6)?;
+    let error: Option<String> = r.get(7)?;
+    Ok(Source {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        title: r.get(2)?,
+        origin_url: r.get(3)?,
+        path: r.get(4)?,
+        content_hash: r.get(5)?,
+        status: Status::parse(&status),
+        error: error.map(|e| ErrorKind::from_code(&e)),
+    })
+}
+
+const SOURCE_COLS: &str = "id, kind, title, origin_url, path, content_hash, status, error";
+
+pub fn list_sources(conn: &Connection) -> Result<Vec<Source>> {
+    let mut st = conn.prepare(&format!("SELECT {SOURCE_COLS} FROM source ORDER BY id"))?;
+    let rows = st.query_map([], row_to_source)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn queued_sources(conn: &Connection) -> Result<Vec<Source>> {
+    let mut st = conn.prepare(&format!("SELECT {SOURCE_COLS} FROM source WHERE status = 'queued' ORDER BY id"))?;
+    let rows = st.query_map([], row_to_source)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn set_failed(conn: &Connection, source_id: i64, error: &ErrorKind) -> Result<()> {
+    conn.execute("UPDATE source SET status = 'failed', error = ?2 WHERE id = ?1", params![source_id, error.code()])?;
+    Ok(())
+}
+
+/// Replaces the source's passages and marks it ready, in one transaction, so a
+/// stop at any point leaves either nothing or everything. `next_order` gives
+/// each passage its random place in the embedding queue.
+pub fn store_passages(
+    conn: &mut Connection,
+    source_id: i64,
+    title: &str,
+    paragraphs: &[NewParagraph],
+    next_order: &mut dyn FnMut() -> i64,
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM passage WHERE source_id = ?1", [source_id])?;
+    {
+        let mut ins = tx.prepare(
+            "INSERT INTO passage (source_id, parent_id, kind, ordinal, text, text_hash, locator, embed_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        for (i, p) in paragraphs.iter().enumerate() {
+            ins.execute(params![
+                source_id,
+                Option::<i64>::None,
+                "paragraph",
+                i as i64,
+                p.text,
+                crate::hash_text(&p.text),
+                p.locator,
+                next_order()
+            ])?;
+            let parent = tx.last_insert_rowid();
+            for (j, s) in p.sentences.iter().enumerate() {
+                ins.execute(params![
+                    source_id,
+                    parent,
+                    "sentence",
+                    j as i64,
+                    s,
+                    crate::hash_text(s),
+                    p.locator,
+                    next_order()
+                ])?;
+            }
+        }
+    }
+    tx.execute("UPDATE source SET status = 'ready', error = NULL, title = ?2 WHERE id = ?1", params![source_id, title])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Removes the source, its passages and their dismissals, and any vectors no
+/// remaining passage uses.
+pub fn remove_source(conn: &mut Connection, source_id: i64) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM source WHERE id = ?1", [source_id])?;
+    tx.execute("DELETE FROM embedding WHERE text_hash NOT IN (SELECT text_hash FROM passage)", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The next texts to embed for this model, in embed order, each text once.
+pub fn pending_texts(conn: &Connection, model_id: &str, limit: usize) -> Result<Vec<(String, String)>> {
+    let mut st = conn.prepare(
+        "SELECT p.text_hash, MIN(p.text) FROM passage p
+         WHERE NOT EXISTS (SELECT 1 FROM embedding e WHERE e.text_hash = p.text_hash AND e.model_id = ?1)
+         GROUP BY p.text_hash ORDER BY MIN(p.embed_order) LIMIT ?2",
+    )?;
+    let rows = st
+        .query_map(params![model_id, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn pending_count(conn: &Connection, model_id: &str) -> Result<usize> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT p.text_hash) FROM passage p
+         WHERE NOT EXISTS (SELECT 1 FROM embedding e WHERE e.text_hash = p.text_hash AND e.model_id = ?1)",
+        [model_id],
+        |r| r.get(0),
+    )?;
+    Ok(n as usize)
+}
+
+pub fn vector_to_blob(v: &[f32]) -> Vec<u8> {
+    quantize(v).into_iter().map(|x| x as u8).collect()
+}
+
+/// Stores a batch of vectors in one transaction, which is when they become searchable.
+pub fn store_vectors(conn: &mut Connection, model_id: &str, items: &[(String, Vec<f32>)]) -> Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut ins = tx.prepare("INSERT OR REPLACE INTO embedding (text_hash, model_id, vector) VALUES (?1, ?2, ?3)")?;
+        for (hash, v) in items {
+            if v.len() != DIM {
+                return Err(IndexError::Embed(plop_embed::EmbedError::Output(format!("{} values", v.len()))));
+            }
+            ins.execute(params![hash, model_id, vector_to_blob(v)])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn passage_count(conn: &Connection) -> Result<usize> {
+    Ok(conn.query_row("SELECT COUNT(*) FROM passage", [], |r| r.get::<_, i64>(0))? as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> (std::path::PathBuf, Connection) {
+        let dir = std::env::temp_dir().join(format!("plop-index-db-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = open(&dir.join("plop.db")).unwrap();
+        (dir, conn)
+    }
+
+    #[test]
+    fn same_hash_is_added_once_and_removal_takes_passages_along() {
+        let (dir, mut conn) = temp_db("add");
+        let s = NewSource { kind: "txt", title: "a", origin_url: None, path: "sources/a.txt", content_hash: "h1" };
+        let id = add_source(&conn, &s).unwrap().unwrap();
+        assert!(add_source(&conn, &s).unwrap().is_none());
+        assert_eq!(list_sources(&conn).unwrap().len(), 1);
+        let paras = vec![NewParagraph { text: "one two three four five six".into(), locator: "".into(), sentences: vec![] }];
+        let mut n = 0;
+        store_passages(&mut conn, id, "a", &paras, &mut || { n += 1; n }).unwrap();
+        assert_eq!(passage_count(&conn).unwrap(), 1);
+        remove_source(&mut conn, id).unwrap();
+        assert_eq!(passage_count(&conn).unwrap(), 0);
+        let v: String = conn.query_row("SELECT value FROM index_meta WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, "1");
+        let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(uv, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn error_codes_round_trip() {
+        for e in [ErrorKind::Unsupported("pdf".into()), ErrorKind::NoText, ErrorKind::Unreadable, ErrorKind::Embed] {
+            assert_eq!(ErrorKind::from_code(&e.code()), e);
+        }
+    }
+}
