@@ -11,6 +11,7 @@ pub mod motion;
 pub mod paths;
 pub mod popover;
 pub mod related;
+pub mod reopen;
 pub mod sample;
 pub mod session;
 pub mod strings;

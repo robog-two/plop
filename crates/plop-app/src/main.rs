@@ -26,6 +26,7 @@ use gpui_platform::application;
 use plop_app::links::file_name;
 use plop_app::menu::{self, Command, Entry};
 use plop_app::paths::sources_folder;
+use plop_app::reopen::{reopen_action, DocumentWindow, ReopenAction};
 use plop_app::related::{self, DocIndex, Model, ModelStatus};
 use plop_app::typing::RETURN_DELAY;
 use plop_index::db::ErrorKind;
@@ -89,8 +90,20 @@ fn problem_status(key: &str, package: &Path, error: &StoreError) -> String {
     tf(key, &[("name", &name), ("problem", &problem_text(error))])
 }
 
-fn start_document(support: &Path, explicit: Option<&str>) -> Start {
-    let wanted = session::start_package(explicit, session::read_last(support), support);
+/// True when an untitled package holds no text, no sources and no edits.
+fn untitled_is_empty(path: &Path) -> bool {
+    let Ok(store) = Store::open(path) else { return false };
+    store.load_text().is_ok_and(|t| t.is_empty())
+        && store.revision().is_ok_and(|r| r == 0)
+        && std::fs::read_dir(store.sources_folder()).is_ok_and(|mut d| d.next().is_none())
+}
+
+fn start_document(support: &Path, explicit: Option<&str>, blank: bool) -> Start {
+    let wanted = if blank {
+        session::blank_package(support, |p| p.exists(), untitled_is_empty)
+    } else {
+        session::start_package(explicit, session::read_last(support), support)
+    };
     let mut status = None;
     let opened = if !wanted.exists() && session::is_untitled(&wanted, support) {
         Store::create(&wanted)
@@ -152,7 +165,7 @@ impl Root {
             let package = session::start_package(explicit.as_deref(), None, &support);
             Start { store: None, package, text: plop_app::sample::DOCUMENT.to_string(), status: None }
         } else {
-            start_document(&support, explicit.as_deref())
+            start_document(&support, explicit.as_deref(), cx.try_global::<BlankStart>().is_some_and(|b| b.0))
         };
         let editor = cx.new(|cx| Editor::new(&start.text, theme, cx));
         window.focus(&editor.focus_handle(cx), cx);
@@ -934,34 +947,84 @@ fn after_open(handle: WindowHandle<Root>, cx: &mut App) {
     }
 }
 
+/// True from the moment a document window is asked for until it is set up.
+struct Opening(bool);
+impl gpui::Global for Opening {}
+
+/// True when the window being opened is a Dock reopen, which starts blank.
+struct BlankStart(bool);
+impl gpui::Global for BlankStart {}
+
+/// Opens one document window. Used for the first launch and for a Dock reopen.
+fn open_document(cx: &mut App, blank: bool) {
+    cx.set_global(Opening(true));
+    cx.set_global(BlankStart(blank));
+    install_menus(cx, true);
+    let bounds = Bounds::centered(None, size(px(760.), px(620.)), cx);
+    let window = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(t("app.name").into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(14.), px(12.))),
+            }),
+            ..Default::default()
+        },
+        |window, cx| cx.new(|cx| Root::new(window, cx)),
+    );
+    cx.spawn(async move |cx| {
+        let result = window.await;
+        cx.update(|cx| {
+            cx.set_global(Opening(false));
+            if let Ok(handle) = result {
+                after_open(handle, cx);
+            }
+        });
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
+}
+
+/// The Dock icon was clicked, or the app was opened again, with the app running.
+fn handle_reopen(cx: &mut App) {
+    let handles: Vec<WindowHandle<Root>> = cx.windows().into_iter().filter_map(|w| w.downcast::<Root>()).collect();
+    let documents: Vec<DocumentWindow> = handles
+        .iter()
+        .map(|h| {
+            let ns = h.update(cx, |_, window, _| platform::ns_window(window)).ok().flatten();
+            DocumentWindow { minimized: ns.is_some_and(platform::is_miniaturized) }
+        })
+        .collect();
+    let opening = cx.try_global::<Opening>().is_some_and(|o| o.0);
+    match reopen_action(&documents, opening) {
+        ReopenAction::OpenBlank => open_document(cx, true),
+        ReopenAction::Restore(i) | ReopenAction::Focus(i) => {
+            handles[i]
+                .update(cx, |_, window, _| {
+                    if let Some(ns) = platform::ns_window(window) {
+                        platform::bring_forward(ns);
+                    }
+                    window.activate_window();
+                })
+                .ok();
+        }
+        ReopenAction::Nothing => {}
+    }
+    cx.activate(true);
+}
+
 fn main() {
-    application().run(|cx: &mut App| {
+    let app = application();
+    app.on_reopen(handle_reopen);
+    app.run(|cx: &mut App| {
         cx.bind_keys(editor::key_bindings());
         bind_menu_shortcuts(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &Close, cx| on_front_window(cx, |w| w.remove_window()));
         cx.on_action(|_: &Minimize, cx| on_front_window(cx, |w| w.minimize_window()));
         cx.on_action(|_: &Zoom, cx| on_front_window(cx, |w| w.zoom_window()));
-        install_menus(cx, true);
-        let bounds = Bounds::centered(None, size(px(760.), px(620.)), cx);
-        let window = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(t("app.name").into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(14.), px(12.))),
-                }),
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| Root::new(window, cx)),
-        );
-        cx.spawn(async move |cx| {
-            let handle = window.await?;
-            cx.update(|cx| after_open(handle, cx));
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
+        open_document(cx, false);
         cx.activate(true);
     });
 }

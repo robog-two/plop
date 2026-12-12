@@ -628,14 +628,20 @@ pub fn accept_dropped_links(window: NsWindow) {
     unsafe {
         let content: *mut AnyObject = msg_send![window, contentView];
         let base: &AnyClass = (*content).class();
-        let mut builder = ClassBuilder::new(c"PlopLinkDropView", base).expect("class name is free");
-        builder.add_method(sel!(draggingEntered:), dragging_entered as extern "C" fn(_, _, _) -> usize);
-        builder.add_method(sel!(draggingUpdated:), dragging_updated as extern "C" fn(_, _, _) -> usize);
-        builder.add_method(sel!(draggingExited:), dragging_exited as extern "C" fn(_, _, _));
-        builder.add_method(sel!(prepareForDragOperation:), prepare_for_drag as extern "C" fn(_, _, _) -> Bool);
-        builder.add_method(sel!(performDragOperation:), perform_drag as extern "C" fn(_, _, _) -> Bool);
-        builder.add_method(sel!(concludeDragOperation:), conclude_drag as extern "C" fn(_, _, _));
-        let class = builder.register();
+        // A second document window finds the class already made.
+        let class: &AnyClass = match AnyClass::get(c"PlopLinkDropView") {
+            Some(class) => class,
+            None => {
+                let mut builder = ClassBuilder::new(c"PlopLinkDropView", base).expect("class name is free");
+                builder.add_method(sel!(draggingEntered:), dragging_entered as extern "C" fn(_, _, _) -> usize);
+                builder.add_method(sel!(draggingUpdated:), dragging_updated as extern "C" fn(_, _, _) -> usize);
+                builder.add_method(sel!(draggingExited:), dragging_exited as extern "C" fn(_, _, _));
+                builder.add_method(sel!(prepareForDragOperation:), prepare_for_drag as extern "C" fn(_, _, _) -> Bool);
+                builder.add_method(sel!(performDragOperation:), perform_drag as extern "C" fn(_, _, _) -> Bool);
+                builder.add_method(sel!(concludeDragOperation:), conclude_drag as extern "C" fn(_, _, _));
+                builder.register()
+            }
+        };
         object_setClass(content, class as *const AnyClass);
 
         let types: Vec<_> = LINK_TYPES.iter().map(|t| NSString::from_str(t)).collect();
@@ -699,6 +705,23 @@ fn fake_dragging_info_class() -> &'static AnyClass {
         builder.register() as *const AnyClass as usize
     });
     unsafe { &*(class as *const AnyClass) }
+}
+
+pub fn is_miniaturized(window: NsWindow) -> bool {
+    unsafe {
+        let m: Bool = msg_send![window, isMiniaturized];
+        m.as_bool()
+    }
+}
+
+/// Brings a window back from the Dock if it was minimized, and makes it the key window.
+pub fn bring_forward(window: NsWindow) {
+    unsafe {
+        if is_miniaturized(window) {
+            let _: () = msg_send![window, deminiaturize: std::ptr::null_mut::<AnyObject>()];
+        }
+        let _: () = msg_send![window, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
+    }
 }
 
 #[cfg(test)]
