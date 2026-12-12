@@ -26,6 +26,7 @@ use gpui_platform::application;
 use plop_app::links::file_name;
 use plop_app::menu::{self, Command, Entry};
 use plop_app::paths::sources_folder;
+use plop_app::reopen::{reopen_action, DocumentWindow, ReopenAction};
 use plop_app::related::{self, DocIndex, Model, ModelStatus};
 use plop_app::typing::RETURN_DELAY;
 use plop_index::db::ErrorKind;
@@ -934,34 +935,79 @@ fn after_open(handle: WindowHandle<Root>, cx: &mut App) {
     }
 }
 
+/// True from the moment a document window is asked for until it is set up.
+struct Opening(bool);
+impl gpui::Global for Opening {}
+
+/// Opens one document window. Used for the first launch and for a Dock reopen.
+fn open_document(cx: &mut App) {
+    cx.set_global(Opening(true));
+    install_menus(cx, true);
+    let bounds = Bounds::centered(None, size(px(760.), px(620.)), cx);
+    let window = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(t("app.name").into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(14.), px(12.))),
+            }),
+            ..Default::default()
+        },
+        |window, cx| cx.new(|cx| Root::new(window, cx)),
+    );
+    cx.spawn(async move |cx| {
+        let result = window.await;
+        cx.update(|cx| {
+            cx.set_global(Opening(false));
+            if let Ok(handle) = result {
+                after_open(handle, cx);
+            }
+        });
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
+}
+
+/// The Dock icon was clicked, or the app was opened again, with the app running.
+fn handle_reopen(cx: &mut App) {
+    let handles: Vec<WindowHandle<Root>> = cx.windows().into_iter().filter_map(|w| w.downcast::<Root>()).collect();
+    let documents: Vec<DocumentWindow> = handles
+        .iter()
+        .map(|h| {
+            let ns = h.update(cx, |_, window, _| platform::ns_window(window)).ok().flatten();
+            DocumentWindow { minimized: ns.is_some_and(platform::is_miniaturized) }
+        })
+        .collect();
+    let opening = cx.try_global::<Opening>().is_some_and(|o| o.0);
+    match reopen_action(&documents, opening) {
+        ReopenAction::OpenBlank => open_document(cx),
+        ReopenAction::Restore(i) | ReopenAction::Focus(i) => {
+            handles[i]
+                .update(cx, |_, window, _| {
+                    if let Some(ns) = platform::ns_window(window) {
+                        platform::bring_forward(ns);
+                    }
+                    window.activate_window();
+                })
+                .ok();
+        }
+        ReopenAction::Nothing => {}
+    }
+    cx.activate(true);
+}
+
 fn main() {
-    application().run(|cx: &mut App| {
+    let app = application();
+    app.on_reopen(handle_reopen);
+    app.run(|cx: &mut App| {
         cx.bind_keys(editor::key_bindings());
         bind_menu_shortcuts(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &Close, cx| on_front_window(cx, |w| w.remove_window()));
         cx.on_action(|_: &Minimize, cx| on_front_window(cx, |w| w.minimize_window()));
         cx.on_action(|_: &Zoom, cx| on_front_window(cx, |w| w.zoom_window()));
-        install_menus(cx, true);
-        let bounds = Bounds::centered(None, size(px(760.), px(620.)), cx);
-        let window = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(t("app.name").into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(14.), px(12.))),
-                }),
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| Root::new(window, cx)),
-        );
-        cx.spawn(async move |cx| {
-            let handle = window.await?;
-            cx.update(|cx| after_open(handle, cx));
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
+        open_document(cx);
         cx.activate(true);
     });
 }
