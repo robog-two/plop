@@ -23,12 +23,12 @@ pub struct Block<'a> {
     pub h: f32,
     pub font_pt: f32,
     pub line_pt: f32,
+    pub weight: fonts::Weight,
     pub rgba: [f32; 4],
 }
 
-/// How tall `text` is when wrapped to `width_pt` in the default font at
-/// `font_pt` with lines `line_pt` apart.
-pub fn measure(text: &str, width_pt: f32, font_pt: f32, line_pt: f32, weight: fonts::Weight) -> f32 {
+/// How wide `text` is on one line in the default font at `font_pt`.
+pub fn text_width(text: &str, font_pt: f32, weight: fonts::Weight) -> f32 {
     autoreleasepool(|_| unsafe {
         let name = NSString::from_str(fonts::face_name(weight, false));
         let mut font: *mut AnyObject = msg_send![class!(NSFont), fontWithName: &*name, size: font_pt as f64];
@@ -41,14 +41,8 @@ pub fn measure(text: &str, width_pt: f32, font_pt: f32, line_pt: f32, weight: fo
         let values: [*mut AnyObject; 1] = [font];
         let values: *mut AnyObject = msg_send![class!(NSArray), arrayWithObjects: values.as_ptr(), count: 1usize];
         let attributes: *mut AnyObject = msg_send![class!(NSDictionary), dictionaryWithObjects: values, forKeys: &*keys];
-        // Options: uses line fragment origin (1) so the width is respected.
-        let rect: NSRect = msg_send![&*string, boundingRectWithSize: NSSize::new(width_pt as f64, 100000.0), options: 1isize, attributes: attributes];
-        let ascender: f64 = msg_send![font, ascender];
-        let descender: f64 = msg_send![font, descender];
-        let leading: f64 = msg_send![font, leading];
-        let natural = (ascender - descender + leading).max(1.0) as f32;
-        let lines = (rect.size.height as f32 / natural).round().max(1.0);
-        lines * line_pt
+        let size: NSSize = msg_send![&*string, sizeWithAttributes: attributes];
+        size.width as f32
     })
 }
 
@@ -82,7 +76,7 @@ pub fn rasterize(w_pt: f32, h_pt: f32, scale: f32, blocks: &[Block]) -> Option<F
 
         for block in blocks {
             let size = (block.font_pt * scale) as f64;
-            let name = NSString::from_str(fonts::face_name(fonts::Weight::Regular, false));
+            let name = NSString::from_str(fonts::face_name(block.weight, false));
             let mut font: *mut AnyObject = msg_send![class!(NSFont), fontWithName: &*name, size: size];
             if font.is_null() {
                 font = msg_send![class!(NSFont), systemFontOfSize: size];

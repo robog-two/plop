@@ -7,22 +7,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, img, point, prelude::*, px, size, App, Bounds, BoxShadow, ClipboardItem, Context, Entity, FontWeight,
+    div, img, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity, FontWeight,
     RenderImage, Role, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
-use plop_app::bubble_layout::{
-    expanded, place, popover_height, Metrics, Mode, Rect, Side, POPOVER_BUTTON_GAP, POPOVER_BUTTON_HEIGHT, POPOVER_MAX_HEIGHT, POPOVER_PAD,
-    POPOVER_TITLE_GAP, POPOVER_WIDTH,
-};
+use plop_app::bubble_layout::{expanded, place, Metrics, Mode, Rect, Side, POPOVER_MAX_HEIGHT, POPOVER_WIDTH};
 use plop_app::droplet;
 use plop_app::fonts::Weight;
+use plop_app::popover::{self, Layout, PASSAGE_LINE, PASSAGE_PT, TITLE_LINE, TITLE_PT};
 use plop_app::lens::{self, GlassKey};
 use plop_app::sample::{passages, Passage};
 use plop_app::strings::t;
-use plop_app::transition::{self, inflate, lerp, lerp_rect, HoverGate, Transition, GRACE_MS};
+use plop_app::transition::{self, inflate, lerp_rect, HoverGate, Transition, DURATION_MS, GRACE_MS};
 use plop_app::typing::{TypingGate, RETURN_DELAY};
 
 use crate::editor::Anchor;
+use crate::card::{self, CardPictures};
 use crate::glass::{self, Block};
 use crate::platform::{self, NsWindow};
 use crate::theme::Theme;
@@ -33,6 +32,8 @@ pub static RENDER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub static RENDER_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// How many times a droplet picture was built, and how long that took.
 pub static RASTER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static CARD_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static CARD_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static RASTER_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// One entry per bubble view build: which bubble, when (milliseconds since the
@@ -48,16 +49,16 @@ pub fn epoch_ms() -> f64 {
 
 pub const BUBBLE_COUNT: usize = 8;
 const METRICS: Metrics = Metrics { size: 40.0, gap: 8.0, inset: 8.0, spacing: 8.0 };
-/// Transparent room around what is seen, so shadows are not cut off. The
-/// window is this much larger than the bubble on every side. Pointer hover is
-/// decided by the inner shape, so this does not widen the hover area.
-const MARGIN: f32 = 24.0;
 /// The size of the square the passage is first drawn flat on, in points.
 const DROPLET_CANVAS: f32 = 96.0;
-const PASSAGE_PT: f32 = 13.5;
-const PASSAGE_LINE: f32 = 20.0;
-const TITLE_PT: f32 = 11.5;
-const TITLE_LINE: f32 = 15.0;
+
+/// Transparent room around what is seen, so shadows are not cut off. It is
+/// worked out from the shadow constants. The window is this much larger than
+/// the bubble on every side, and pointer hover is decided by the inner shape,
+/// so it does not widen the hover area.
+fn margin() -> f32 {
+    popover::margin()
+}
 
 pub struct Bubble {
     pub side: Side,
@@ -72,8 +73,12 @@ pub struct Bubble {
     /// Where the droplet sits. The open or closed size is kept apart from
     /// this, so movement can be worked out separately.
     pub rect: Rect,
-    /// What is seen right now, between the droplet and the popover.
-    pub visible: Rect,
+    /// Where the popover goes when open, and the window's frame, which is the
+    /// open popover plus the margin while it is open or changing and the
+    /// droplet plus the margin otherwise. The window is not resized while it
+    /// changes.
+    pub open_rect: Rect,
+    pub frame: Rect,
     /// How big the droplet is drawn, 0 to 1, around its centre.
     pub scale: f32,
     /// How opaque the droplet is drawn, 0 to 1.
@@ -82,11 +87,8 @@ pub struct Bubble {
     pub anim: Transition,
     /// Set only by the development snapshots, to hold a moment of the change.
     pub frozen: Option<f32>,
-    /// The size of the open popover, from the passage.
-    pub card_w: f32,
-    pub card_h: f32,
-    /// The part of the popover that shows the passage.
-    pub text_h: f32,
+    /// The open popover, worked out once at its final size.
+    pub layout: Arc<Layout>,
     window: Option<NsWindow>,
     pub handle: Option<WindowHandle<BubbleView>>,
 }
@@ -103,20 +105,16 @@ pub struct BubbleHub {
     anchors: Vec<Anchor>,
     gate: TypingGate,
     started: Instant,
-    ticking: bool,
 }
 
 impl BubbleHub {
     fn new() -> Self {
-        let inner = POPOVER_WIDTH - 2.0 * POPOVER_PAD;
         let bubbles = passages()
             .into_iter()
             .take(BUBBLE_COUNT)
             .enumerate()
             .map(|(i, passage)| {
-                let title_h = glass::measure(&passage.title, inner, TITLE_PT, TITLE_LINE, Weight::Semibold);
-                let text_h = glass::measure(&passage.text, inner, PASSAGE_PT, PASSAGE_LINE, Weight::Regular);
-                let (card_h, text_h) = popover_height(title_h, text_h);
+                let layout = Arc::new(card::layout(&passage.title, &passage.text));
                 Bubble {
                     side: if i % 2 == 0 { Side::Left } else { Side::Right },
                     paragraph: None,
@@ -126,28 +124,20 @@ impl BubbleHub {
                     shown: false,
                     mode: Mode::Outside,
                     rect: Rect::new(0.0, 0.0, METRICS.size, METRICS.size),
-                    visible: Rect::new(0.0, 0.0, METRICS.size, METRICS.size),
+                    open_rect: Rect::new(0.0, 0.0, layout.width, layout.height),
+                    frame: Rect::new(0.0, 0.0, METRICS.size, METRICS.size),
                     scale: 1.0,
                     opacity: 1.0,
                     hover: HoverGate::default(),
                     anim: Transition::default(),
                     frozen: None,
-                    card_w: POPOVER_WIDTH,
-                    card_h,
-                    text_h,
+                    layout,
                     window: None,
                     handle: None,
                 }
             })
             .collect();
-        BubbleHub {
-            bubbles,
-            parent: None,
-            anchors: Vec::new(),
-            gate: TypingGate::default(),
-            started: Instant::now(),
-            ticking: false,
-        }
+        BubbleHub { bubbles, parent: None, anchors: Vec::new(), gate: TypingGate::default(), started: Instant::now() }
     }
 
     /// Opens the eight bubble windows and attaches them to the document window.
@@ -158,9 +148,9 @@ impl BubbleHub {
         // The offscreen snapshots lay a window out at the size it was opened
         // with, so they open it as large as it ever gets.
         let (open_w, open_h) = if std::env::var("PLOP_SNAPSHOT").is_ok() {
-            (POPOVER_WIDTH + 2.0 * MARGIN, POPOVER_MAX_HEIGHT + 2.0 * MARGIN)
+            (POPOVER_WIDTH + 2.0 * margin(), POPOVER_MAX_HEIGHT + 2.0 * margin())
         } else {
-            (METRICS.size + 2.0 * MARGIN, METRICS.size + 2.0 * MARGIN)
+            (METRICS.size + 2.0 * margin(), METRICS.size + 2.0 * margin())
         };
         for index in 0..BUBBLE_COUNT {
             let view_hub = hub.clone();
@@ -176,7 +166,7 @@ impl BubbleHub {
                     window_background: WindowBackgroundAppearance::Transparent,
                     ..Default::default()
                 },
-                move |_, cx| cx.new(|_| BubbleView { hub: view_hub, index, glass: None }),
+                move |_, cx| cx.new(|_| BubbleView { hub: view_hub, index, glass: None, card: None }),
             );
             let hub = hub.clone();
             cx.spawn(async move |cx| {
@@ -327,6 +317,7 @@ impl BubbleHub {
                 b.rect = placement.rect;
             }
         }
+        let mut changed = false;
         for b in &mut self.bubbles {
             let want = b.shown && b.hover.wants_open(now);
             if !b.shown {
@@ -335,49 +326,28 @@ impl BubbleHub {
             if b.expanded != want {
                 b.expanded = want;
                 b.anim.retarget(now, want, reduce_motion);
+                changed = true;
             }
+            b.open_rect = expanded(b.side, b.mode, &b.rect, b.layout.width, b.layout.height, &screen);
+            // The window gets its open size before the change starts and keeps
+            // it until the change is over, so it is never resized in between.
+            let moving = b.expanded || b.frozen.map_or(b.anim.active(now), |p| p > 0.0);
+            b.frame = inflate(if moving { &b.open_rect } else { &b.rect }, margin());
             let Some(ns) = b.window else { continue };
-            let p = b.frozen.unwrap_or_else(|| b.anim.progress(now));
-            let look = transition::look(p, reduce_motion);
-            let open_rect = expanded(b.side, b.mode, &b.rect, b.card_w, b.card_h, &screen);
-            b.visible = lerp_rect(&b.rect, &open_rect, look.shape);
-            let target = inflate(&b.visible, MARGIN);
-            if platform::frame(ns) != target {
-                platform::set_frame(ns, &target);
+            if platform::frame(ns) != b.frame {
+                platform::set_frame(ns, &b.frame);
             }
             platform::set_visible(ns, b.shown);
         }
-        self.keep_ticking(cx);
-        cx.notify();
-    }
-
-    /// While a change is running, look again every frame.
-    fn keep_ticking(&mut self, cx: &mut Context<Self>) {
-        let now = self.now_ms();
-        let active = self.bubbles.iter().any(|b| b.frozen.is_none() && b.anim.active(now));
-        if !active || self.ticking {
-            return;
+        if changed {
+            // Look again when the change is over, to give the window back its small size.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(DURATION_MS as u64 + 60)).await;
+                this.update(cx, |hub, cx| hub.apply(cx)).ok();
+            })
+            .detach();
         }
-        self.ticking = true;
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(16)).await;
-                let keep = this
-                    .update(cx, |hub, cx| {
-                        hub.apply(cx);
-                        let active = hub.bubbles.iter().any(|b| b.frozen.is_none() && b.anim.active(hub.now_ms()));
-                        if !active {
-                            hub.ticking = false;
-                        }
-                        active
-                    })
-                    .unwrap_or(false);
-                if !keep {
-                    break;
-                }
-            }
-        })
-        .detach();
+        cx.notify();
     }
 }
 
@@ -387,6 +357,8 @@ pub struct BubbleView {
     /// The droplet picture, kept until the appearance, transparency setting
     /// or screen scale changes.
     glass: Option<(GlassKey, Arc<RenderImage>)>,
+    /// The pictures of the finished popover, kept the same way.
+    card: Option<(GlassKey, Arc<CardPictures>)>,
 }
 
 impl Render for BubbleView {
@@ -416,7 +388,7 @@ impl BubbleView {
         let scale = key.scale();
         let pal = droplet::palette(key.dark, key.solid);
         let diameter = (METRICS.size * scale).round() as usize;
-        let margin = (MARGIN * scale).round() as usize;
+        let margin = (margin() * scale).round() as usize;
         let side = diameter + 2 * margin;
         let [r, g, b] = pal.text;
         let blocks = [Block {
@@ -427,6 +399,7 @@ impl BubbleView {
             h: DROPLET_CANVAS - 24.0,
             font_pt: 8.5,
             line_pt: 10.5,
+            weight: Weight::Regular,
             rgba: [r, g, b, 1.0],
         }];
         // Draw the flat text at twice the scale, so shrinking it is smooth.
@@ -439,148 +412,195 @@ impl BubbleView {
         Some(image)
     }
 
-    fn build(&mut self, window: &mut gpui::Window, _cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// The pictures of the finished popover, built the first time it is
+    /// needed and again only when the key changes.
+    fn card_pictures(&mut self, key: GlassKey, layout: &Layout, theme: &Theme) -> Option<Arc<CardPictures>> {
+        if let Some((cached, pictures)) = &self.card {
+            if *cached == key {
+                return Some(pictures.clone());
+            }
+        }
+        let started = Instant::now();
+        let pictures = Arc::new(card::build(layout, theme, key.scale())?);
+        CARD_NANOS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        CARD_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.card = Some((key, pictures.clone()));
+        Some(pictures)
+    }
+
+    fn build(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::current(window);
         let reduce_transparency = platform::reduce_transparency();
         let reduce_motion = platform::reduce_motion();
         let hub = self.hub.clone();
         let index = self.index;
-        let (p, passage, card_w, card_h, text_h, scale, opacity, visible) = {
-            let h = hub.read(_cx);
+        let m = margin();
+        let (p, active, shown, passage, layout, rect, open_rect, frame, scale, opacity) = {
+            let h = hub.read(cx);
             let b = &h.bubbles[index];
-            (h.progress(index), b.passage.clone(), b.card_w, b.card_h, b.text_h, b.scale, b.opacity, b.visible)
+            let active = b.frozen.is_none() && b.anim.active(h.now_ms());
+            (h.progress(index), active, b.shown, b.passage.clone(), b.layout.clone(), b.rect, b.open_rect, b.frame, b.scale, b.opacity)
         };
+        // The change is driven by the display's own frames, not by a timer.
+        if active {
+            window.request_animation_frame();
+        }
         let look = transition::look(p, reduce_motion);
-        let (vis_w, vis_h) = (visible.w, visible.h);
-        let (win_w, win_h) = (vis_w + 2.0 * MARGIN, vis_h + 2.0 * MARGIN);
+        let key = GlassKey::new(theme.dark, reduce_transparency, window.scale_factor());
 
-        let image = if look.droplet > 0.0 {
-            self.droplet_image(GlassKey::new(theme.dark, reduce_transparency, window.scale_factor()), &passage)
-        } else {
-            None
-        };
-
+        // Everything is placed in the window's own points. The popover is laid
+        // out once at its final size and only its picture is scaled.
+        let visible = lerp_rect(&rect, &open_rect, look.shape);
+        let (vx, vy) = (visible.x - frame.x, visible.y - frame.y);
+        let (sx, sy) = (visible.w / layout.width, visible.h / layout.height);
         let hover_hub = hub.clone();
-        let radius = lerp(METRICS.size / 2.0, 10.0, look.shape).min(vis_w.min(vis_h) / 2.0);
-        let (shadow_a, soft_a) = if theme.dark { (0.55, 0.35) } else { (0.20, 0.12) };
-        let shadow = |dy: f32, blur: f32, a: f32| BoxShadow {
-            color: gpui::hsla(0.0, 0.0, 0.0, a),
-            offset: point(px(0.), px(dy)),
-            blur_radius: px(blur),
-            spread_radius: px(0.),
-            inset: false,
-        };
 
-        let surface = div()
-            .absolute()
-            .size_full()
-            .rounded(px(radius))
-            .bg(theme.card)
-            .opacity(look.surface)
-            .shadow(vec![shadow(6.0, 20.0, shadow_a), shadow(1.0, 3.0, soft_a)]);
+        let droplet_image = if look.droplet > 0.0 { self.droplet_image(key, &passage) } else { None };
+        // The pictures of the popover are made as soon as the bubble shows, so
+        // the first hover does not wait for them.
+        let pictures = if look.surface > 0.0 || shown { self.card_pictures(key, &layout, &theme) } else { None };
 
-        // The picture stands in for the passage, so its text is the passage.
+        // The droplet's picture stays where the bubble is and keeps its size, and
+        // is scaled about its centre when the bubble scrolls in or out.
+        let (win_w, win_h) = (rect.w + 2.0 * m, rect.h + 2.0 * m);
         let (dw, dh) = (win_w * scale, win_h * scale);
+        let (rx, ry) = (rect.x - frame.x, rect.y - frame.y);
         let droplet = div()
             .id(("droplet", index))
             .role(Role::Image)
             .aria_label(passage.text.clone())
             .absolute()
-            .left(px((win_w - dw) / 2.0 - MARGIN))
-            .top(px((win_h - dh) / 2.0 - MARGIN))
+            .left(px(rx - m + (win_w - dw) / 2.0))
+            .top(px(ry - m + (win_h - dh) / 2.0))
             .w(px(dw))
             .h(px(dh))
             .opacity(look.droplet * opacity)
-            .children(image.map(|i| img(gpui::ImageSource::Render(i)).size_full()));
+            .children(droplet_image.map(|i| img(gpui::ImageSource::Render(i)).size_full()));
 
-        let button = |id: &'static str, label: String| {
-            div()
-                .id((id, index))
-                .role(gpui::Role::Button)
-                .aria_label(label.clone())
-                .h(px(POPOVER_BUTTON_HEIGHT))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .rounded(px(6.))
-                .bg(theme.button)
-                .text_size(px(12.))
-                .text_color(theme.text)
-                .cursor_pointer()
-                .hover(|s| s.opacity(0.75))
-                .child(label)
-        };
-        let copy_hub = hub.clone();
-        let dismiss_hub = hub;
-        let content = (look.text > 0.0).then(|| {
+        // The finished popover's pictures, scaled as a whole: face, shadow,
+        // buttons and text together.
+        let (pw, ph) = layout.picture();
+        let picture = |image: Arc<RenderImage>, opacity: f32| {
             div()
                 .absolute()
-                .left(px(0.))
-                .top(px(0.))
-                .w(px(card_w))
-                .h(px(card_h))
-                .p(px(POPOVER_PAD))
-                .flex()
-                .flex_col()
-                .opacity(look.text)
-                .text_color(theme.text)
-                .child(
-                    div()
-                        .mb(px(POPOVER_TITLE_GAP))
-                        .text_size(px(TITLE_PT))
-                        .line_height(px(TITLE_LINE))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.muted)
-                        .child(passage.title.clone()),
-                )
-                .child(
-                    div()
-                        .id(("passage", index))
-                        .h(px(text_h))
-                        .flex_shrink_0()
-                        .overflow_y_scroll()
-                        .text_size(px(PASSAGE_PT))
-                        .line_height(px(PASSAGE_LINE))
-                        .child(passage.text.clone()),
-                )
-                .child(
-                    div()
-                        .mt(px(POPOVER_BUTTON_GAP))
-                        .flex()
-                        .gap(px(8.))
-                        .child(button("copy", t("bubble.copy")).on_click(move |_, _, cx| {
-                            copy_hub.update(cx, |h, cx| h.copy(index, cx));
-                        }))
-                        .child(button("dismiss", t("bubble.dismiss")).on_click(move |_, _, cx| {
-                            dismiss_hub.update(cx, |h, cx| h.dismiss(index, cx));
-                        })),
-                )
-        });
-        let clip = div().absolute().size_full().rounded(px(radius)).overflow_hidden().children(content);
+                .left(px(vx - m * sx))
+                .top(px(vy - m * sy))
+                .w(px(pw * sx))
+                .h(px(ph * sy))
+                .opacity(opacity)
+                .child(img(gpui::ImageSource::Render(image)).size_full())
+        };
+        let live = look.text > 0.0 && p >= 1.0;
+        let (face, content) = match &pictures {
+            Some(c) => (
+                Some(picture(c.face.clone(), look.surface)),
+                // The picture of the text stands in until the live text is
+                // there, which is only at full size.
+                (!live).then(|| picture(c.content.clone(), look.text)),
+            ),
+            None => (None, None),
+        };
+
+        let live_content = live.then(|| self.live_content(index, &layout, &passage.text, &theme, hub.clone(), m));
 
         div()
             .id(("bubble", index))
             .role(Role::Group)
             .aria_label(t("accessibility.bubble"))
-            .w(px(win_w))
-            .h(px(win_h))
+            .w(px(frame.w))
+            .h(px(frame.h))
             .font(plop_app::fonts::default_font())
             .text_color(theme.text)
             .child(
+                // Only this shape counts as the bubble for the pointer.
                 div()
                     .id(("visible", index))
                     .absolute()
-                    .left(px(MARGIN))
-                    .top(px(MARGIN))
-                    .w(px(vis_w))
-                    .h(px(vis_h))
+                    .left(px(vx))
+                    .top(px(vy))
+                    .w(px(visible.w))
+                    .h(px(visible.h))
                     .on_hover(move |hovered, _, cx| {
                         hover_hub.update(cx, |h, cx| h.set_hover(index, *hovered, cx));
-                    })
-                    .child(surface)
-                    .child(droplet)
-                    .child(clip),
+                    }),
             )
+            .child(droplet)
+            .children(face)
+            .children(content)
+            .children(live_content)
             .into_any_element()
+    }
+
+    /// The text and buttons as real text, at full size, laid out with the
+    /// line breaks worked out once.
+    fn live_content(
+        &self,
+        index: usize,
+        layout: &Layout,
+        full_text: &str,
+        theme: &Theme,
+        hub: Entity<BubbleHub>,
+        m: f32,
+    ) -> gpui::Div {
+        let line = |text: &str, pt: f32, height: f32| {
+            div().h(px(height)).text_size(px(pt)).line_height(px(height)).whitespace_nowrap().child(text.to_string())
+        };
+        let title = div()
+            .absolute()
+            .left(px(m + plop_app::bubble_layout::POPOVER_PAD + 0.5))
+            .top(px(m + layout.title_y))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.muted)
+            .children(layout.title.iter().map(|l| line(l, TITLE_PT, TITLE_LINE)));
+        // The whole passage is here, and scrolls when it is longer than its area.
+        let passage = div()
+            .id(("passage", index))
+            .role(Role::Group)
+            .aria_label(full_text.to_string())
+            .absolute()
+            // AppKit and GPUI place a line half a point apart; this lines the live text up with the picture.
+            .left(px(m + plop_app::bubble_layout::POPOVER_PAD - 0.5))
+            .top(px(m + layout.passage_y + 0.5))
+            .w(px(Layout::text_width()))
+            .h(px(layout.passage_h))
+            .overflow_y_scroll()
+            .children(layout.passage.iter().map(|l| line(l, PASSAGE_PT, PASSAGE_LINE)));
+        let labels = card::button_labels();
+        let button = |id: &'static str, n: usize, label: String| {
+            let b = layout.buttons[n];
+            div()
+                .id((id, index))
+                .role(gpui::Role::Button)
+                .aria_label(label.clone())
+                .absolute()
+                .left(px(m + b.x))
+                .top(px(m + b.y))
+                .w(px(b.w))
+                .h(px(b.h))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(popover::BUTTON_RADIUS))
+                .text_size(px(popover::BUTTON_PT))
+                .cursor_pointer()
+                .hover(|s| s.bg(gpui::hsla(0.0, 0.0, 0.0, 0.07)))
+                .child(label)
+        };
+        let copy_hub = hub.clone();
+        let dismiss_hub = hub;
+        let [copy, dismiss] = labels;
+        div()
+            .absolute()
+            .left(px(0.))
+            .top(px(0.))
+            .size_full()
+            .child(title)
+            .child(passage)
+            .child(button("copy", 0, copy).on_click(move |_, _, cx| {
+                copy_hub.update(cx, |h, cx| h.copy(index, cx));
+            }))
+            .child(button("dismiss", 1, dismiss).on_click(move |_, _, cx| {
+                dismiss_hub.update(cx, |h, cx| h.dismiss(index, cx));
+            }))
     }
 }

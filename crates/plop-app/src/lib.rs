@@ -7,6 +7,7 @@ pub mod lens;
 pub mod links;
 pub mod menu;
 pub mod paths;
+pub mod popover;
 pub mod sample;
 pub mod strings;
 pub mod tags;

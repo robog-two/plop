@@ -42,7 +42,7 @@ pub fn render(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) 
             }
         });
         // Hold one bubble at moments of the change and draw each.
-        for (name, p) in [("t25", 0.25), ("t45", 0.45), ("t65", 0.65), ("t85", 0.85), ("open", 1.0)] {
+        for (name, p) in [("t25", 0.25), ("t45", 0.45), ("t65", 0.65), ("t85", 0.85), ("t99", 0.999), ("open", 1.0)] {
             cx.update(|cx| hub.update(cx, |h, cx| h.freeze(1, Some(p), cx)));
             cx.background_executor().timer(Duration::from_millis(400)).await;
             cx.update(|cx| {

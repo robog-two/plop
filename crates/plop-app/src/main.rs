@@ -1,4 +1,5 @@
 mod bubbles;
+mod card;
 mod editor;
 mod glass;
 mod platform;

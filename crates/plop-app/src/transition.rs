@@ -188,6 +188,34 @@ mod tests {
     }
 
     #[test]
+    fn closing_is_exactly_opening_run_backwards() {
+        let mut open = Transition::default();
+        open.retarget(0.0, true, false);
+        let mut close = Transition::default();
+        close.retarget(0.0, true, false);
+        close.retarget(DURATION_MS, false, false);
+        for i in 0..=23 {
+            let t = i as f64 * 10.0;
+            let opening = open.progress(t);
+            let closing = close.progress(DURATION_MS + t);
+            assert!((opening + closing - 1.0).abs() < 1e-5 || (closing - (1.0 - opening)).abs() < 1e-5, "at {t}");
+        }
+    }
+
+    #[test]
+    fn turning_around_retraces_the_same_path() {
+        let mut t = Transition::default();
+        t.retarget(0.0, true, false);
+        let turn = 140.0;
+        let forward: Vec<f32> = (0..=14).map(|i| t.progress(turn - i as f64 * 10.0)).collect();
+        t.retarget(turn, false, false);
+        let back: Vec<f32> = (0..=14).map(|i| t.progress(turn + i as f64 * 10.0)).collect();
+        for (f, b) in forward.iter().zip(&back) {
+            assert!((f - b).abs() < 1e-5, "{f} vs {b}");
+        }
+    }
+
+    #[test]
     fn asking_for_what_it_is_already_doing_changes_nothing() {
         let mut t = Transition::default();
         t.retarget(0.0, true, false);

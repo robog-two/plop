@@ -97,6 +97,21 @@ fn put(bgra: &mut [u8], at: usize, rgba: [f32; 4], coverage: f32) {
     bgra[at + 3] = byte(rgba[3]);
 }
 
+/// Turns drawn text, premultiplied RGBA, into the straight alpha BGRA bytes
+/// GPUI takes for pictures.
+pub fn premultiplied_rgba_to_straight_bgra(flat: &Flat) -> Vec<u8> {
+    let mut out = vec![0u8; flat.rgba.len()];
+    for at in (0..flat.rgba.len()).step_by(4) {
+        let src = &flat.rgba[at..at + 4];
+        let a = src[3] as f32 / 255.0;
+        if a > 0.0 {
+            let straight = |v: u8| (v as f32 / a).round().min(255.0) as u8;
+            out[at..at + 4].copy_from_slice(&[straight(src[2]), straight(src[1]), straight(src[0]), src[3]]);
+        }
+    }
+    out
+}
+
 /// Bends flat text into a round lens of `out` by `out` pixels. The flat text
 /// is a square canvas; the lens reads from the circle inside it.
 pub fn lens_bubble(flat: &Flat, out: usize) -> Vec<u8> {
@@ -187,6 +202,16 @@ mod tests {
         assert!(rim_fade(0.5) > 0.95);
         assert!(rim_fade(1.0) > 0.5 && rim_fade(1.0) < rim_fade(0.9));
         assert_eq!(rim_fade(2.0), rim_fade(1.0));
+    }
+
+    #[test]
+    fn premultiplied_rgba_becomes_straight_bgra() {
+        let flat = Flat { w: 2, h: 1, rgba: vec![100, 50, 20, 200, 0, 0, 0, 0] };
+        let out = premultiplied_rgba_to_straight_bgra(&flat);
+        assert_eq!(out[3], 200);
+        assert_eq!(out[0], (20.0_f32 / (200.0 / 255.0)).round() as u8);
+        assert_eq!(out[2], (100.0_f32 / (200.0 / 255.0)).round() as u8);
+        assert_eq!(&out[4..], &[0, 0, 0, 0]);
     }
 
     #[test]

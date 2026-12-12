@@ -76,7 +76,8 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
         // Hover and click, sent through the window's normal mouse path.
         let target = cx.update(|cx| hub.read(cx).bubbles[1].window().unwrap());
         let before = platform::frame(target);
-        platform::post_mouse(target, 5, 20.0, 20.0);
+        let inside = 20.0 + plop_app::popover::margin() as f64;
+        platform::post_mouse(target, 5, inside, inside);
         wait(500).await;
         let after = platform::frame(target);
         println!("--- hover on bubble 1: frame {:?} -> {:?}", (before.x, before.y, before.w, before.h), (after.x, after.y, after.w, after.h));
@@ -149,6 +150,9 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
             nanos / count.max(1) / 1000,
             raster_nanos / rasters.max(1) / 1000
         );
+        let cards = crate::bubbles::CARD_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        let card_nanos = crate::bubbles::CARD_NANOS.load(std::sync::atomic::Ordering::Relaxed);
+        println!("--- popover pictures built {cards} average {} microseconds", card_nanos / cards.max(1) / 1000);
         cx.update(|cx| cx.quit());
     })
     .detach();
@@ -178,10 +182,13 @@ async fn frame_timing(hub: Entity<BubbleHub>, cx: &gpui::AsyncApp, wait: &impl F
         let mean_gap = if gaps.is_empty() { 0.0 } else { gaps.iter().sum::<f64>() / gaps.len() as f64 };
         let p95 = gaps.get(gaps.len().saturating_sub(1) * 95 / 100).copied().unwrap_or(0.0);
         let max_gap = gaps.last().copied().unwrap_or(0.0);
-        let mean_build = mine.iter().map(|f| f.2 as f64).sum::<f64>() / mine.len().max(1) as f64 / 1000.0;
+        let mut builds: Vec<f64> = mine.iter().map(|f| f.2 as f64 / 1000.0).collect();
+        builds.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mean_build = builds.get(builds.len() / 2).copied().unwrap_or(0.0);
         let mean_apply = applies.iter().map(|a| a.1 as f64).sum::<f64>() / applies.len().max(1) as f64 / 1000.0;
+        println!("frame times {label}: {:?}", mine.iter().map(|f| ((f.1 - start) * 10.0).round() / 10.0).collect::<Vec<_>>());
         println!(
-            "--- frames, {label}: {n} in the first 260 ms ({:.0} per second), gap mean {mean_gap:.1} ms, p95 {p95:.1} ms, max {max_gap:.1} ms; view build {mean_build:.0} us; apply {mean_apply:.0} us x {}; other bubbles redrawn {others}",
+            "--- frames, {label}: {n} in the first 260 ms ({:.0} per second), gap mean {mean_gap:.1} ms, p95 {p95:.1} ms, max {max_gap:.1} ms; view build median {mean_build:.0} us; apply {mean_apply:.0} us x {}; other bubbles redrawn {others}",
             n as f64 / 0.26,
             applies.len()
         );
