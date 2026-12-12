@@ -101,7 +101,7 @@ impl Editor {
     pub fn new(raw: &str, theme: Theme, cx: &mut Context<Self>) -> Self {
         Editor {
             focus: cx.focus_handle(),
-            doc: tags::parse(raw),
+            doc: tags::parse(&tags::normalize(raw)),
             sel: 0..0,
             reversed: false,
             marked: None,

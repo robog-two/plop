@@ -181,9 +181,46 @@ pub fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;")
 }
 
+/// Escapes each `<` and `&` that does not start a tag or an escape. Also maps
+/// two raw offsets, which must sit between tags, escapes and characters.
+fn escape_strays(raw: &str, marks: [usize; 2]) -> (String, [usize; 2]) {
+    let mut out = String::with_capacity(raw.len());
+    let mut mapped = [0usize; 2];
+    let mut i = 0;
+    loop {
+        for (k, mark) in marks.iter().enumerate() {
+            if *mark == i {
+                mapped[k] = out.len();
+            }
+        }
+        if i >= raw.len() {
+            break;
+        }
+        let rest = &raw[i..];
+        let len = if let Some(tag) = read_tag(rest) {
+            out.push_str(&rest[..tag.len]);
+            tag.len
+        } else if let Some((_, len)) = read_entity(rest) {
+            out.push_str(&rest[..len]);
+            len
+        } else {
+            let c = rest.chars().next().unwrap();
+            match c {
+                '<' => out.push_str("&lt;"),
+                '&' => out.push_str("&amp;"),
+                _ => out.push(c),
+            }
+            c.len_utf8()
+        };
+        i += len;
+    }
+    (out, mapped)
+}
+
 /// Keeps tags balanced after an edit. On each line it drops closing tags that
-/// have no opener, drops pairs with nothing inside, and closes tags left open.
-/// Only the tags the editor knows are touched.
+/// have no opener, drops pairs with nothing inside, closes tags left open, and
+/// escapes any `<` or `&` that does not start a tag or an escape. The visible
+/// text never changes. Only the tags the editor knows are touched.
 pub fn normalize(raw: &str) -> String {
     raw.split('\n').map(normalize_line).collect::<Vec<_>>().join("\n")
 }
@@ -224,11 +261,22 @@ fn normalize_line(line: &str) -> String {
                 text_count += 1;
             }
             i += tag.len;
-        } else {
-            let len = read_entity(rest).map_or_else(|| rest.chars().next().unwrap().len_utf8(), |(_, l)| l);
+        } else if let Some((_, len)) = read_entity(rest) {
             pieces.push(Piece::Text(rest[..len].to_string()));
             text_count += 1;
             i += len;
+        } else {
+            // A character that is not part of a tag or an escape. A stray
+            // angle bracket or ampersand is stored as an escape, so that no
+            // edit can ever join strays into a hidden tag or an escape.
+            let c = rest.chars().next().unwrap();
+            match c {
+                '<' => pieces.push(Piece::Text("&lt;".to_string())),
+                '&' => pieces.push(Piece::Text("&amp;".to_string())),
+                _ => pieces.push(Piece::Text(c.to_string())),
+            }
+            text_count += 1;
+            i += c.len_utf8();
         }
     }
     let mut out = String::new();
@@ -318,16 +366,21 @@ impl Doc {
     /// Typed text is escaped, so typing `<` stores `&lt;`.
     pub fn replace(&self, vis: Range<usize>, text: &str) -> String {
         let at = self.vis_range_to_raw(vis);
-        let inserted = if self.reveal { text.to_string() } else { escape(text) };
-        let mut raw = String::with_capacity(self.raw.len() + inserted.len());
-        raw.push_str(&self.raw[..at.start]);
-        raw.push_str(&inserted);
-        raw.push_str(&self.raw[at.end..]);
         if self.reveal {
-            raw
-        } else {
-            normalize(&raw)
+            let mut raw = String::with_capacity(self.raw.len() + text.len());
+            raw.push_str(&self.raw[..at.start]);
+            raw.push_str(text);
+            raw.push_str(&self.raw[at.end..]);
+            return raw;
         }
+        // Stray brackets are escaped before the edit, so that the edit cannot
+        // join them into a tag.
+        let (clean, cut) = escape_strays(&self.raw, [at.start, at.end]);
+        let mut raw = String::with_capacity(clean.len() + text.len());
+        raw.push_str(&clean[..cut[0]]);
+        raw.push_str(&escape(text));
+        raw.push_str(&clean[cut[1]..]);
+        normalize(&raw)
     }
 
     /// Style runs for a visible range, as (length in bytes, style).
@@ -538,6 +591,17 @@ mod tests {
         assert_eq!(normalize("<Bold>a"), "<Bold>a</Bold>");
         assert_eq!(normalize("<Bold></Bold>x"), "x");
         assert_eq!(normalize("<Bold>a\nb</Bold>"), "<Bold>a</Bold>\nb");
+    }
+
+    #[test]
+    fn normalize_escapes_stray_brackets_and_keeps_the_visible_text() {
+        for raw in ["a < b> c", "<Bold<Italic></Italic>>x", "&lt", "a & b", "</Bold x>", "<1>"] {
+            let once = normalize(raw);
+            assert_eq!(parse(&once).vis, parse(raw).vis, "{raw}");
+            assert_eq!(normalize(&once), once, "{raw}");
+            assert!(!once.contains("< "), "{once}");
+        }
+        assert_eq!(normalize("a < b"), "a &lt; b");
     }
 
     #[test]
