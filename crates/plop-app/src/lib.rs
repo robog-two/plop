@@ -2,6 +2,7 @@
 
 pub mod bubble_layout;
 pub mod links;
-pub mod typing;
+pub mod sample;
 pub mod strings;
 pub mod tags;
+pub mod typing;

@@ -1,0 +1,15 @@
+<H1>Coffee &amp; health</H1>
+Coffee is one of the most studied drinks in the world, and the studies do not all agree. Some of them find a small benefit for the heart. Others find none.
+<H2>Sleep</H2>
+Caffeine stays in the body for hours. A cup in the afternoon can <Bold>delay sleep</Bold> by a measurable amount, even when a person feels able to fall asleep.
+The effect differs a great deal from one person to the next, and it is stronger in people who rarely drink coffee.
+<H2>Dosage</H2>
+Most of the research that finds a benefit looks at <Color value="rgb(180,40,40)">three to four cups a day</Color>. Beyond that the evidence gets thinner.
+A cup is not a fixed amount. A small home brew and a large cafe drink can differ by a factor of three in caffeine.
+<H2>How the studies were done</H2>
+Nearly all of the large studies are observational. They follow people who already drink coffee and compare them with people who do not. That cannot show that coffee is the cause, because coffee drinkers may differ in other ways. For example, a &lt; 10 percent difference in risk is easy to produce with habits that have nothing to do with coffee &amp; its contents.
+People who stop drinking coffee for health reasons are often counted as non drinkers, which can make coffee look worse than it is.
+Decaffeinated coffee shows many of the same results as regular coffee in several studies, which points toward the other compounds in the drink and away from caffeine.
+<H2>What I still need to check</H2>
+I want to find a study that follows <Italic>the same people</Italic> before and after they change how much they drink.
+Then I can write a plain summary that says what is known, what is likely, and what is only guessed.

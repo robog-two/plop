@@ -1,0 +1,33 @@
+# Passages shown in the sample bubbles. This is sample content, not interface text.
+
+[[passage]]
+title = "Coffee and the heart, a review of cohort studies"
+text = "Across several large cohorts, people who drank moderate amounts of coffee had slightly lower rates of heart disease than people who drank none. The difference was small and did not grow with higher intake."
+
+[[passage]]
+title = "Caffeine and sleep timing"
+text = "A dose of caffeine taken six hours before bed reduced total sleep time by more than one hour in a laboratory group, although most of the group did not report that their sleep felt worse."
+
+[[passage]]
+title = "Who drinks how much coffee"
+text = "Heavy coffee drinkers in the survey were more likely to smoke and less likely to exercise. Adjusting for these habits changed the results, which shows how hard it is to separate coffee from the rest of a lifestyle."
+
+[[passage]]
+title = "Measuring a cup of coffee"
+text = "The caffeine in a single serving ranged from thirty milligrams to more than three hundred, depending on the beans, the brewing method and the size of the cup."
+
+[[passage]]
+title = "Decaffeinated coffee in long term studies"
+text = "Several long term studies found associations for decaffeinated coffee that were similar to those for regular coffee, which suggests that caffeine may not explain all of the observed effects."
+
+[[passage]]
+title = "Limits of observational research"
+text = "People who change their diet because of illness are often grouped with people who never drank a food, and this can make the food look harmful. Researchers call this reverse causation."
+
+[[passage]]
+title = "A trial of changing coffee intake"
+text = "In a small trial, volunteers were asked to drink either no coffee or three cups a day for four weeks. Blood pressure did not differ between the two groups at the end of the trial."
+
+[[passage]]
+title = "Reading dosage in nutrition studies"
+text = "Most nutrition studies report intake in categories, such as none, one to two cups and three or more cups, so a result for three or more cups says little about how much more is too much."
