@@ -27,7 +27,7 @@ use plop_app::paths::{find_sample_package, sources_folder};
 use plop_app::strings::{t, tf};
 use theme::Theme;
 
-actions!(plop, [Quit, Save, Open, Export, Sources, Undo, Redo]);
+actions!(plop, [Quit, Close, Minimize, Zoom, Save, Open, Export, Sources, Undo, Redo]);
 
 pub struct Root {
     editor: Entity<Editor>,
@@ -145,6 +145,9 @@ pub const TITLE_BAR_HEIGHT: f32 = 38.0;
 fn action_for(command: Command) -> Box<dyn Action> {
     match command {
         Command::Quit => Box::new(Quit),
+        Command::Close => Box::new(Close),
+        Command::Minimize => Box::new(Minimize),
+        Command::Zoom => Box::new(Zoom),
         Command::Save => Box::new(Save),
         Command::Open => Box::new(Open),
         Command::Export => Box::new(Export),
@@ -156,6 +159,12 @@ fn action_for(command: Command) -> Box<dyn Action> {
         Command::Paste => Box::new(editor::Paste),
         Command::SelectAll => Box::new(editor::SelectAll),
         Command::RevealCodes => Box::new(editor::RevealCodes),
+    }
+}
+
+fn on_front_window(cx: &mut App, f: impl FnOnce(&mut Window)) {
+    if let Some(window) = cx.active_window() {
+        window.update(cx, |_, window, _| f(window)).ok();
     }
 }
 
@@ -228,6 +237,9 @@ fn main() {
         cx.bind_keys(editor::key_bindings());
         bind_menu_shortcuts(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Close, cx| on_front_window(cx, |w| w.remove_window()));
+        cx.on_action(|_: &Minimize, cx| on_front_window(cx, |w| w.minimize_window()));
+        cx.on_action(|_: &Zoom, cx| on_front_window(cx, |w| w.zoom_window()));
         install_menus(cx, true);
         let bounds = Bounds::centered(None, size(px(760.), px(620.)), cx);
         let window = cx.open_window(

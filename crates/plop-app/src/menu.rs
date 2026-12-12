@@ -5,6 +5,9 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Command {
     Quit,
+    Close,
+    Minimize,
+    Zoom,
     Save,
     Open,
     Export,
@@ -80,6 +83,8 @@ pub fn menus(state: State) -> Vec<Menu> {
                 // Open Recent has no entries yet, so the submenu is shown disabled.
                 Entry::Submenu(Menu { label: "file.open_recent", enabled: false, entries: vec![] }),
                 item("file.sources", Command::Sources, None, state),
+                Entry::Separator,
+                item("file.close", Command::Close, Some("cmd-w"), state),
             ],
         },
         Menu {
@@ -99,6 +104,14 @@ pub fn menus(state: State) -> Vec<Menu> {
             label: "menu.view",
             enabled: true,
             entries: vec![item("menu.reveal_codes", Command::RevealCodes, Some("cmd-shift-r"), state)],
+        },
+        Menu {
+            label: "menu.window",
+            enabled: true,
+            entries: vec![
+                item("window.minimize", Command::Minimize, Some("cmd-m"), state),
+                item("window.zoom", Command::Zoom, None, state),
+            ],
         },
     ]
 }
@@ -147,9 +160,9 @@ mod tests {
     }
 
     #[test]
-    fn the_top_level_order_is_app_file_edit_view() {
+    fn the_top_level_order_is_app_file_edit_view_window() {
         let labels: Vec<_> = menus(OPEN).iter().map(|m| m.label).collect();
-        assert_eq!(labels, vec!["app.name", "menu.file", "menu.edit", "menu.view"]);
+        assert_eq!(labels, vec!["app.name", "menu.file", "menu.edit", "menu.view", "menu.window"]);
     }
 
     #[test]
@@ -164,7 +177,7 @@ mod tests {
                 Entry::Separator => None,
             })
             .collect();
-        assert_eq!(labels, vec!["file.save", "file.open", "file.export", "file.open_recent", "file.sources"]);
+        assert_eq!(labels, vec!["file.save", "file.open", "file.export", "file.open_recent", "file.sources", "file.close"]);
     }
 
     #[test]
@@ -186,6 +199,8 @@ mod tests {
             (Command::Paste, "cmd-v"),
             (Command::SelectAll, "cmd-a"),
             (Command::Quit, "cmd-q"),
+            (Command::Close, "cmd-w"),
+            (Command::Minimize, "cmd-m"),
         ] {
             assert_eq!(find(&m, command).shortcut, Some(key), "{command:?}");
         }
@@ -205,7 +220,7 @@ mod tests {
         let commands: Vec<_> = m.iter().flat_map(items).map(|i| i.command).collect();
         let unique: HashSet<_> = commands.iter().collect();
         assert_eq!(commands.len(), unique.len());
-        assert_eq!(commands.len(), 12);
+        assert_eq!(commands.len(), 15);
     }
 
     #[test]
@@ -232,7 +247,17 @@ mod tests {
     #[test]
     fn editing_items_work_with_a_document() {
         let m = menus(OPEN);
-        for c in [Command::Cut, Command::Copy, Command::Paste, Command::SelectAll, Command::RevealCodes, Command::Sources] {
+        for c in [
+            Command::Cut,
+            Command::Copy,
+            Command::Paste,
+            Command::SelectAll,
+            Command::RevealCodes,
+            Command::Sources,
+            Command::Close,
+            Command::Minimize,
+            Command::Zoom,
+        ] {
             assert!(find(&m, c).enabled, "{c:?}");
         }
     }
@@ -243,6 +268,14 @@ mod tests {
         for i in m.iter().flat_map(items) {
             assert_eq!(i.enabled, i.command == Command::Quit, "{:?}", i.command);
         }
+    }
+
+    #[test]
+    fn the_window_menu_has_minimize_and_zoom_and_file_has_close() {
+        let m = menus(OPEN);
+        let window: Vec<_> = items(&m[4]).iter().map(|i| i.label).collect();
+        assert_eq!(window, vec!["window.minimize", "window.zoom"]);
+        assert!(items(&m[1]).iter().any(|i| i.command == Command::Close));
     }
 
     #[test]

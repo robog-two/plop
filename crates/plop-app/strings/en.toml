@@ -7,6 +7,7 @@ open = "Open"
 export = "Export"
 open_recent = "Open Recent"
 sources = "Sources"
+close = "Close"
 
 [edit]
 undo = "Undo"
@@ -30,7 +31,12 @@ reveal_codes = "Reveal Codes"
 file = "File"
 edit = "Edit"
 view = "View"
+window = "Window"
 quit = "Quit {name}"
+
+[window]
+minimize = "Minimize"
+zoom = "Zoom"
 
 [bubble]
 copy = "Copy"
