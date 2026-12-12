@@ -399,6 +399,11 @@ impl Root {
                 Progress::Queued { name, .. } => self.index_status = Some(tf("source.indexing", &[("name", &name)])),
                 Progress::Duplicate { name } => self.fail_source(tf("source.duplicate", &[("name", &name)])),
                 Progress::Extracted { .. } | Progress::Embedded { .. } => self.refresh_wanted = true,
+                // A source left the index: refresh now so its bubbles go.
+                Progress::Removed { .. } => {
+                    self.refresh_wanted = true;
+                    self.last_refresh = Instant::now().checked_sub(Duration::from_secs(2)).unwrap_or_else(Instant::now);
+                }
                 Progress::Failed { name, error, .. } => self.fail_source(failure_text(&error, &name)),
                 Progress::EmbedFailed { detail } => self.fail_source(tf("source.embed_failed", &[("detail", &detail)])),
                 Progress::Idle => {
