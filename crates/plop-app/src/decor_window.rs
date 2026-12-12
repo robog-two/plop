@@ -10,15 +10,15 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use gpui::{
     div, img, point, prelude::*, px, size, App, Bounds, Context, CursorStyle, DragMoveEvent, Entity, Hsla,
     MouseButton, ObjectFit, Render, RenderImage, Role, Subscription, Window, WindowBackgroundAppearance,
     WindowHandle, WindowKind, WindowOptions,
 };
-use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
-use objc2::{class, msg_send, sel};
+use objc2::runtime::{AnyObject, Bool};
+use objc2::{class, msg_send};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use plop_app::bubble_layout::Rect;
 use plop_app::decor::{self, Point};
@@ -26,10 +26,6 @@ use plop_app::strings::t;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 type NsWindow = *mut AnyObject;
-
-extern "C" {
-    fn object_setClass(object: *mut AnyObject, class: *const AnyClass) -> *const AnyClass;
-}
 
 const SVG: &[u8] = include_bytes!("../assets/windowdecor.svg");
 /// The artwork is drawn from the SVG at this multiple of its natural size, so
@@ -114,22 +110,10 @@ fn left_button_down() -> bool {
     buttons & 1 != 0
 }
 
-extern "C" fn no(_: &AnyObject, _: Sel) -> Bool {
-    Bool::NO
-}
-
 /// Turns a GPUI pop up into the handle's window, as described at the top.
 fn attach_child(handle: NsWindow, parent: NsWindow) {
     unsafe {
-        static CLASS: OnceLock<usize> = OnceLock::new();
-        let class = *CLASS.get_or_init(|| {
-            let base: &AnyClass = (*handle).class();
-            let mut builder = ClassBuilder::new(c"PlopDecorPanel", base).expect("class name is free");
-            builder.add_method(sel!(canBecomeKeyWindow), no as extern "C" fn(_, _) -> Bool);
-            builder.add_method(sel!(canBecomeMainWindow), no as extern "C" fn(_, _) -> Bool);
-            builder.register() as *const AnyClass as usize
-        });
-        object_setClass(handle, class as *const AnyClass);
+        crate::platform::never_key(handle);
         let _: () = msg_send![handle, setLevel: NS_NORMAL_WINDOW_LEVEL];
         let _: () = msg_send![handle, setCollectionBehavior: NS_COLLECTION_FULL_SCREEN_AUXILIARY];
         let _: () = msg_send![handle, setHidesOnDeactivate: Bool::NO];
