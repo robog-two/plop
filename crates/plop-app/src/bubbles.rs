@@ -35,6 +35,17 @@ pub static RENDER_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub static RASTER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static RASTER_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// One entry per bubble view build: which bubble, when (milliseconds since the
+/// app started) and how long it took in nanoseconds. For the self check.
+pub static FRAME_LOG: std::sync::Mutex<Vec<(usize, f64, u64)>> = std::sync::Mutex::new(Vec::new());
+/// How long each call of `apply` took in nanoseconds, with when it was made.
+pub static APPLY_LOG: std::sync::Mutex<Vec<(f64, u64)>> = std::sync::Mutex::new(Vec::new());
+static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+pub fn epoch_ms() -> f64 {
+    EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+}
+
 pub const BUBBLE_COUNT: usize = 8;
 const METRICS: Metrics = Metrics { size: 40.0, gap: 8.0, inset: 8.0, spacing: 8.0 };
 /// Transparent room around what is seen, so shadows are not cut off. The
@@ -280,6 +291,14 @@ impl BubbleHub {
     /// window, the scroll position, the typing gate, the pointer and the
     /// change between droplet and popover.
     pub fn apply(&mut self, cx: &mut Context<Self>) {
+        let started = Instant::now();
+        self.apply_now(cx);
+        if let Ok(mut log) = APPLY_LOG.lock() {
+            log.push((epoch_ms(), started.elapsed().as_nanos() as u64));
+        }
+    }
+
+    fn apply_now(&mut self, cx: &mut Context<Self>) {
         let Some(parent) = self.parent else { return };
         let window = platform::frame(parent);
         let screen = platform::screen_area(parent);
@@ -374,7 +393,11 @@ impl Render for BubbleView {
     fn render(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
         let started = Instant::now();
         let element = self.build(window, cx);
-        RENDER_NANOS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let took = started.elapsed().as_nanos() as u64;
+        if let Ok(mut log) = FRAME_LOG.lock() {
+            log.push((self.index, epoch_ms(), took));
+        }
+        RENDER_NANOS.fetch_add(took, std::sync::atomic::Ordering::Relaxed);
         RENDER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         element
     }

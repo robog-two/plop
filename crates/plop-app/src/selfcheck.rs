@@ -137,6 +137,8 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
         println!("script drop: operation {op} accepted {accepted} received {:?}", platform::take_dropped_links());
         println!("registered drag types {:?}", platform::registered_drag_types(main));
 
+        frame_timing(hub.clone(), cx, &wait).await;
+
         let count = crate::bubbles::RENDER_COUNT.load(std::sync::atomic::Ordering::Relaxed);
         let nanos = crate::bubbles::RENDER_NANOS.load(std::sync::atomic::Ordering::Relaxed);
         let rasters = crate::bubbles::RASTER_COUNT.load(std::sync::atomic::Ordering::Relaxed);
@@ -150,6 +152,40 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
         cx.update(|cx| cx.quit());
     })
     .detach();
+}
+
+/// Opens and closes a bubble by hover and reports how smooth the change was,
+/// from the times bubble views were built.
+async fn frame_timing(hub: Entity<BubbleHub>, cx: &gpui::AsyncApp, wait: &impl Fn(u64) -> gpui::Task<()>) {
+    use crate::bubbles::{epoch_ms, APPLY_LOG, FRAME_LOG};
+    // Bubble 1 was dismissed above and bubble 2 is on the other side.
+    let target = 2;
+    for (label, open) in [("open", true), ("close", false)] {
+        FRAME_LOG.lock().unwrap().clear();
+        APPLY_LOG.lock().unwrap().clear();
+        let start = epoch_ms();
+        cx.update(|cx| hub.update(cx, |h, cx| h.set_hover(target, open, cx)));
+        wait(if open { 700 } else { 900 }).await;
+        let frames: Vec<(usize, f64, u64)> = FRAME_LOG.lock().unwrap().clone();
+        let applies: Vec<(f64, u64)> = APPLY_LOG.lock().unwrap().clone();
+        let mine: Vec<&(usize, f64, u64)> = frames.iter().filter(|f| f.0 == target).collect();
+        let others = frames.len() - mine.len();
+        let mut gaps: Vec<f64> = mine.windows(2).map(|w| w[1].1 - w[0].1).collect();
+        gaps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        // Only the frames during the change itself, which is about 230 ms.
+        let during: Vec<f64> = mine.iter().filter(|f| f.1 - start < 260.0).map(|f| f.1).collect();
+        let n = during.len();
+        let mean_gap = if gaps.is_empty() { 0.0 } else { gaps.iter().sum::<f64>() / gaps.len() as f64 };
+        let p95 = gaps.get(gaps.len().saturating_sub(1) * 95 / 100).copied().unwrap_or(0.0);
+        let max_gap = gaps.last().copied().unwrap_or(0.0);
+        let mean_build = mine.iter().map(|f| f.2 as f64).sum::<f64>() / mine.len().max(1) as f64 / 1000.0;
+        let mean_apply = applies.iter().map(|a| a.1 as f64).sum::<f64>() / applies.len().max(1) as f64 / 1000.0;
+        println!(
+            "--- frames, {label}: {n} in the first 260 ms ({:.0} per second), gap mean {mean_gap:.1} ms, p95 {p95:.1} ms, max {max_gap:.1} ms; view build {mean_build:.0} us; apply {mean_apply:.0} us x {}; other bubbles redrawn {others}",
+            n as f64 / 0.26,
+            applies.len()
+        );
+    }
 }
 
 fn rss_kb() -> String {
