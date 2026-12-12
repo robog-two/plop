@@ -42,6 +42,14 @@ if [ "${1:-}" = "--plist" ]; then
   exit 0
 fi
 
+# Both icons are built by scripts/make-icon.sh and scripts/make-file-icon.sh.
+for icon in Plop PlopDocument; do
+  if [ ! -f "$root/crates/plop-app/assets/icon/$icon.icns" ]; then
+    echo "crates/plop-app/assets/icon/$icon.icns is missing, so the bundle was not built" >&2
+    exit 1
+  fi
+done
+
 # On this machine cargo can fail to start because Homebrew's libgit2 wants an
 # older libllhttp. Point it at the installed one through a folder under target,
 # without changing anything else.
@@ -61,9 +69,8 @@ rm -rf "$app" "$sample"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$sample/sources"
 cp "$target_dir/release/plop-app" "$app/Contents/MacOS/plop-app"
 write_plist "$app/Contents/Info.plist"
-if [ -f crates/plop-app/assets/icon/Plop.icns ]; then
-  cp crates/plop-app/assets/icon/Plop.icns "$app/Contents/Resources/Plop.icns"
-fi
+cp crates/plop-app/assets/icon/Plop.icns "$app/Contents/Resources/Plop.icns"
+cp crates/plop-app/assets/icon/PlopDocument.icns "$app/Contents/Resources/PlopDocument.icns"
 
 # The embedding model, which the app looks for in Resources/models first. It is
 # fetched by scripts/fetch-model.sh into models/ and is not in git.

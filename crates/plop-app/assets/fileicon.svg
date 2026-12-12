@@ -1,0 +1,147 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!-- Created with Inkscape (http://www.inkscape.org/) -->
+
+<svg
+   width="22.036362"
+   height="31.339882"
+   viewBox="0 0 22.036362 31.339882"
+   version="1.1"
+   id="svg1"
+   inkscape:version="1.3.2 (091e20e, 2023-11-25)"
+   sodipodi:docname="fileicon.svg"
+   inkscape:export-filename="windowdecor.png"
+   inkscape:export-xdpi="600"
+   inkscape:export-ydpi="600"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg">
+  <sodipodi:namedview
+     id="namedview1"
+     pagecolor="#ffffff"
+     bordercolor="#000000"
+     borderopacity="0.25"
+     inkscape:showpageshadow="2"
+     inkscape:pageopacity="0.0"
+     inkscape:pagecheckerboard="0"
+     inkscape:deskcolor="#d1d1d1"
+     inkscape:document-units="px"
+     inkscape:zoom="10.705196"
+     inkscape:cx="9.0610208"
+     inkscape:cy="24.474097"
+     inkscape:window-width="1512"
+     inkscape:window-height="921"
+     inkscape:window-x="0"
+     inkscape:window-y="33"
+     inkscape:window-maximized="1"
+     inkscape:current-layer="layer1" />
+  <defs
+     id="defs1">
+    <inkscape:path-effect
+       effect="spiro"
+       id="path-effect6"
+       is_visible="true"
+       lpeversion="1" />
+    <inkscape:path-effect
+       effect="simplify"
+       id="path-effect5"
+       is_visible="true"
+       lpeversion="1.3"
+       threshold="25.9259"
+       steps="1"
+       smooth_angles="360"
+       helper_size="0"
+       simplify_individual_paths="false"
+       simplify_just_coalesce="false" />
+    <inkscape:path-effect
+       effect="spiro"
+       id="path-effect4"
+       is_visible="true"
+       lpeversion="1" />
+    <inkscape:path-effect
+       effect="simplify"
+       id="path-effect3"
+       is_visible="true"
+       lpeversion="1.3"
+       threshold="25.9259"
+       steps="1"
+       smooth_angles="360"
+       helper_size="0"
+       simplify_individual_paths="false"
+       simplify_just_coalesce="false" />
+    <inkscape:path-effect
+       effect="spiro"
+       id="path-effect2"
+       is_visible="true"
+       lpeversion="1" />
+    <inkscape:path-effect
+       effect="simplify"
+       id="path-effect1"
+       is_visible="true"
+       lpeversion="1.3"
+       threshold="25.9259"
+       steps="1"
+       smooth_angles="360"
+       helper_size="0"
+       simplify_individual_paths="false"
+       simplify_just_coalesce="false" />
+    <inkscape:path-effect
+       effect="simplify"
+       id="path-effect5-9"
+       is_visible="true"
+       lpeversion="1.3"
+       threshold="25.9259"
+       steps="1"
+       smooth_angles="360"
+       helper_size="0"
+       simplify_individual_paths="false"
+       simplify_just_coalesce="false" />
+    <inkscape:path-effect
+       effect="spiro"
+       id="path-effect6-0"
+       is_visible="true"
+       lpeversion="1" />
+    <inkscape:path-effect
+       effect="simplify"
+       id="path-effect5-90"
+       is_visible="true"
+       lpeversion="1.3"
+       threshold="25.9259"
+       steps="1"
+       smooth_angles="360"
+       helper_size="0"
+       simplify_individual_paths="false"
+       simplify_just_coalesce="false" />
+    <inkscape:path-effect
+       effect="spiro"
+       id="path-effect6-2"
+       is_visible="true"
+       lpeversion="1" />
+    <inkscape:path-effect
+       effect="simplify"
+       id="path-effect5-0"
+       is_visible="true"
+       lpeversion="1.3"
+       threshold="25.9259"
+       steps="1"
+       smooth_angles="360"
+       helper_size="0"
+       simplify_individual_paths="false"
+       simplify_just_coalesce="false" />
+    <inkscape:path-effect
+       effect="spiro"
+       id="path-effect6-3"
+       is_visible="true"
+       lpeversion="1" />
+  </defs>
+  <g
+     inkscape:label="Layer 1"
+     inkscape:groupmode="layer"
+     id="layer1"
+     transform="translate(-22.582338,-53.049737)">
+    <path
+       id="path4"
+       style="fill:#2e22e8;fill-opacity:1;fill-rule:evenodd;stroke-width:11.3677;paint-order:stroke markers fill"
+       d="m 23.390184,53.049737 c 0.863739,2.599759 1.905323,5.139796 3.11914,7.595703 0.591662,-0.925728 1.26132,-1.796519 2.072266,-2.535156 1.388738,-1.264907 3.199789,-2.142033 5.078125,-2.121094 1.296425,0.01447 2.582114,0.462776 3.615234,1.246094 1.033117,0.783321 1.81059,1.895926 2.199219,3.132813 0.38863,1.236889 0.388435,2.590872 0.01367,3.832031 -0.374764,1.24116 -1.121526,2.366102 -2.113281,3.201172 -0.663906,0.559016 -1.433702,0.974723 -2.251953,1.257812 0.217803,0.136307 0.443048,0.261444 0.683593,0.359375 0.965742,0.393175 2.05995,0.413986 3.072266,0.164063 1.012318,-0.249923 1.946489,-0.75993 2.78125,-1.384766 1.096823,-0.820992 2.023756,-1.834026 2.958984,-2.839843 V 53.049737 Z m 11.732422,15.609375 c -0.912,-0.57075 -1.636133,-1.440257 -2.226563,-2.353515 -0.731436,-1.131364 -1.315888,-2.359645 -2.144531,-3.421875 -0.414323,-0.531115 -0.89011,-1.018951 -1.445313,-1.400391 -0.555202,-0.381438 -1.192639,-0.655068 -1.861328,-0.736328 -0.291426,-0.03541 -0.588159,-0.0247 -0.878906,0.01758 0.880099,1.770802 1.845985,3.499706 2.898437,5.173828 0.648803,1.032041 1.325028,2.048229 1.970704,3.082032 1.235682,0.164804 2.513031,0.045 3.6875,-0.361329 z m -3.6875,0.361329 c -0.0747,-0.01 -0.150278,-0.01334 -0.22461,-0.02539 -2.160732,-0.350427 -4.142488,-1.535828 -5.626953,-3.144531 -0.396651,-0.429849 -0.764456,-0.896812 -1.009766,-1.427735 -1.870975,4.529373 -2.577327,9.581125 -1.451171,14.333985 0.2434,1.027257 0.574832,2.044714 1.109375,2.955078 0.53454,0.910364 1.285526,1.712875 2.228515,2.1875 0.931114,0.468646 2.021035,0.597943 3.044922,0.402344 1.023886,-0.195602 1.979091,-0.707837 2.742188,-1.417969 0.763098,-0.710132 1.336892,-1.61439 1.699218,-2.591797 0.362335,-0.977405 0.515737,-2.026107 0.498047,-3.068359 -0.03538,-2.084506 -0.748329,-4.107685 -1.707031,-5.958985 -0.398124,-0.768799 -0.844172,-1.509929 -1.302734,-2.244141 z m -6.861329,-4.597657 c 0.242326,-0.586637 0.499157,-1.167154 0.779297,-1.734375 0.322277,-0.652538 0.683479,-1.288073 1.070313,-1.90625 -0.326036,0.06267 -0.64205,0.176456 -0.927735,0.345703 -0.579538,0.343336 -1.028554,0.920647 -1.166015,1.580078 -0.119652,0.574014 -0.0031,1.178368 0.242187,1.710938 6.1e-4,0.0013 0.0013,0.0026 0.002,0.0039 z m 1.84961,-3.640625 c 0.04711,-0.0091 0.09506,-0.01067 0.142578,-0.01758 -0.01958,-0.03939 -0.03715,-0.0797 -0.05664,-0.119141 -0.02899,0.04537 -0.05736,0.09106 -0.08594,0.136719 z" />
+  </g>
+</svg>

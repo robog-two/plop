@@ -19,6 +19,17 @@ fn the_plist_template_has_placeholders_and_no_hardcoded_names() {
 }
 
 #[test]
+fn both_icons_are_named_in_the_plist_and_exist() {
+    let template = fs::read_to_string(root().join("crates/plop-app/macos/Info.plist")).unwrap();
+    assert!(template.contains("<key>CFBundleTypeIconFile</key>\n\t\t\t<string>PlopDocument</string>"));
+    assert!(template.contains("<key>UTTypeIconFile</key>\n\t\t\t<string>PlopDocument</string>"));
+    for icon in ["Plop.icns", "PlopDocument.icns"] {
+        let path = root().join("crates/plop-app/assets/icon").join(icon);
+        assert!(fs::metadata(&path).unwrap().len() > 0, "{icon} is missing");
+    }
+}
+
+#[test]
 fn the_build_script_fills_the_plist_from_the_strings_file() {
     let out = std::env::temp_dir().join(format!("plop-info-{}.plist", std::process::id()));
     let status = Command::new("sh")
