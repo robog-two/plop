@@ -90,6 +90,8 @@ enum Wanted {
     Prepared(Start),
     /// A blank document that explains why the wanted one did not open.
     Failed(String),
+    /// A package chosen by `open_document`, with a message for the status line.
+    At(PathBuf, Option<String>),
 }
 
 /// What the app opens with.
@@ -126,15 +128,15 @@ fn prepare_document(path: &Path, support: &Path) -> Result<Start, String> {
     Ok(Start { store: Some(store), package: path.to_path_buf(), text, status: None })
 }
 
-fn start_document(support: &Path, explicit: Option<&str>, blank: bool, open_elsewhere: &[PathBuf]) -> Start {
-    let wanted = if blank {
-        session::blank_package(support, |p| p.exists(), |p| {
-            // An untitled document that is open in another window is not free.
-            !open_elsewhere.iter().any(|o| plop_app::opening::same_document(o, p)) && untitled_is_empty(p)
-        })
-    } else {
-        session::start_package(explicit, session::read_last(support), support)
-    };
+/// The package a Dock reopen starts with. One that is open or on its way to
+/// being open in another window is not free.
+fn blank_choice(support: &Path, taken: &[PathBuf]) -> PathBuf {
+    session::blank_package(support, |p| p.exists(), |p| {
+        !taken.iter().any(|o| plop_app::opening::same_document(o, p)) && untitled_is_empty(p)
+    })
+}
+
+fn start_document(support: &Path, wanted: PathBuf) -> Start {
     let mut status = None;
     let opened = if !wanted.exists() && session::is_untitled(&wanted, support) {
         Store::create(&wanted)
@@ -192,7 +194,6 @@ impl Root {
             std::env::var_os("HOME").map(PathBuf::from).as_deref(),
         );
         let explicit = std::env::var("PLOP_DOCUMENT").ok();
-        let open_elsewhere = open_packages(cx);
         let start = if sample_mode() {
             // The sample document and its bubbles are only for the self check
             // and the snapshots. Nothing is written.
@@ -201,13 +202,13 @@ impl Root {
         } else {
             match wanted {
                 Wanted::Prepared(start) => start,
-                Wanted::Launch => start_document(&support, explicit.as_deref(), false, &open_elsewhere),
-                Wanted::Blank => start_document(&support, None, true, &open_elsewhere),
-                Wanted::Failed(message) => {
-                    let mut start = start_document(&support, None, true, &open_elsewhere);
-                    start.status = Some(message);
+                Wanted::At(package, message) => {
+                    let mut start = start_document(&support, package);
+                    start.status = message.or(start.status);
                     start
                 }
+                // open_document turns these into At before the window exists.
+                Wanted::Launch | Wanted::Blank | Wanted::Failed(_) => start_document(&support, session::untitled_package(&support)),
             }
         };
         let editor = cx.new(|cx| Editor::new(&start.text, theme, cx));
@@ -829,7 +830,7 @@ impl Root {
         // A document open in another window is brought forward, not opened twice.
         let others = other_documents(self.id, cx);
         let paths: Vec<PathBuf> = others.iter().map(|(_, p)| p.clone()).collect();
-        if plop_app::opening::same_document(&path, &self.package) {
+        if plop_app::opening::same_document(&path, &self.package) || is_pending(&path, cx) {
             return;
         }
         if let plop_app::opening::OpenAction::Focus(i) = plop_app::opening::open_action(&path, &paths) {
@@ -1053,6 +1054,16 @@ struct OpenDoc {
     package: PathBuf,
 }
 
+/// Packages whose windows have been asked for but do not exist yet. A request
+/// for one of these has nothing more to do: the window is on its way.
+#[derive(Default)]
+struct Pending(Vec<PathBuf>);
+impl gpui::Global for Pending {}
+
+fn is_pending(path: &Path, cx: &App) -> bool {
+    cx.try_global::<Pending>().is_some_and(|p| p.0.iter().any(|q| plop_app::opening::same_document(path, q)))
+}
+
 /// Every open document, in the order the windows were made.
 #[derive(Default)]
 struct Documents(Vec<OpenDoc>);
@@ -1087,6 +1098,35 @@ fn open_document(cx: &mut App, wanted: Wanted) {
     if !cx.has_global::<Documents>() {
         cx.set_global(Documents::default());
     }
+    // The package is fixed now and reserved, so a request that comes before
+    // the window exists sees it as taken. The reservation is released once the
+    // window is up, or when it fails.
+    let support = session::support_dir(
+        std::env::var(session::SUPPORT_ENV).ok().as_deref(),
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+    );
+    let mut taken = open_packages(cx);
+    taken.extend(cx.try_global::<Pending>().map(|p| p.0.clone()).unwrap_or_default());
+    let wanted = match wanted {
+        Wanted::Launch => {
+            let explicit = std::env::var("PLOP_DOCUMENT").ok();
+            Wanted::At(session::start_package(explicit.as_deref(), session::read_last(&support), &support), None)
+        }
+        Wanted::Blank => Wanted::At(blank_choice(&support, &taken), None),
+        Wanted::Failed(message) => Wanted::At(blank_choice(&support, &taken), Some(message)),
+        other => other,
+    };
+    let reserved = match &wanted {
+        Wanted::Prepared(start) => Some(start.package.clone()),
+        Wanted::At(package, _) => Some(package.clone()),
+        _ => None,
+    };
+    if let Some(package) = &reserved {
+        if !cx.has_global::<Pending>() {
+            cx.set_global(Pending::default());
+        }
+        cx.update_global(|p: &mut Pending, _| p.0.push(package.clone()));
+    }
     let opening = cx.try_global::<Opening>().map_or(0, |o| o.0);
     cx.set_global(Opening(opening + 1));
     install_menus(cx, true);
@@ -1108,6 +1148,13 @@ fn open_document(cx: &mut App, wanted: Wanted) {
         cx.update(|cx| {
             let opening = cx.try_global::<Opening>().map_or(1, |o| o.0);
             cx.set_global(Opening(opening.saturating_sub(1)));
+            if let Some(package) = &reserved {
+                cx.update_global(|p: &mut Pending, _| {
+                    if let Some(i) = p.0.iter().position(|q| q == package) {
+                        p.0.remove(i);
+                    }
+                });
+            }
             if let Ok(handle) = result {
                 after_open(handle, cx);
             }
@@ -1131,6 +1178,9 @@ fn open_files(paths: Vec<PathBuf>, cx: &mut App) {
         std::env::var_os("HOME").map(PathBuf::from).as_deref(),
     );
     for path in paths {
+        if is_pending(&path, cx) {
+            continue;
+        }
         let docs: Vec<(gpui::AnyWindowHandle, PathBuf)> =
             cx.try_global::<Documents>().map(|d| d.0.iter().map(|d| (d.window, d.package.clone())).collect()).unwrap_or_default();
         let packages: Vec<PathBuf> = docs.iter().map(|(_, p)| p.clone()).collect();

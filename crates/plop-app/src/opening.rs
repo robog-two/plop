@@ -128,6 +128,22 @@ mod tests {
     }
 
     #[test]
+    fn the_same_path_twice_opens_once() {
+        // The first request is reserved before its window exists, so the
+        // second sees it among the taken packages.
+        let wanted = [PathBuf::from("/x/A.plop"), PathBuf::from("/x/A.plop/")];
+        let mut taken: Vec<PathBuf> = Vec::new();
+        let mut windows = 0;
+        for path in &wanted {
+            if open_action(path, &taken) == OpenAction::Open {
+                windows += 1;
+                taken.push(path.clone());
+            }
+        }
+        assert_eq!(windows, 1);
+    }
+
+    #[test]
     fn open_documents_are_focused_not_doubled() {
         let open = vec![PathBuf::from("/x/A.plop"), PathBuf::from("/x/B.plop")];
         assert_eq!(open_action(Path::new("/x/B.plop/"), &open), OpenAction::Focus(1));
