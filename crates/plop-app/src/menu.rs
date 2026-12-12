@@ -6,7 +6,7 @@
 pub enum Command {
     Quit,
     Save,
-    Load,
+    Open,
     Export,
     Sources,
     Undo,
@@ -49,7 +49,7 @@ pub struct State {
 
 /// Commands the prototype does not do yet. They are shown disabled.
 fn implemented(command: Command) -> bool {
-    !matches!(command, Command::Save | Command::Load | Command::Export | Command::Undo | Command::Redo)
+    !matches!(command, Command::Save | Command::Open | Command::Export | Command::Undo | Command::Redo)
 }
 
 /// Commands that act on the front document.
@@ -74,11 +74,11 @@ pub fn menus(state: State) -> Vec<Menu> {
             enabled: true,
             entries: vec![
                 item("file.save", Command::Save, Some("cmd-s"), state),
-                item("file.load", Command::Load, Some("cmd-o"), state),
+                item("file.open", Command::Open, Some("cmd-o"), state),
                 item("file.export", Command::Export, None, state),
                 Entry::Separator,
-                // Recents has no entries yet, so the submenu is shown disabled.
-                Entry::Submenu(Menu { label: "file.recents", enabled: false, entries: vec![] }),
+                // Open Recent has no entries yet, so the submenu is shown disabled.
+                Entry::Submenu(Menu { label: "file.open_recent", enabled: false, entries: vec![] }),
                 item("file.sources", Command::Sources, None, state),
             ],
         },
@@ -164,7 +164,7 @@ mod tests {
                 Entry::Separator => None,
             })
             .collect();
-        assert_eq!(labels, vec!["file.save", "file.load", "file.export", "file.recents", "file.sources"]);
+        assert_eq!(labels, vec!["file.save", "file.open", "file.export", "file.open_recent", "file.sources"]);
     }
 
     #[test]
@@ -178,7 +178,7 @@ mod tests {
         let m = menus(OPEN);
         for (command, key) in [
             (Command::Save, "cmd-s"),
-            (Command::Load, "cmd-o"),
+            (Command::Open, "cmd-o"),
             (Command::Undo, "cmd-z"),
             (Command::Redo, "cmd-shift-z"),
             (Command::Cut, "cmd-x"),
@@ -212,14 +212,14 @@ mod tests {
     fn only_sources_works_among_the_file_items() {
         let m = menus(OPEN);
         assert!(find(&m, Command::Sources).enabled);
-        for c in [Command::Save, Command::Load, Command::Export] {
+        for c in [Command::Save, Command::Open, Command::Export] {
             assert!(!find(&m, c).enabled, "{c:?}");
         }
-        let recents = match &m[1].entries[4] {
+        let open_recent = match &m[1].entries[4] {
             Entry::Submenu(menu) => menu.clone(),
             other => panic!("{other:?}"),
         };
-        assert!(!recents.enabled);
+        assert!(!open_recent.enabled);
     }
 
     #[test]
@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn label_keys_lists_submenus_too() {
         let keys = label_keys(&menus(OPEN));
-        assert!(keys.contains(&"file.recents"));
+        assert!(keys.contains(&"file.open_recent"));
         assert!(keys.contains(&"menu.reveal_codes"));
     }
 }

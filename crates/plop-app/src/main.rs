@@ -24,7 +24,7 @@ use plop_app::paths::{find_sample_package, sources_folder};
 use plop_app::strings::{t, tf};
 use theme::Theme;
 
-actions!(plop, [Quit, Save, Load, Export, Sources, Undo, Redo]);
+actions!(plop, [Quit, Save, Open, Export, Sources, Undo, Redo]);
 
 pub struct Root {
     editor: Entity<Editor>,
@@ -143,7 +143,7 @@ fn action_for(command: Command) -> Box<dyn Action> {
     match command {
         Command::Quit => Box::new(Quit),
         Command::Save => Box::new(Save),
-        Command::Load => Box::new(Load),
+        Command::Open => Box::new(Open),
         Command::Export => Box::new(Export),
         Command::Sources => Box::new(Sources),
         Command::Undo => Box::new(Undo),

@@ -3,9 +3,9 @@ name = "Plop"
 
 [file]
 save = "Save"
-load = "Load"
+open = "Open"
 export = "Export"
-recents = "Recents"
+open_recent = "Open Recent"
 sources = "Sources"
 
 [edit]
