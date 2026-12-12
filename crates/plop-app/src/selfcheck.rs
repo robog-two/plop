@@ -137,6 +137,9 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
         println!("script drop: operation {op} accepted {accepted} received {:?}", platform::take_dropped_links());
         println!("registered drag types {:?}", platform::registered_drag_types(main));
 
+        let count = crate::bubbles::RENDER_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        let nanos = crate::bubbles::RENDER_NANOS.load(std::sync::atomic::Ordering::Relaxed);
+        println!("--- cost: rss_kb {} bubble view builds {count} average {} microseconds", rss_kb(), nanos / count.max(1) / 1000);
         cx.update(|cx| cx.quit());
     })
     .detach();

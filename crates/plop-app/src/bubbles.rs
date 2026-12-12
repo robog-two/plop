@@ -17,6 +17,10 @@ use crate::platform::{self, NsWindow};
 use crate::theme::Theme;
 use crate::Root;
 
+/// How many times bubble views were built and how long that took, for the self check.
+pub static RENDER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static RENDER_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub const BUBBLE_COUNT: usize = 8;
 const METRICS: Metrics = Metrics { size: 40.0, gap: 8.0, inset: 8.0, spacing: 8.0 };
 const CARD_WIDTH: f32 = 300.0;
@@ -223,6 +227,16 @@ pub struct BubbleView {
 
 impl Render for BubbleView {
     fn render(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let started = Instant::now();
+        let element = self.build(window, cx);
+        RENDER_NANOS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        RENDER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        element
+    }
+}
+
+impl BubbleView {
+    fn build(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::for_appearance(window.appearance());
         let hub = self.hub.clone();
         let index = self.index;
@@ -243,9 +257,9 @@ impl Render for BubbleView {
                 hover_hub.update(cx, |h, cx| h.set_hover(index, *hovered, cx));
             });
         if !open {
-            return root.child(
-                div().size(px(METRICS.size)).rounded_full().bg(theme.bubble).border_1().border_color(theme.bubble_border),
-            );
+            return root
+                .child(div().size(px(METRICS.size)).rounded_full().bg(theme.bubble).border_1().border_color(theme.bubble_border))
+                .into_any_element();
         }
         let button = |id: &'static str, label: String| {
             div()
@@ -287,5 +301,6 @@ impl Render for BubbleView {
                         })),
                 ),
         )
+        .into_any_element()
     }
 }
