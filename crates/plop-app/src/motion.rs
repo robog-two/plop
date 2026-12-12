@@ -52,6 +52,66 @@ pub const BUBBLE_SIZE: f32 = BUBBLE_HALF * 2.0;
 /// they already overlap.
 pub const MIN_GAP: f32 = 1.0;
 
+// ---- Shrinking at the edges of the document. ----
+
+/// Scroll distance (points of the text still in view) over which a bubble goes
+/// from full size to nothing. Larger gives a longer, gentler shrink; shorter
+/// paragraphs use their own height.
+pub const SHRINK_DEPTH: f32 = 72.0;
+/// Steepness of the exponential shrink. Higher stays big longer and then drops
+/// faster at the end. The curve starts flat, so it begins smoothly.
+pub const SHRINK_STEEPNESS: f32 = 3.0;
+/// A bubble must shrink below this before its next arrival may pop. Stops a
+/// pop on every wiggle at the edge. 0 to 1.
+pub const POP_REARM_BELOW: f32 = 0.25;
+/// How far past full size the pop swells, as a fraction (0.065 is 6.5 percent).
+pub const POP_OVERSHOOT: f32 = 0.065;
+/// Pop frequency in radians per second. Higher is a snappier pop.
+pub const POP_OMEGA: f32 = 30.0;
+/// Pop damping ratio. Lower rings longer.
+pub const POP_DAMPING: f32 = 0.45;
+/// Seconds after which the pop has died away and counts as finished.
+pub const POP_DURATION: f32 = 0.5;
+/// Under this scale a bubble gets no magnetism and does not react to hover.
+pub const INTERACTIVE_MIN_SCALE: f32 = 0.5;
+/// An open bubble is asked to close when its scale falls under this.
+pub const CLOSE_BELOW_SCALE: f32 = 0.5;
+
+/// Share of the text's height that is in view, mapped through the exponential
+/// curve: exactly 1 when comfortably in view, exactly 0 when out of view.
+/// Pure function of position, so it is reversible and survives fast jumps.
+/// All numbers are on one axis, y growing downward.
+pub fn shrink_scale(text_top: f32, text_bottom: f32, view_top: f32, view_bottom: f32) -> f32 {
+    let h = (text_bottom - text_top).max(1.0);
+    let view_h = (view_bottom - view_top).max(1.0);
+    let overlap = (text_top + h).min(view_bottom) - text_top.max(view_top);
+    if overlap <= 0.0 {
+        return 0.0;
+    }
+    // A tall paragraph that fills the window counts as in view.
+    let need = h.min(SHRINK_DEPTH).min(view_h);
+    let p = (overlap / need).clamp(0.0, 1.0);
+    if p >= 1.0 {
+        return 1.0;
+    }
+    let q = 1.0 - p;
+    let f = ((SHRINK_STEEPNESS * q * q).exp() - 1.0) / (SHRINK_STEEPNESS.exp() - 1.0);
+    (1.0 - f).clamp(0.0, 1.0)
+}
+
+/// Extra size (fraction of full) `t` seconds after a pop starts: swells by
+/// `POP_OVERSHOOT`, dips slightly, settles. Zero from `POP_DURATION` on.
+pub fn pop_extra(t: f32) -> f32 {
+    if !(0.0..POP_DURATION).contains(&t) {
+        return 0.0;
+    }
+    let a = POP_DAMPING * POP_OMEGA;
+    let wd = POP_OMEGA * (1.0 - POP_DAMPING * POP_DAMPING).sqrt();
+    let tp = (wd / a).atan() / wd;
+    let peak = (-a * tp).exp() * (wd * tp).sin();
+    POP_OVERSHOOT * (-a * t).exp() * (wd * t).sin() / peak
+}
+
 /// Window drag: share of each move that the bubble stays behind. Higher
 /// makes a longer, floatier trail.
 pub const WINDOW_LAG_GAIN: f32 = 0.35;
@@ -110,6 +170,12 @@ struct Body {
     /// The target offset used by the last step.
     target: Vec2,
     settled: bool,
+    /// Scale from the scroll position alone, 0 to 1.
+    scroll_scale: f32,
+    /// Seconds since the pop started, while it runs.
+    pop_t: Option<f32>,
+    /// True after the bubble was small, so the next arrival may pop.
+    armed: bool,
 }
 
 /// The motion of all bubbles on one side or in one window.
@@ -121,6 +187,8 @@ pub struct Motion {
     pointer: Option<Vec2>,
     bounds: Option<Rect>,
     avoid: Vec<Rect>,
+    view: Option<(f32, f32)>,
+    spans: Vec<Option<(f32, f32)>>,
 }
 
 /// Which kind of movement shifted the resting places.
@@ -178,9 +246,12 @@ impl Motion {
                 stiffness: stiffness_for(i),
                 target: Vec2::ZERO,
                 settled: false,
+                scroll_scale: 1.0,
+                pop_t: None,
+                armed: false,
             })
             .collect();
-        Self { bodies, typing: false, reduce_motion: false, pointer: None, bounds: None, avoid: Vec::new() }
+        Self { bodies, typing: false, reduce_motion: false, pointer: None, bounds: None, avoid: Vec::new(), view: None, spans: vec![None; count] }
     }
 
     pub fn len(&self) -> usize {
@@ -234,6 +305,84 @@ impl Motion {
         }
     }
 
+    /// The visible part of the document, as top and bottom on screen (y down).
+    /// Call when the window resizes or moves.
+    pub fn set_visible_area(&mut self, top: f32, bottom: f32) {
+        self.view = Some((top, bottom));
+        self.update_scales();
+    }
+
+    /// The top and bottom on screen of each bubble's attached text, or None
+    /// where unknown (then full size). Call on every scroll, with the same
+    /// numbers the layout uses. Fast jumps are fine.
+    pub fn set_text_spans(&mut self, spans: &[Option<(f32, f32)>]) {
+        for (i, slot) in self.spans.iter_mut().enumerate() {
+            *slot = spans.get(i).copied().flatten();
+        }
+        self.update_scales();
+    }
+
+    fn update_scales(&mut self) {
+        for i in 0..self.bodies.len() {
+            let s = match (self.view, self.spans[i]) {
+                (Some((vt, vb)), Some((tt, tb))) => shrink_scale(tt, tb, vt, vb),
+                _ => 1.0,
+            };
+            let b = &mut self.bodies[i];
+            b.scroll_scale = s;
+            if s < POP_REARM_BELOW {
+                b.armed = true;
+            }
+            if s >= 1.0 && b.armed {
+                b.armed = false;
+                if !self.reduce_motion {
+                    b.pop_t = Some(0.0);
+                }
+            }
+            b.settled = false;
+        }
+    }
+
+    /// The size to draw bubble `index` at, 0 to about 1.07. An open bubble is
+    /// full size. With Reduce Motion it is 1 when shown and 0 when hidden.
+    pub fn scale(&self, index: usize) -> f32 {
+        let b = &self.bodies[index];
+        if b.state == State::Open {
+            return 1.0;
+        }
+        if self.reduce_motion {
+            return if b.scroll_scale > 0.0 { 1.0 } else { 0.0 };
+        }
+        b.scroll_scale * (1.0 + b.pop_t.map_or(0.0, pop_extra))
+    }
+
+    /// Opacity, 0 to 1: follows the scroll position, never pops.
+    pub fn fade(&self, index: usize) -> f32 {
+        self.bodies[index].scroll_scale
+    }
+
+    /// True at scale 0: not drawn and ignoring the pointer.
+    pub fn is_gone(&self, index: usize) -> bool {
+        self.bodies[index].scroll_scale <= 0.0 && self.bodies[index].state != State::Open
+    }
+
+    /// Whether the pointer may hover or open bubble `index`.
+    pub fn accepts_pointer(&self, index: usize) -> bool {
+        let b = &self.bodies[index];
+        b.state == State::Idle && !self.is_gone(index) && self.scale(index) >= INTERACTIVE_MIN_SCALE
+    }
+
+    /// Open bubbles whose text has scrolled away. Close them before drawing.
+    pub fn should_close(&self) -> Vec<usize> {
+        (0..self.bodies.len())
+            .filter(|&i| self.bodies[i].state == State::Open && self.bodies[i].scroll_scale < CLOSE_BELOW_SCALE)
+            .collect()
+    }
+
+    pub fn is_popping(&self, index: usize) -> bool {
+        self.bodies[index].pop_t.is_some()
+    }
+
     /// Where bubbles may go: a bounds rectangle they stay inside (the screen
     /// area) and rectangles they stay out of (the corner handle). These always
     /// win over the spring and the magnet.
@@ -285,6 +434,7 @@ impl Motion {
     }
 
     /// Applies the limits, and keeps leaning bubbles from overlapping.
+    #[allow(clippy::needless_range_loop)]
     fn constrain(&mut self) {
         let n = self.bodies.len();
         let mut moved = vec![Vec2::ZERO; n];
@@ -368,7 +518,7 @@ impl Motion {
     fn lean_for(&self, i: usize) -> Vec2 {
         let b = &self.bodies[i];
         match self.pointer {
-            Some(p) if b.state == State::Idle && !self.typing && !self.reduce_motion => {
+            Some(p) if b.state == State::Idle && b.scroll_scale >= INTERACTIVE_MIN_SCALE && !self.typing && !self.reduce_motion => {
                 magnet_lean(b.rest.plus(Vec2::new(BUBBLE_HALF, BUBBLE_HALF)), p)
             }
             _ => Vec2::ZERO,
@@ -420,7 +570,7 @@ impl Motion {
 
     /// True when a frame loop has nothing to do and may stop.
     pub fn is_at_rest(&self) -> bool {
-        self.bodies.iter().all(|b| b.settled)
+        self.bodies.iter().all(|b| b.settled && b.pop_t.is_none())
     }
 
     /// Advances by `dt`. Any `dt` is fine, including a long pause.
@@ -429,12 +579,16 @@ impl Motion {
         let still = self.typing || self.reduce_motion;
         let lean: Vec<Vec2> = (0..self.bodies.len()).map(|i| self.lean_for(i)).collect();
         for (i, b) in self.bodies.iter_mut().enumerate() {
+            if let Some(pt) = b.pop_t {
+                let next = pt + t;
+                b.pop_t = if next >= POP_DURATION || self.reduce_motion { None } else { Some(next) };
+            }
             if b.state == State::Open {
                 b.vel = Vec2::ZERO;
                 b.settled = true;
                 continue;
             }
-            if still || b.state == State::Hidden {
+            if still || b.state == State::Hidden || b.scroll_scale <= 0.0 {
                 b.offset = Vec2::ZERO;
                 b.vel = Vec2::ZERO;
                 b.target = Vec2::ZERO;
@@ -765,5 +919,196 @@ mod tests {
         m.constrain();
         assert_eq!(m.velocity(0).x, 0.0);
         assert_eq!(m.position(0).x, 160.0);
+    }
+
+    // View is 100..500 in these tests.
+    fn sc(top: f32, bottom: f32) -> f32 {
+        shrink_scale(top, bottom, 100.0, 500.0)
+    }
+
+    #[test]
+    fn shrink_is_exactly_one_and_zero_at_the_ends() {
+        assert_eq!(sc(200.0, 260.0), 1.0);
+        assert_eq!(sc(0.0, 100.0), 0.0);
+        assert_eq!(sc(500.0, 560.0), 0.0);
+        assert_eq!(sc(-1000.0, -900.0), 0.0);
+        // Both edges behave the same.
+        // Bottom edge: 30 points in is the same as 30 points in at the top.
+        assert!((sc(470.0, 530.0) - sc(70.0, 130.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn shrink_is_monotonic_smooth_and_starts_flat() {
+        // A 60 point paragraph scrolling off the top, one tenth of a point at a time.
+        let mut last = 1.0;
+        let mut first_drop = None;
+        for i in 0..=2000 {
+            let top = 200.0 - i as f32 * 0.1;
+            let v = sc(top, top + 60.0);
+            assert!(v <= last + 1e-6, "not monotonic");
+            if v < 1.0 && first_drop.is_none() {
+                first_drop = Some(last - v);
+            }
+            assert!(last - v < 0.05, "jump");
+            last = v;
+        }
+        assert_eq!(last, 0.0);
+        assert!(first_drop.unwrap() < 0.002, "starts abruptly");
+        // Slow at first, quick later: the first half of the distance loses less.
+        assert!(sc(100.0 - 2.0, 160.0 - 2.0) > 0.95);
+        assert!(sc(100.0 - 57.0, 160.0 - 57.0) < 0.3);
+        assert!(sc(100.0 - 40.0, 160.0 - 40.0) > 0.4);
+    }
+
+    #[test]
+    fn shrink_follows_the_scroll_both_ways() {
+        let down = sc(80.0, 140.0);
+        // Same place reached again gives the same size.
+        let _ = sc(-30.0, 30.0);
+        assert_eq!(sc(80.0, 140.0), down);
+        assert!(down > 0.0 && down < 1.0);
+    }
+
+    #[test]
+    fn tall_and_short_paragraphs_end_in_the_right_state() {
+        // Fills the window: in view.
+        assert_eq!(sc(-2000.0, 2000.0), 1.0);
+        // Taller than the window, only partly scrolled: still in view.
+        assert_eq!(sc(-300.0, 300.0), 1.0);
+        // A 4 point line scales by its own height.
+        assert_eq!(sc(300.0, 304.0), 1.0);
+                assert!(sc(98.0, 102.0) < 1.0 && sc(98.0, 102.0) > 0.0);
+        assert_eq!(sc(90.0, 94.0), 0.0);
+        // Zero height and a tiny window do not divide by zero.
+        assert_eq!(sc(300.0, 300.0), 1.0);
+        assert_eq!(shrink_scale(0.0, 100.0, 50.0, 50.0), 0.0);
+        // Cmd-Down: from far above to inside in one step.
+        assert_eq!(sc(-5000.0, -4940.0), 0.0);
+        assert_eq!(sc(250.0, 310.0), 1.0);
+    }
+
+    #[test]
+    fn pop_is_bounded_and_dies_away() {
+        let mut peak = 0.0f32;
+        let mut low = 0.0f32;
+        for i in 0..1000 {
+            let e = pop_extra(i as f32 * 0.001);
+            peak = peak.max(e);
+            low = low.min(e);
+        }
+        assert!((peak - POP_OVERSHOOT).abs() < 0.002, "{peak}");
+        assert!(low > -POP_OVERSHOOT * 0.5);
+        assert_eq!(pop_extra(POP_DURATION), 0.0);
+        assert!(pop_extra(POP_DURATION - 0.001).abs() < 0.001);
+        assert_eq!(pop_extra(-1.0), 0.0);
+    }
+
+    fn scrolled_to(m: &mut Motion, top: f32) {
+        m.set_text_spans(&[Some((top, top + 60.0))]);
+    }
+
+    fn new_with_view() -> Motion {
+        let mut m = Motion::new(1);
+        m.set_rests(&[at(0.0, 0.0)]);
+        m.set_visible_area(100.0, 500.0);
+        m
+    }
+
+    #[test]
+    fn one_pop_per_entry_not_per_wiggle() {
+        let mut m = new_with_view();
+        scrolled_to(&mut m, 200.0);
+        assert!(!m.is_popping(0), "no pop on first show");
+        scrolled_to(&mut m, 20.0);
+        assert_eq!(m.scale(0), 0.0);
+        scrolled_to(&mut m, 200.0);
+        assert!(m.is_popping(0));
+        m.step(ms(10));
+        assert!(m.scale(0) > 1.0 && m.scale(0) < 1.0 + POP_OVERSHOOT + 0.001);
+        assert!(!m.is_at_rest());
+        for _ in 0..60 {
+            m.step(ms(16));
+        }
+        assert!(!m.is_popping(0) && m.scale(0) == 1.0 && m.is_at_rest());
+        // Wiggling at the edge without getting small does not pop again.
+        for k in 0..10 {
+            scrolled_to(&mut m, if k % 2 == 0 { 70.0 } else { 200.0 });
+            assert!(!m.is_popping(0));
+        }
+        // Gone and back is a new entry.
+        scrolled_to(&mut m, 20.0);
+        scrolled_to(&mut m, 200.0);
+        assert!(m.is_popping(0));
+    }
+
+    #[test]
+    fn size_holds_when_scrolling_stops_and_only_the_pop_runs_on_time() {
+        let mut m = new_with_view();
+        scrolled_to(&mut m, 70.0);
+        let s = m.scale(0);
+        assert!(s > 0.0 && s < 1.0);
+        for _ in 0..30 {
+            m.step(ms(16));
+        }
+        assert_eq!(m.scale(0), s);
+        assert!(m.is_at_rest());
+    }
+
+    #[test]
+    fn scale_zero_is_hidden_inert_and_at_rest() {
+        let mut m = new_with_view();
+        m.set_pointer(Some(at(40.0, 20.0)));
+        scrolled_to(&mut m, 20.0);
+        m.step(ms(16));
+        assert!(m.is_gone(0) && !m.accepts_pointer(0));
+        assert_eq!(m.offset(0), Vec2::ZERO);
+        assert!(m.is_at_rest());
+    }
+
+    #[test]
+    fn small_bubbles_get_no_magnet_and_no_hover() {
+        let mut m = new_with_view();
+        m.set_pointer(Some(at(60.0, 20.0)));
+        scrolled_to(&mut m, 200.0);
+        for _ in 0..100 {
+            m.step(ms(16));
+        }
+        assert!(m.offset(0).x > 1.0 && m.accepts_pointer(0));
+        scrolled_to(&mut m, 100.0 - 58.0);
+        assert!(m.scale(0) < INTERACTIVE_MIN_SCALE);
+        for _ in 0..100 {
+            m.step(ms(16));
+        }
+        assert_eq!(m.offset(0), Vec2::ZERO);
+        assert!(!m.accepts_pointer(0));
+    }
+
+    #[test]
+    fn open_bubble_whose_text_leaves_is_reported() {
+        let mut m = new_with_view();
+        m.set_state(0, State::Open);
+        scrolled_to(&mut m, 200.0);
+        assert!(m.should_close().is_empty());
+        assert_eq!(m.scale(0), 1.0);
+        scrolled_to(&mut m, 10.0);
+        assert_eq!(m.should_close(), vec![0]);
+        assert_eq!(m.scale(0), 1.0, "stays full until the caller closes it");
+        m.set_state(0, State::Idle);
+        assert!(m.is_gone(0));
+    }
+
+    #[test]
+    fn reduce_motion_shows_or_hides_without_shrink_or_pop() {
+        let mut m = new_with_view();
+        m.set_reduce_motion(true);
+        scrolled_to(&mut m, 70.0);
+        assert_eq!(m.scale(0), 1.0);
+        assert!(m.fade(0) > 0.0 && m.fade(0) < 1.0);
+        scrolled_to(&mut m, 20.0);
+        assert_eq!(m.scale(0), 0.0);
+        assert_eq!(m.fade(0), 0.0);
+        scrolled_to(&mut m, 200.0);
+        assert!(!m.is_popping(0));
+        assert_eq!(m.scale(0), 1.0);
     }
 }
