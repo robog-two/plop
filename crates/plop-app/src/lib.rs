@@ -4,6 +4,7 @@ pub mod bubble_layout;
 pub mod lens;
 pub mod links;
 pub mod menu;
+pub mod motion;
 pub mod paths;
 pub mod sample;
 pub mod strings;
