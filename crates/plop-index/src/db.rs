@@ -102,6 +102,10 @@ pub enum ErrorKind {
     Unreadable,
     /// The embedding model failed.
     Embed,
+    /// The book is copy protected.
+    Protected,
+    /// The file needs a password.
+    Locked,
 }
 
 impl ErrorKind {
@@ -112,12 +116,16 @@ impl ErrorKind {
             ErrorKind::NoText => "no_text".into(),
             ErrorKind::Unreadable => "unreadable".into(),
             ErrorKind::Embed => "embed".into(),
+            ErrorKind::Protected => "protected".into(),
+            ErrorKind::Locked => "locked".into(),
         }
     }
     pub fn from_code(code: &str) -> ErrorKind {
         match code {
             "no_text" => ErrorKind::NoText,
             "embed" => ErrorKind::Embed,
+            "protected" => ErrorKind::Protected,
+            "locked" => ErrorKind::Locked,
             c if c.starts_with("unsupported:") => ErrorKind::Unsupported(c["unsupported:".len()..].to_string()),
             _ => ErrorKind::Unreadable,
         }
@@ -194,6 +202,30 @@ pub fn queued_sources(conn: &Connection) -> Result<Vec<Source>> {
     let mut st = conn.prepare(&format!("SELECT {SOURCE_COLS} FROM source WHERE status = 'queued' ORDER BY id"))?;
     let rows = st.query_map([], row_to_source)?.collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// Puts a failed source back in the queue. False when it was not failed.
+pub fn requeue(conn: &Connection, source_id: i64) -> Result<bool> {
+    let n = conn.execute("UPDATE source SET status = 'queued', error = NULL WHERE id = ?1 AND status = 'failed'", [source_id])?;
+    Ok(n > 0)
+}
+
+/// Queues again every source that failed as unsupported for an extension
+/// that `readable` now accepts. Returns how many.
+pub fn requeue_unsupported(conn: &Connection, readable: &dyn Fn(&str) -> bool) -> Result<usize> {
+    let mut n = 0;
+    for s in list_sources(conn)? {
+        if let (Status::Failed, Some(ErrorKind::Unsupported(ext))) = (s.status, &s.error) {
+            if readable(ext) && requeue(conn, s.id)? {
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
+}
+
+pub fn get_source(conn: &Connection, source_id: i64) -> Result<Option<Source>> {
+    Ok(conn.query_row(&format!("SELECT {SOURCE_COLS} FROM source WHERE id = ?1"), [source_id], row_to_source).optional()?)
 }
 
 pub fn set_failed(conn: &Connection, source_id: i64, error: &ErrorKind) -> Result<()> {
@@ -340,7 +372,7 @@ mod tests {
 
     #[test]
     fn error_codes_round_trip() {
-        for e in [ErrorKind::Unsupported("pdf".into()), ErrorKind::NoText, ErrorKind::Unreadable, ErrorKind::Embed] {
+        for e in [ErrorKind::Unsupported("pdf".into()), ErrorKind::NoText, ErrorKind::Unreadable, ErrorKind::Embed, ErrorKind::Protected, ErrorKind::Locked] {
             assert_eq!(ErrorKind::from_code(&e.code()), e);
         }
     }

@@ -9,6 +9,7 @@ use plop_embed::Embedder;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -42,6 +43,7 @@ enum Msg {
 
 pub struct Indexer {
     tx: Sender<Msg>,
+    stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -54,9 +56,12 @@ impl Indexer {
         let package = db_path.parent().map(Path::to_path_buf).unwrap_or_default();
         let (tx, rx) = channel();
         let (ptx, prx) = channel();
-        let mut w = Worker { conn, package, embedder, progress: ptx, rng: seed(db_path), rx, idle_waiters: Vec::new(), announced_idle: true };
+        // Files that failed as unsupported may be readable now.
+        let _ = db::requeue_unsupported(&conn, &|ext| importer_for(ext).is_some());
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut w = Worker { stop: stop.clone(), conn, package, embedder, progress: ptx, rng: seed(db_path), rx, idle_waiters: Vec::new(), announced_idle: true };
         let handle = std::thread::Builder::new().name("plop-index".into()).spawn(move || w.run())?;
-        Ok((Indexer { tx, handle: Some(handle) }, prx))
+        Ok((Indexer { tx, stop, handle: Some(handle) }, prx))
     }
 
     /// Queues a file. The copy, extraction and embedding happen on the thread.
@@ -75,6 +80,8 @@ impl Indexer {
 
 impl Drop for Indexer {
     fn drop(&mut self) {
+        // Tells a long extraction to give up; the Stop message covers the rest.
+        self.stop.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Msg::Stop);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -89,6 +96,7 @@ fn seed(path: &Path) -> u64 {
 }
 
 struct Worker {
+    stop: Arc<AtomicBool>,
     conn: Connection,
     package: PathBuf,
     embedder: Arc<dyn Embedder>,
@@ -118,6 +126,9 @@ impl Worker {
         // After an embedding failure, wait for a new message before retrying.
         let mut embed_blocked = false;
         loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
             // Take every message that is waiting.
             loop {
                 match self.rx.try_recv() {
@@ -196,7 +207,14 @@ impl Worker {
         let Ok(bytes) = std::fs::read(path) else { return self.fail_copy(name) };
         let hash = hash_bytes(&bytes);
         match db::source_id_by_hash(&self.conn, &hash) {
-            Ok(Some(_)) => return self.report(Progress::Duplicate { name }),
+            Ok(Some(id)) => {
+                // Dropping a file that failed before, and is readable now, tries it again.
+                let retry = matches!(db::get_source(&self.conn, id), Ok(Some(s)) if matches!(&s.error, Some(ErrorKind::Unsupported(e)) if importer_for(e).is_some()));
+                if retry && db::requeue(&self.conn, id).unwrap_or(false) {
+                    return self.report(Progress::Queued { source_id: id, name });
+                }
+                return self.report(Progress::Duplicate { name });
+            }
             Ok(None) => {}
             Err(_) => return self.fail_copy(name),
         }
@@ -261,18 +279,24 @@ impl Worker {
         let Ok(bytes) = std::fs::read(self.package.join(&src.path)) else {
             return self.fail_source(src.id, &src.title, ErrorKind::Unreadable);
         };
-        let extracted = match importer.extract(&bytes, &file_name) {
+        let extracted = match importer.extract_stoppable(&bytes, &file_name, &self.stop) {
             Ok(e) => e,
+            // Quitting: leave the source queued so it is read next time.
+            Err(IndexError::Stopped) => return,
+            Err(IndexError::Protected) => return self.fail_source(src.id, &src.title, ErrorKind::Protected),
+            Err(IndexError::Locked) => return self.fail_source(src.id, &src.title, ErrorKind::Locked),
             Err(IndexError::Unsupported(_)) => return self.fail_source(src.id, &src.title, ErrorKind::Unsupported(ext)),
             Err(_) => return self.fail_source(src.id, &src.title, ErrorKind::Unreadable),
         };
-        let paragraphs: Vec<NewParagraph> = extracted
-            .paragraphs
-            .iter()
-            .filter_map(|p| {
-                split::piece(&p.text).map(|piece| NewParagraph { text: piece.text, locator: p.locator.clone(), sentences: piece.sentences })
-            })
-            .collect();
+        let mut paragraphs: Vec<NewParagraph> = Vec::new();
+        for (i, p) in extracted.paragraphs.iter().enumerate() {
+            if i % 256 == 0 && self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Some(piece) = split::piece(&p.text) {
+                paragraphs.push(NewParagraph { text: piece.text, locator: p.locator.clone(), sentences: piece.sentences });
+            }
+        }
         if paragraphs.is_empty() {
             return self.fail_source(src.id, &src.title, ErrorKind::NoText);
         }

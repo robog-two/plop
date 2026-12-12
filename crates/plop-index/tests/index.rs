@@ -153,7 +153,7 @@ fn a_dismissed_passage_stays_gone_after_reopening() {
 #[test]
 fn failures_are_stored_and_reported_and_names_do_not_collide() {
     let dir = temp("fail");
-    let pdf = write(&dir, "in/paper.pdf", "not really a pdf");
+    let pdf = write(&dir, "in/paper.docx", "not really a docx");
     let empty = write(&dir, "in/empty.txt", "tiny");
     let one = write(&dir, "in/x/notes.txt", COFFEE);
     let two = write(&dir, "in/y/notes.txt", &format!("{COFFEE}\n\nA different file with the same name as the first."));
@@ -164,7 +164,7 @@ fn failures_are_stored_and_reported_and_names_do_not_collide() {
     }
     ix.wait_idle();
     let events: Vec<Progress> = rx.try_iter().collect();
-    assert!(events.iter().any(|p| matches!(p, Progress::Failed { error: ErrorKind::Unsupported(x), .. } if x == "pdf")));
+    assert!(events.iter().any(|p| matches!(p, Progress::Failed { error: ErrorKind::Unsupported(x), .. } if x == "docx")));
     assert!(events.iter().any(|p| matches!(p, Progress::Failed { error: ErrorKind::NoText, .. })));
     assert!(events.iter().any(|p| matches!(p, Progress::Duplicate { .. })));
     let sources = db::list_sources(&db::open(&db_path(&dir)).unwrap()).unwrap();

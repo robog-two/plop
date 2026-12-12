@@ -35,6 +35,8 @@ pub struct Hit {
     pub source_title: String,
     /// Relative to the package folder.
     pub source_path: String,
+    /// Where in the source: a chapter title or a page number. Empty when unknown.
+    pub locator: String,
     pub score: f32,
 }
 
@@ -110,13 +112,13 @@ impl Searcher {
         drop(cache);
 
         let mut st = conn.prepare(
-            "SELECT p.text, s.title, s.path FROM passage p JOIN source s ON s.id = p.source_id WHERE p.id = ?1",
+            "SELECT p.text, s.title, s.path, p.locator FROM passage p JOIN source s ON s.id = p.source_id WHERE p.id = ?1",
         )?;
         let mut hits = Vec::new();
         for (score, id, _) in picked {
-            let row = st.query_row([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)));
-            if let Ok((text, source_title, source_path)) = row {
-                hits.push(Hit { passage_id: id, text, source_title, source_path, score });
+            let row = st.query_row([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)));
+            if let Ok((text, source_title, source_path, locator)) = row {
+                hits.push(Hit { passage_id: id, text, source_title, source_path, locator, score });
             }
         }
         Ok(hits)

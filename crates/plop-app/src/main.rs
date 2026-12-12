@@ -144,6 +144,8 @@ fn failure_text(error: &ErrorKind, name: &str) -> String {
         ErrorKind::NoText => tf("source.no_text", &[("name", name)]),
         ErrorKind::Unreadable => tf("source.unreadable", &[("name", name)]),
         ErrorKind::Embed => tf("source.index_file_failed", &[("name", name)]),
+        ErrorKind::Protected => tf("source.protected", &[("name", name)]),
+        ErrorKind::Locked => tf("source.locked", &[("name", name)]),
     }
 }
 

@@ -6,7 +6,12 @@
 //! writing. Everything runs on this machine.
 
 pub mod db;
+pub mod epub;
 pub mod import;
+pub mod markup;
+#[cfg(target_os = "macos")]
+pub mod pdf;
+pub mod pdftext;
 pub mod search;
 pub mod split;
 pub mod worker;
@@ -40,6 +45,14 @@ pub enum IndexError {
     Io(#[from] std::io::Error),
     #[error("can't read {0} files")]
     Unsupported(String),
+    #[error("the book is copy protected")]
+    Protected,
+    #[error("the file needs a password")]
+    Locked,
+    #[error("the file is damaged: {0}")]
+    Malformed(String),
+    #[error("stopped")]
+    Stopped,
 }
 
 pub type Result<T> = std::result::Result<T, IndexError>;

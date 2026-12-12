@@ -2,6 +2,7 @@
 //! same trait.
 
 use crate::Result;
+use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtractedParagraph {
@@ -23,16 +24,27 @@ pub trait Importer: Send + Sync {
     fn version(&self) -> u32;
     /// `file_name` is used as the title when the text has none.
     fn extract(&self, bytes: &[u8], file_name: &str) -> Result<Extracted>;
+    /// Like `extract`, but gives up with `IndexError::Stopped` soon after
+    /// `stop` is set. Large formats override this to check it as they go.
+    fn extract_stoppable(&self, bytes: &[u8], file_name: &str, _stop: &AtomicBool) -> Result<Extracted> {
+        self.extract(bytes, file_name)
+    }
 }
 
 pub fn importer_for(extension: &str) -> Option<Box<dyn Importer>> {
     let ext = extension.to_lowercase();
-    [Box::new(PlainTextImporter) as Box<dyn Importer>, Box::new(MarkdownImporter)]
-        .into_iter()
+    let mut all = vec![
+        Box::new(PlainTextImporter) as Box<dyn Importer>,
+        Box::new(MarkdownImporter),
+        Box::new(crate::epub::EpubImporter),
+    ];
+    #[cfg(target_os = "macos")]
+    all.push(Box::new(crate::pdf::PdfImporter));
+    all.into_iter()
         .find(|i| i.extensions().contains(&ext.as_str()))
 }
 
-fn stem(file_name: &str) -> String {
+pub(crate) fn stem(file_name: &str) -> String {
     match file_name.rsplit_once('.') {
         Some((s, _)) if !s.is_empty() => s.to_string(),
         _ => file_name.to_string(),
