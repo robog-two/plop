@@ -55,9 +55,17 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 pub enum EditorEvent {
     /// A key was pressed in the document.
     Key,
-    /// The paragraph positions changed. Each entry is the top of a paragraph in
-    /// window points, or None when it is scrolled out of view.
-    Anchors(Vec<Option<f32>>),
+    /// The paragraph positions changed.
+    Anchors(Vec<Anchor>),
+}
+
+/// Where a paragraph is on the screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Anchor {
+    /// The top of the paragraph in points from the top of the window, or None when it is scrolled out of view.
+    pub top: Option<f32>,
+    pub heading: bool,
+    pub empty: bool,
 }
 
 const PARAGRAPH_GAP: f32 = 12.0;
@@ -87,7 +95,7 @@ pub struct Editor {
     scroll_y: Pixels,
     selecting: bool,
     keep_cursor_visible: bool,
-    last_anchors: Vec<Option<f32>>,
+    last_anchors: Vec<Anchor>,
     pub theme: Theme,
 }
 
@@ -109,6 +117,12 @@ impl Editor {
             last_anchors: Vec::new(),
             theme,
         }
+    }
+
+    /// Sends the paragraph positions again, for a listener that joined late.
+    pub fn resend_anchors(&mut self, cx: &mut Context<Self>) {
+        self.last_anchors.clear();
+        cx.notify();
     }
 
     pub fn raw(&self) -> &str {
@@ -639,8 +653,8 @@ impl Element for EditorElement {
             (e.sel.clone(), e.cursor())
         };
         let focused = self.editor.read(cx).focus.is_focused(window);
-        let window_origin = window.bounds().origin;
-        let mut anchors: Vec<Option<f32>> = Vec::new();
+        let doc_headings: Vec<u8> = doc.paragraphs().iter().map(|p| p.heading).collect();
+        let mut anchors: Vec<Anchor> = Vec::new();
         let scroll_y;
         {
             let editor = self.editor.clone();
@@ -662,7 +676,11 @@ impl Element for EditorElement {
                 for p in &layout.paras {
                     let y = p.top - e.scroll_y;
                     let visible = y + p.height > px(0.) && y < bounds.size.height;
-                    anchors.push(visible.then(|| f32::from(window_origin.y + bounds.top() + y)));
+                    anchors.push(Anchor {
+                        top: visible.then(|| f32::from(bounds.top() + y)),
+                        heading: doc_headings.get(anchors.len()).copied().unwrap_or(0) > 0,
+                        empty: p.vis.is_empty(),
+                    });
                 }
                 if e.last_anchors != anchors {
                     e.last_anchors = anchors.clone();

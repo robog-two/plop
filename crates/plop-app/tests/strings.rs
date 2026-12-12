@@ -9,17 +9,6 @@ use std::path::{Path, PathBuf};
 /// A key on this list that the code starts using fails the test, so the
 /// list shrinks as the app grows.
 const NOT_YET_USED: &[&str] = &[
-    "menu.reveal_codes",
-    "menu.view",
-    "menu.quit",
-    "bubble.copy",
-    "bubble.dismiss",
-    "source.open_failed",
-    "drop.link",
-    "drop.file",
-    "accessibility.document",
-    "accessibility.toolbar",
-    "accessibility.bubble",
     "menu.bold",
     "menu.italic",
     "menu.heading_1",
