@@ -32,6 +32,7 @@ write_plist() {
   app_name=$(string_for app name) || { echo "app.name is missing from en.toml" >&2; exit 1; }
   type_name=$(string_for document type_name) || { echo "document.type_name is missing from en.toml" >&2; exit 1; }
   sed -e "s/@APP_NAME@/$app_name/g" -e "s/@DOCUMENT_TYPE_NAME@/$type_name/g" \
+    -e "s/@BUILD_NUMBER@/$(date +%s)/g" \
     "$root/crates/plop-app/macos/Info.plist" > "$1"
   if grep -q '@[A-Z_]*@' "$1"; then echo "Info.plist still has a placeholder" >&2; exit 1; fi
 }
@@ -91,6 +92,17 @@ cp -R "$sample" "$app/Contents/Resources/Sample.plop"
 codesign --force --sign - "$app" >/dev/null 2>&1 || true
 
 lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+# Launch Services keeps the first definition of our document type that it saw for a
+# bundle id and version, so an older copy with the same id (and no document icon)
+# can keep the plain icon alive. Each build has a rising CFBundleVersion, and older
+# registered copies of this bundle id are unregistered here.
+new_version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$app/Contents/Info.plist")
+bundle_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Contents/Info.plist")
+mdfind "kMDItemCFBundleIdentifier == '$bundle_id'" | while IFS= read -r other; do
+  [ "$other" = "$PWD/$app" ] || [ "$other" = "$app" ] && continue
+  old_version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$other/Contents/Info.plist" 2>/dev/null || echo 0)
+  if [ "$old_version" -lt "$new_version" ] 2>/dev/null; then "$lsregister" -u "$other"; fi
+done
 "$lsregister" -f "$app"
 
 echo "Built $app"
