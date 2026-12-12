@@ -25,6 +25,9 @@ extern "C" {
 const NS_WINDOW_ABOVE: isize = 1;
 const NS_NORMAL_WINDOW_LEVEL: isize = 0;
 const NS_COLLECTION_FULL_SCREEN_AUXILIARY: usize = 1 << 8;
+const NS_TITLED: usize = 1;
+const NS_FULL_SIZE_CONTENT: usize = 1 << 15;
+
 const NS_DRAG_OPERATION_COPY: usize = 1;
 
 /// The NSWindow behind a GPUI window.
@@ -225,6 +228,16 @@ pub struct WindowFacts {
     pub child_count: usize,
     pub collection_behavior: usize,
     pub frame: Rect,
+    pub style_mask: usize,
+    /// The content view's size, in points.
+    pub content: (f32, f32),
+    /// The size of the view GPUI draws into, in points.
+    pub gpui_view: (f32, f32),
+}
+
+/// Whether the window has no title bar, border or rounded corners.
+pub fn is_borderless(style_mask: usize) -> bool {
+    style_mask & (NS_TITLED | NS_FULL_SIZE_CONTENT) == 0
 }
 
 pub fn facts(window: NsWindow) -> WindowFacts {
@@ -237,6 +250,12 @@ pub fn facts(window: NsWindow) -> WindowFacts {
         let children: *mut AnyObject = msg_send![window, childWindows];
         let child_count: usize = if children.is_null() { 0 } else { msg_send![children, count] };
         let collection_behavior: usize = msg_send![window, collectionBehavior];
+        let style_mask: usize = msg_send![window, styleMask];
+        let content_view: *mut AnyObject = msg_send![window, contentView];
+        let content_frame: NSRect = msg_send![content_view, frame];
+        let views: *mut AnyObject = msg_send![content_view, subviews];
+        let view: *mut AnyObject = msg_send![views, firstObject];
+        let view_frame: NSRect = if view.is_null() { content_frame } else { msg_send![view, frame] };
         WindowFacts {
             level,
             is_key: is_key_window(window),
@@ -247,6 +266,9 @@ pub fn facts(window: NsWindow) -> WindowFacts {
             child_count,
             collection_behavior,
             frame: frame(window),
+            style_mask,
+            content: (content_frame.size.width as f32, content_frame.size.height as f32),
+            gpui_view: (view_frame.size.width as f32, view_frame.size.height as f32),
         }
     }
 }

@@ -30,6 +30,11 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
                             "bubble {i} frame ({:.0},{:.0} {:.0}x{:.0}) level {} parent {} key {} can_become_key {} alpha {} ignores_mouse {} behavior {}",
                             f.frame.x, f.frame.y, f.frame.w, f.frame.h, f.level, f.has_parent, f.is_key, f.can_become_key, f.alpha, f.ignores_mouse, f.collection_behavior
                         );
+                        println!(
+                            "bubble {i} style_mask {} borderless {} content {:?} gpui_view {:?} fills {}",
+                            f.style_mask, platform::is_borderless(f.style_mask), f.content, f.gpui_view,
+                            f.content == (f.frame.w, f.frame.h) && f.gpui_view == f.content
+                        );
                     }
                     None => println!("bubble {i} not open"),
                 }
@@ -75,7 +80,11 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
 
         // Hover and click, sent through the window's normal mouse path.
         let target = cx.update(|cx| hub.read(cx).bubbles[1].window().unwrap());
+        // The typing above hides the bubbles for a moment, and a hidden bubble
+        // ignores the pointer, so let them come back first.
+        wait(1500).await;
         let before = platform::frame(target);
+        println!("bubble 1 accepts pointer before hover: {}", cx.update(|cx| hub.read(cx).motion.accepts_pointer(1)));
         let inside = 20.0 + plop_app::popover::margin() as f64;
         platform::post_mouse(target, 5, inside, inside);
         wait(500).await;
@@ -83,6 +92,9 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
         println!("--- hover on bubble 1: frame {:?} -> {:?}", (before.x, before.y, before.w, before.h), (after.x, after.y, after.w, after.h));
         let expanded = cx.update(|cx| hub.read(cx).bubbles[1].expanded);
         println!("bubble 1 expanded {expanded}");
+        if !expanded {
+            println!("FAIL hovering a bubble did not open it");
+        }
         // Clicks cannot be sent from inside the process (AppKit input handling
         // ignores them), so the Copy and Dismiss actions are called directly.
         cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("x".to_string())));

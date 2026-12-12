@@ -130,7 +130,7 @@ pub struct BubbleHub {
     /// Passages dismissed this session, as (paragraph text, passage id), so a
     /// search that was already running cannot bring one back.
     dismissed_here: HashSet<(String, i64)>,
-    motion: Motion,
+    pub motion: Motion,
     glue: Glue,
 }
 
