@@ -84,6 +84,15 @@ pub fn screen_area(window: NsWindow) -> Rect {
     }
 }
 
+/// The visible part of the main screen.
+pub fn main_screen_area() -> Rect {
+    unsafe {
+        let screen: *mut AnyObject = msg_send![class!(NSScreen), mainScreen];
+        let visible: NSRect = msg_send![screen, visibleFrame];
+        flip(visible)
+    }
+}
+
 pub fn is_key_window(window: NsWindow) -> bool {
     let key: Bool = unsafe { msg_send![window, isKeyWindow] };
     key.as_bool()

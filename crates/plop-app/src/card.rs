@@ -33,7 +33,7 @@ pub fn button_labels() -> [String; 2] {
 }
 
 /// Wraps the title and passage and places everything, measuring with AppKit.
-pub fn layout(title: &str, passage: &str) -> Layout {
+pub fn layout(title: &str, passage: &str, max_height: f32) -> Layout {
     let width = Layout::text_width();
     let title_lines = plop_app::popover::wrap_lines(title, width, &|s| glass::text_width(s, TITLE_PT, Weight::Semibold));
     let passage_lines = plop_app::popover::wrap_lines(passage, width, &|s| glass::text_width(s, PASSAGE_PT, Weight::Regular));
@@ -42,7 +42,7 @@ pub fn layout(title: &str, passage: &str) -> Layout {
         glass::text_width(&labels[0], BUTTON_PT, Weight::Regular),
         glass::text_width(&labels[1], BUTTON_PT, Weight::Regular),
     ];
-    Layout::new(title_lines, passage_lines, widths)
+    Layout::new(title_lines, passage_lines, widths, max_height)
 }
 
 pub fn build(layout: &Layout, theme: &Theme, scale: f32) -> Option<CardPictures> {

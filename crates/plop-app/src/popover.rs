@@ -7,7 +7,7 @@
 //! plus a transparent margin all round that holds the shadow.
 
 use crate::bubble_layout::{
-    popover_height, POPOVER_BUTTON_GAP, POPOVER_BUTTON_HEIGHT, POPOVER_MAX_HEIGHT, POPOVER_PAD, POPOVER_TITLE_GAP,
+    popover_height, POPOVER_BUTTON_GAP, POPOVER_BUTTON_HEIGHT, POPOVER_PAD, POPOVER_TITLE_GAP,
     POPOVER_WIDTH,
 };
 use crate::transition::ramp;
@@ -47,19 +47,32 @@ pub fn shadow_extent() -> f32 {
 }
 
 /// Breaks `text` into lines no wider than `max_w`, at spaces, using `width`
-/// to measure. A word wider than the line gets a line of its own.
+/// to measure. A word wider than a line is broken between characters, so no
+/// line is wider than `max_w` unless a single character is.
 pub fn wrap_lines(text: &str, max_w: f32, width: &dyn Fn(&str) -> f32) -> Vec<String> {
     let mut lines = Vec::new();
     for paragraph in text.split('\n') {
         let mut line = String::new();
         for word in paragraph.split(' ').filter(|w| !w.is_empty()) {
             let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if line.is_empty() || width(&candidate) <= max_w {
+            if width(&candidate) <= max_w {
                 line = candidate;
-            } else {
-                lines.push(std::mem::take(&mut line));
-                line = word.to_string();
+                continue;
             }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            // The word starts a line. If it is too wide, cut it into pieces.
+            let mut piece = String::new();
+            for c in word.chars() {
+                let mut longer = piece.clone();
+                longer.push(c);
+                if !piece.is_empty() && width(&longer) > max_w {
+                    lines.push(std::mem::take(&mut piece));
+                }
+                piece.push(c);
+            }
+            line = piece;
         }
         lines.push(line);
     }
@@ -87,14 +100,19 @@ pub struct Layout {
     pub passage_y: f32,
     pub passage_h: f32,
     pub buttons: [ButtonBox; 2],
+    /// What the popover was laid out from, so it can be laid out again for a
+    /// screen of another height without wrapping the text again.
+    button_widths: [f32; 2],
+    max_height: f32,
 }
 
 impl Layout {
-    /// `button_widths` are the widths of the two labels as text.
-    pub fn new(title: Vec<String>, passage: Vec<String>, button_widths: [f32; 2]) -> Layout {
+    /// `button_widths` are the widths of the two labels as text, and
+    /// `max_height` is the tallest the popover may be.
+    pub fn new(title: Vec<String>, passage: Vec<String>, button_widths: [f32; 2], max_height: f32) -> Layout {
         let title_h = title.len() as f32 * TITLE_LINE;
         let text_h = passage.len() as f32 * PASSAGE_LINE;
-        let (height, passage_h) = popover_height(title_h, text_h);
+        let (height, passage_h) = popover_height(title_h, text_h, max_height, PASSAGE_LINE);
         let passage_y = POPOVER_PAD + title_h + POPOVER_TITLE_GAP;
         let y = passage_y + passage_h + POPOVER_BUTTON_GAP;
         let first = button_widths[0] + 2.0 * BUTTON_PAD_X;
@@ -111,7 +129,17 @@ impl Layout {
                 ButtonBox { x: POPOVER_PAD, y, w: first, h: POPOVER_BUTTON_HEIGHT },
                 ButtonBox { x: POPOVER_PAD + first + BUTTON_GAP, y, w: second, h: POPOVER_BUTTON_HEIGHT },
             ],
+            button_widths,
+            max_height,
         }
+    }
+
+    /// The same text laid out for a popover that may be `max_height` tall.
+    pub fn refit(&self, max_height: f32) -> Layout {
+        if max_height == self.max_height {
+            return self.clone();
+        }
+        Layout::new(self.title.clone(), self.passage.clone(), self.button_widths, max_height)
     }
 
     /// The width wrapped lines may take.
@@ -124,8 +152,9 @@ impl Layout {
         (self.width + 2.0 * margin(), self.height + 2.0 * margin())
     }
 
+    /// Whether the popover is within the height it was laid out for.
     pub fn fits_max(&self) -> bool {
-        self.height <= POPOVER_MAX_HEIGHT
+        self.height <= self.max_height
     }
 }
 
@@ -186,9 +215,30 @@ mod tests {
     }
 
     #[test]
-    fn a_word_wider_than_the_line_stands_alone() {
+    fn a_word_wider_than_the_line_is_broken() {
         let lines = wrap_lines("a incomprehensibilities b", 50.0, &fake_width);
-        assert_eq!(lines, vec!["a", "incomprehensibilities", "b"]);
+        for l in &lines {
+            assert!(fake_width(l) <= 50.0, "{l:?}");
+        }
+        assert_eq!(lines.concat().replace(' ', ""), "aincomprehensibilitiesb");
+        assert_eq!(lines.first().map(String::as_str), Some("a"));
+    }
+
+    #[test]
+    fn a_long_link_stays_inside_the_width() {
+        let url = "https://example.com/a/very/long/path/that/goes/on/and/on?with=query&and=more";
+        let lines = wrap_lines(&format!("see {url} now"), 272.0, &fake_width);
+        assert!(lines.len() > 2);
+        for l in &lines {
+            assert!(fake_width(l) <= 272.0, "{l:?}");
+        }
+        assert_eq!(lines.join(" ").replace("see ", "").replace(" now", "").replace(' ', ""), url);
+    }
+
+    #[test]
+    fn blank_lines_and_empty_text_keep_their_place() {
+        assert_eq!(wrap_lines("one\n\ntwo", 100.0, &fake_width), vec!["one", "", "two"]);
+        assert_eq!(wrap_lines("", 100.0, &fake_width), vec![""]);
     }
 
     #[test]
@@ -232,15 +282,15 @@ mod tests {
 
     #[test]
     fn the_layout_does_not_depend_on_anything_but_the_text() {
-        let a = Layout::new(vec!["Title".into()], vec!["one".into(), "two".into()], [30.0, 40.0]);
-        let b = Layout::new(vec!["Title".into()], vec!["one".into(), "two".into()], [30.0, 40.0]);
+        let a = Layout::new(vec!["Title".into()], vec!["one".into(), "two".into()], [30.0, 40.0], 320.0);
+        let b = Layout::new(vec!["Title".into()], vec!["one".into(), "two".into()], [30.0, 40.0], 320.0);
         assert_eq!(a, b);
         assert_eq!(a.picture(), (a.width + 2.0 * margin(), a.height + 2.0 * margin()));
     }
 
     #[test]
     fn buttons_sit_below_the_passage_side_by_side() {
-        let l = Layout::new(vec!["T".into()], vec!["x".into(); 3], [30.0, 40.0]);
+        let l = Layout::new(vec!["T".into()], vec!["x".into(); 3], [30.0, 40.0], 320.0);
         assert_eq!(l.buttons[0].y, l.passage_y + l.passage_h + POPOVER_BUTTON_GAP);
         assert_eq!(l.buttons[1].x, l.buttons[0].x + l.buttons[0].w + BUTTON_GAP);
         assert_eq!(l.buttons[0].w, 30.0 + 2.0 * BUTTON_PAD_X);
@@ -250,9 +300,26 @@ mod tests {
 
     #[test]
     fn a_long_passage_is_capped_and_scrolls() {
-        let l = Layout::new(vec!["T".into()], vec!["x".into(); 100], [30.0, 40.0]);
-        assert_eq!(l.height, POPOVER_MAX_HEIGHT);
+        let l = Layout::new(vec!["T".into()], vec!["x".into(); 100], [30.0, 40.0], 320.0);
+        assert!(l.height <= 320.0);
         assert!(l.passage_h < 100.0 * PASSAGE_LINE);
+        assert_eq!(l.passage_h % PASSAGE_LINE, 0.0);
         assert!(l.fits_max());
+    }
+
+    #[test]
+    fn a_taller_screen_shows_more_of_a_long_passage() {
+        let short = Layout::new(vec!["T".into()], vec!["x".into(); 30], [30.0, 40.0], 320.0);
+        let tall = short.refit(900.0);
+        assert!(tall.height > short.height);
+        assert_eq!(tall.passage_h, 30.0 * PASSAGE_LINE);
+        assert_eq!(tall.refit(320.0), short);
+    }
+
+    #[test]
+    fn a_short_passage_looks_the_same_whatever_the_screen() {
+        let a = Layout::new(vec!["T".into()], vec!["x".into(); 3], [30.0, 40.0], 320.0);
+        let b = Layout::new(vec!["T".into()], vec!["x".into(); 3], [30.0, 40.0], 900.0);
+        assert_eq!((a.height, a.passage_h, a.buttons), (b.height, b.passage_h, b.buttons));
     }
 }

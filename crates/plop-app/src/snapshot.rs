@@ -52,6 +52,27 @@ pub fn render(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) 
                 }
             });
         }
+        // A long passage that fits the screen, and one with a long link in it.
+        let sentence = "People who change their diet because of illness are often grouped with people who never drank a food, and this can make the food look harmful. ";
+        let long: String = (0..9).map(|_| sentence).collect::<String>() + "See https://example.com/studies/coffee/long/path/with/many/parts/and/more/parts/until/it/is/wider/than/the/card?query=1 for the data.";
+        for (name, title, text) in [
+            ("long", "Limits of observational research", long.as_str()),
+            ("link", "A passage with a link", "Read https://example.com/studies/coffee/long/path/with/many/parts/and/more/parts/until/it/is/wider/than/the/card?query=1 for the data."),
+        ] {
+            cx.update(|cx| {
+                hub.update(cx, |h, cx| {
+                    h.set_sample(1, title, text, cx);
+                    h.freeze(1, Some(1.0), cx);
+                })
+            });
+            cx.background_executor().timer(Duration::from_millis(600)).await;
+            cx.update(|cx| {
+                let view = hub.read(cx).bubbles[1].handle;
+                if let Some(Ok(Ok(image))) = view.map(|h| h.update(cx, |_, window, _| window.render_to_image())) {
+                    save(image, &format!("{path}.{name}.png"), Some(backdrop));
+                }
+            });
+        }
         cx.update(|cx| cx.quit());
     })
     .detach();

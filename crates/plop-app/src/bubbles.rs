@@ -13,7 +13,7 @@ use gpui::{
 };
 use plop_app::decor;
 use plop_app::motion::{Motion, Shift, State, Vec2};
-use plop_app::bubble_layout::{expanded, place, Metrics, Mode, Rect, Side, POPOVER_MAX_HEIGHT, POPOVER_WIDTH};
+use plop_app::bubble_layout::{expanded, place, Metrics, Mode, Rect, Side, max_popover_height, POPOVER_MAX_HEIGHT, POPOVER_WIDTH};
 use plop_app::droplet;
 use plop_app::fonts::Weight;
 use plop_app::popover::{self, Layout, PASSAGE_LINE, PASSAGE_PT, TITLE_LINE, TITLE_PT};
@@ -131,6 +131,8 @@ pub struct BubbleHub {
     /// search that was already running cannot bring one back.
     dismissed_here: HashSet<(String, i64)>,
     pub motion: Motion,
+    /// The tallest a popover may be on the screen the document is on.
+    card_max_height: f32,
     glue: Glue,
 }
 
@@ -172,7 +174,7 @@ impl BubbleHub {
                 let passage = samples.next();
                 let active = passage.is_some();
                 let passage = passage.unwrap_or(Passage { title: String::new(), text: String::new() });
-                let layout = Arc::new(card::layout(&passage.title, &passage.text));
+                let layout = Arc::new(card::layout(&passage.title, &passage.text, POPOVER_MAX_HEIGHT));
                 Bubble {
                     side: if i % 2 == 0 { Side::Left } else { Side::Right },
                     paragraph: None,
@@ -199,7 +201,7 @@ impl BubbleHub {
                 }
             })
             .collect();
-        BubbleHub { bubbles, parent: None, anchors: Vec::new(), gate: TypingGate::default(), started: Instant::now(), sample, searcher: None, dismissed_here: HashSet::new(), motion: Motion::new(BUBBLE_COUNT), glue: Glue::default() }
+        BubbleHub { bubbles, parent: None, anchors: Vec::new(), gate: TypingGate::default(), started: Instant::now(), sample, searcher: None, dismissed_here: HashSet::new(), motion: Motion::new(BUBBLE_COUNT), card_max_height: POPOVER_MAX_HEIGHT, glue: Glue::default() }
     }
 
     /// Opens the eight bubble windows and attaches them to the document window.
@@ -210,7 +212,7 @@ impl BubbleHub {
         // The offscreen snapshots lay a window out at the size it was opened
         // with, so they open it as large as it ever gets.
         let (open_w, open_h) = if std::env::var("PLOP_SNAPSHOT").is_ok() {
-            (POPOVER_WIDTH + 2.0 * margin(), POPOVER_MAX_HEIGHT + 2.0 * margin())
+            (POPOVER_WIDTH + 2.0 * margin(), max_popover_height(platform::main_screen_area().h) + 2.0 * margin())
         } else {
             (METRICS.size + 2.0 * margin(), METRICS.size + 2.0 * margin())
         };
@@ -321,6 +323,16 @@ impl BubbleHub {
     #[cfg(feature = "snapshot")]
     pub fn freeze(&mut self, index: usize, progress: Option<f32>, cx: &mut Context<Self>) {
         self.bubbles[index].frozen = progress;
+        self.apply(cx);
+    }
+
+    /// Gives a bubble another passage, for the snapshots.
+    #[cfg(feature = "snapshot")]
+    pub fn set_sample(&mut self, index: usize, title: &str, text: &str, cx: &mut Context<Self>) {
+        let b = &mut self.bubbles[index];
+        b.passage = Passage { title: title.to_string(), text: text.to_string() };
+        b.layout = Arc::new(card::layout(title, text, self.card_max_height));
+        b.revision += 1;
         self.apply(cx);
     }
 
@@ -461,7 +473,7 @@ impl BubbleHub {
             b.passage = Passage { title: r.hit.source_title.clone(), text: r.hit.text.clone() };
             b.passage_id = r.hit.passage_id;
             b.query = r.query;
-            b.layout = Arc::new(card::layout(&b.passage.title, &b.passage.text));
+            b.layout = Arc::new(card::layout(&b.passage.title, &b.passage.text, self.card_max_height));
             b.active = true;
             b.dismissed = false;
             b.hover = HoverGate::default();
@@ -505,6 +517,16 @@ impl BubbleHub {
         let Some(parent) = self.parent else { return };
         let window = platform::frame(parent);
         let screen = platform::screen_area(parent);
+        // A popover may be as tall as the visible screen allows. A change of
+        // screen or Dock lays the popovers out again from their wrapped lines.
+        let max_h = max_popover_height(screen.h);
+        if max_h != self.card_max_height {
+            self.card_max_height = max_h;
+            for b in self.bubbles.iter_mut() {
+                b.layout = Arc::new(b.layout.refit(max_h));
+                b.revision += 1;
+            }
+        }
         let document = Rect::new(window.x, window.y + TITLE_BAR_HEIGHT, window.w, window.h - TITLE_BAR_HEIGHT);
         let open = !self.gate.hidden(self.now());
         let now = self.now_ms();

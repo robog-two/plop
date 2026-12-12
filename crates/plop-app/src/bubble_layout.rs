@@ -130,29 +130,74 @@ pub const POPOVER_TITLE_GAP: f32 = 6.0;
 /// Space between the passage and the buttons.
 pub const POPOVER_BUTTON_GAP: f32 = 12.0;
 pub const POPOVER_BUTTON_HEIGHT: f32 = 24.0;
-/// The tallest the popover gets; a longer passage scrolls.
+/// The height used for a popover before the screen is known.
 pub const POPOVER_MAX_HEIGHT: f32 = 320.0;
+/// Space kept between an open popover and the top and bottom of the visible screen.
+pub const SCREEN_MARGIN: f32 = 12.0;
+
+/// The tallest a popover may be on a screen whose visible part is `screen_h`
+/// high.
+pub fn max_popover_height(screen_h: f32) -> f32 {
+    (screen_h - 2.0 * SCREEN_MARGIN).max(0.0)
+}
 
 /// The height of the popover and of the part of it that shows the passage,
-/// given the heights the title and the whole passage need.
-pub fn popover_height(title_h: f32, text_h: f32) -> (f32, f32) {
+/// given the heights the title and the whole passage need, the tallest the
+/// popover may be and the height of one line of the passage. The whole passage
+/// is shown when it fits. Otherwise the passage area is as many whole lines as
+/// fit, so no line is cut in half, and the passage scrolls.
+pub fn popover_height(title_h: f32, text_h: f32, max_h: f32, line_h: f32) -> (f32, f32) {
     let fixed = POPOVER_PAD * 2.0 + title_h + POPOVER_TITLE_GAP + POPOVER_BUTTON_GAP + POPOVER_BUTTON_HEIGHT;
-    let total = (fixed + text_h).min(POPOVER_MAX_HEIGHT);
-    (total, total - fixed)
+    if fixed + text_h <= max_h {
+        return (fixed + text_h, text_h);
+    }
+    let lines = ((max_h - fixed) / line_h).floor().max(1.0);
+    let area = (lines * line_h).min(text_h);
+    (fixed + area, area)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const LINE: f32 = 20.0;
+    const FIXED: f32 = POPOVER_PAD * 2.0 + 16.0 + POPOVER_TITLE_GAP + POPOVER_BUTTON_GAP + POPOVER_BUTTON_HEIGHT;
+
     #[test]
-    fn the_popover_fits_a_short_passage_and_scrolls_a_long_one() {
-        let (h, text) = popover_height(16.0, 100.0);
+    fn a_passage_that_fits_is_shown_whole() {
+        let (h, text) = popover_height(16.0, 100.0, 800.0, LINE);
         assert_eq!(text, 100.0);
-        assert!(h < POPOVER_MAX_HEIGHT);
-        let (h, text) = popover_height(16.0, 2000.0);
-        assert_eq!(h, POPOVER_MAX_HEIGHT);
-        assert!(text > 100.0 && text < 2000.0, "the passage area is the rest of the popover");
+        assert_eq!(h, FIXED + 100.0);
+    }
+
+    #[test]
+    fn a_passage_taller_than_the_old_cap_is_shown_whole_when_the_screen_has_room() {
+        let (h, text) = popover_height(16.0, 600.0, 876.0, LINE);
+        assert_eq!(text, 600.0);
+        assert!(h > POPOVER_MAX_HEIGHT && h <= 876.0);
+    }
+
+    #[test]
+    fn a_passage_too_tall_for_the_screen_scrolls_in_whole_lines() {
+        for max in [300.0, 333.0, 876.0] {
+            let (h, text) = popover_height(16.0, 5000.0, max, LINE);
+            assert!(h <= max, "{h} over {max}");
+            assert!(text < 5000.0);
+            assert_eq!(text % LINE, 0.0, "the visible area is whole lines");
+            assert!(max - h < LINE, "no whole line was left unused");
+        }
+    }
+
+    #[test]
+    fn a_tiny_screen_still_shows_one_line() {
+        let (_, text) = popover_height(16.0, 5000.0, 10.0, LINE);
+        assert_eq!(text, LINE);
+    }
+
+    #[test]
+    fn the_popover_may_use_the_visible_screen_less_a_margin() {
+        assert_eq!(max_popover_height(900.0), 900.0 - 2.0 * SCREEN_MARGIN);
+        assert_eq!(max_popover_height(10.0), 0.0);
     }
 
     const M: Metrics = Metrics { size: 40.0, gap: 8.0, inset: 8.0, spacing: 6.0 };
@@ -272,5 +317,29 @@ mod tests {
         let b = Rect::new(52.0, 850.0, 40.0, 40.0);
         let card = expanded(Side::Left, Mode::Outside, &b, 300.0, 160.0, &screen());
         assert!(screen().contains_rect(&card));
+    }
+
+    #[test]
+    fn expanded_cards_stay_on_the_screen_at_every_edge() {
+        let screen = Rect::new(0.0, 33.0, 1512.0, 949.0);
+        for side in [Side::Left, Side::Right] {
+            for mode in [Mode::Outside, Mode::Inner] {
+                for (x, y) in [(0.0, 33.0), (1472.0, 33.0), (0.0, 940.0), (1472.0, 940.0), (700.0, 970.0), (3.0, 500.0)] {
+                    let b = Rect::new(x, y, 40.0, 40.0);
+                    let card = expanded(side, mode, &b, 300.0, 400.0, &screen);
+                    assert!(screen.contains_rect(&card), "{side:?} {mode:?} {b:?} gave {card:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_tallest_card_fits_on_the_screen_from_any_bubble() {
+        let screen = Rect::new(0.0, 33.0, 1512.0, 949.0);
+        let h = max_popover_height(screen.h);
+        for y in [33.0, 500.0, 940.0] {
+            let card = expanded(Side::Right, Mode::Outside, &Rect::new(1100.0, y, 40.0, 40.0), 300.0, h, &screen);
+            assert!(screen.contains_rect(&card), "{card:?}");
+        }
     }
 }
