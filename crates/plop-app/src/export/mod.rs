@@ -3,6 +3,7 @@
 //! the raw text and returns or writes something new.
 
 pub mod markdown;
+pub mod pdf;
 
 use crate::tags::{self, Rgb};
 

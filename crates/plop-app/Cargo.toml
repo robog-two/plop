@@ -27,6 +27,11 @@ unicode-segmentation = "1"
 image = { version = "0.25", default-features = false }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSString", "NSArray", "NSObject", "NSURL"] }
+# Core Text and Core Graphics lay out and draw PDF export. All three are
+# already part of the build through GPUI.
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFAttributedString", "CFData", "CFString"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColor", "CGContext", "CGDataConsumer", "CGPDFContext"] }
+objc2-core-text = { version = "0.3", default-features = false, features = ["std", "objc2-core-graphics", "CTFont", "CTLine", "CTStringAttributes", "CTTypesetter"] }
 
 [features]
 # Lets the app draw its own window to a PNG file (PLOP_SNAPSHOT=path), using
@@ -35,3 +40,6 @@ snapshot = ["image/png", "gpui/test-support", "gpui_platform/test-support"]
 
 [dev-dependencies]
 tempfile = "3"
+# Reads exported PDFs back in tests.
+objc2-foundation = { version = "0.3", features = ["NSData"] }
+objc2-pdf-kit = { version = "0.3.2", default-features = false, features = ["std", "PDFDocument", "PDFPage"] }
