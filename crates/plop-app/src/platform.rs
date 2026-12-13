@@ -339,6 +339,50 @@ pub fn attach_bubble(bubble: NsWindow, parent: NsWindow) {
     }
 }
 
+/// Puts `window`, a child of `parent`, in front of every window in `others`,
+/// without making it key or activating the app. The parent keeps its own list
+/// of children in order and puts them back in that order whenever it likes, so
+/// the child is taken off that list and put on again at the top, in one step
+/// with no drawing in between. Does nothing when it is already in front of
+/// them, or when none of them is on screen.
+pub fn raise_above(window: NsWindow, parent: NsWindow, others: &[NsWindow]) {
+    let mine = window_number(window);
+    let theirs: Vec<isize> = others.iter().map(|&o| window_number(o)).collect();
+    for number in window_order() {
+        if number == mine {
+            return;
+        }
+        if theirs.contains(&number) {
+            unsafe {
+                let _: () = msg_send![parent, removeChildWindow: window];
+                let _: () = msg_send![parent, addChildWindow: window, ordered: NS_WINDOW_ABOVE];
+            }
+            return;
+        }
+    }
+}
+
+/// The app's window numbers from front to back.
+pub fn window_order() -> Vec<isize> {
+    unsafe {
+        let list: *mut AnyObject = msg_send![class!(NSWindow), windowNumbersWithOptions: 0usize];
+        if list.is_null() {
+            return Vec::new();
+        }
+        let count: usize = msg_send![list, count];
+        (0..count)
+            .map(|k| {
+                let n: *mut AnyObject = msg_send![list, objectAtIndex: k];
+                msg_send![n, integerValue]
+            })
+            .collect()
+    }
+}
+
+pub fn window_number(window: NsWindow) -> isize {
+    unsafe { msg_send![window, windowNumber] }
+}
+
 /// Closes a window that is no longer needed.
 pub fn close(window: NsWindow) {
     unsafe {

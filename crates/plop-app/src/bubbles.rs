@@ -15,6 +15,7 @@ use plop_app::decor;
 use plop_app::motion::{Motion, Shift, State, Vec2};
 use plop_app::bubble_layout::{expanded, place, Metrics, Mode, Rect, Side, max_popover_height, POPOVER_MAX_HEIGHT, POPOVER_WIDTH};
 use plop_app::droplet;
+use plop_app::open_one::{Candidate, OpenOne};
 use plop_app::fonts::Weight;
 use plop_app::popover::{self, Layout, PASSAGE_LINE, PASSAGE_PT, TITLE_LINE, TITLE_PT};
 use plop_app::lens::{self, GlassKey};
@@ -134,6 +135,10 @@ pub struct BubbleHub {
     /// The tallest a popover may be on the screen the document is on.
     card_max_height: f32,
     glue: Glue,
+    /// Which bubble is open, and which window is in front.
+    pub one: OpenOne,
+    /// The bubble whose window was last put in front.
+    raised: Option<usize>,
 }
 
 /// What the motion was last told, so it is only woken by real changes.
@@ -201,7 +206,7 @@ impl BubbleHub {
                 }
             })
             .collect();
-        BubbleHub { bubbles, parent: None, anchors: Vec::new(), gate: TypingGate::default(), started: Instant::now(), sample, searcher: None, dismissed_here: HashSet::new(), motion: Motion::new(BUBBLE_COUNT), card_max_height: POPOVER_MAX_HEIGHT, glue: Glue::default() }
+        BubbleHub { bubbles, parent: None, anchors: Vec::new(), gate: TypingGate::default(), started: Instant::now(), sample, searcher: None, dismissed_here: HashSet::new(), motion: Motion::new(BUBBLE_COUNT), card_max_height: POPOVER_MAX_HEIGHT, glue: Glue::default(), one: OpenOne::default(), raised: None }
     }
 
     /// Opens the eight bubble windows and attaches them to the document window.
@@ -446,11 +451,10 @@ impl BubbleHub {
         if self.sample {
             return;
         }
-        let now = self.now_ms();
         let mut found: Vec<Related> =
             found.into_iter().filter(|r| !self.dismissed_here.contains(&(r.query.clone(), r.hit.passage_id))).collect();
         let held: Vec<usize> =
-            (0..self.bubbles.len()).filter(|&i| self.bubbles[i].active && (self.bubbles[i].expanded || self.bubbles[i].hover.wants_open(now))).collect();
+            (0..self.bubbles.len()).filter(|&i| self.bubbles[i].active && (self.bubbles[i].expanded || self.one.open() == Some(i))).collect();
         found.retain(|r| !held.iter().any(|&i| self.bubbles[i].passage_id == r.hit.passage_id));
         let mut incoming = found.into_iter();
         for i in 0..self.bubbles.len() {
@@ -504,12 +508,48 @@ impl BubbleHub {
         for (i, b) in self.bubbles.iter().enumerate() {
             let state = if !member[i] || !b.shown {
                 State::Hidden
-            } else if b.expanded || b.hover.wants_open(now) || b.frozen.map_or(b.anim.active(now), |p| p > 0.0) {
+            } else if b.expanded || self.one.open() == Some(i) || b.frozen.map_or(b.anim.active(now), |p| p > 0.0) {
                 State::Open
             } else {
                 State::Idle
             };
             self.motion.set_state(i, state);
+        }
+    }
+
+    /// Decides which bubble is open and puts that one in front. A bubble that
+    /// lies under the front card at the pointer is covered and cannot take over,
+    /// whatever hover the system reports for its window.
+    fn decide_open(&mut self, member: &[bool], now: f64, reduce_motion: bool) {
+        let shape = |b: &Bubble| transition::look(b.anim.progress(now), reduce_motion).shape;
+        // A card that has closed to a droplet no longer covers anything.
+        let bubbles = &self.bubbles;
+        self.one.settle(|i| !(bubbles[i].expanded || bubbles[i].frozen.map_or(bubbles[i].anim.active(now), |p| p > 0.0)));
+        let pointer = platform::is_active_app().then(|| platform::pointer_location());
+        let covering = self.one.front().filter(|&f| member[f] && self.bubbles[f].shown).and_then(|f| {
+            let b = &self.bubbles[f];
+            let v = lerp_rect(&b.rect, &b.open_rect, shape(b));
+            pointer.filter(|&(x, y)| x >= v.x && x < v.x + v.w && y >= v.y && y < v.y + v.h).map(|_| f)
+        });
+        let candidates: Vec<Candidate> = (0..self.bubbles.len())
+            .map(|i| Candidate { present: member[i] && self.bubbles[i].shown, covered: covering.is_some_and(|f| f != i) })
+            .collect();
+        let mut gates: Vec<HoverGate> = self.bubbles.iter().map(|b| b.hover).collect();
+        self.one.decide(&mut gates, &candidates, now);
+        for (b, g) in self.bubbles.iter_mut().zip(gates) {
+            b.hover = g;
+        }
+        // Reorder only when the front changes, before the change is drawn.
+        if let Some(front) = self.one.front().filter(|&f| self.raised != Some(f)) {
+            self.raised = Some(front);
+            if let Some(ns) = self.bubbles[front].window {
+                let others: Vec<NsWindow> = (0..self.bubbles.len()).filter(|&i| i != front).filter_map(|i| self.bubbles[i].window).collect();
+                if let Some(parent) = self.parent {
+                    platform::raise_above(ns, parent, &others);
+                }
+            }
+        } else if self.one.front().is_none() {
+            self.raised = None;
         }
     }
 
@@ -589,13 +629,16 @@ impl BubbleHub {
         if open && scrolled != 0.0 {
             m.shifted(Shift::Scroll, Vec2::new(0.0, scrolled));
         }
+        self.decide_open(&member, now, reduce_motion);
         self.sync_states(&member, now);
         // A bubble held open whose text has gone is let go.
         for i in self.motion.should_close() {
             self.bubbles[i].hover = HoverGate::default();
+            self.one.release(i);
         }
 
         let mut changed = false;
+        let open_one = self.one.open();
         for (i, b) in self.bubbles.iter_mut().enumerate() {
             if member[i] {
                 let p = self.motion.position(i);
@@ -603,7 +646,7 @@ impl BubbleHub {
                 b.scale = self.motion.scale(i);
                 b.opacity = self.motion.fade(i);
             }
-            let want = b.shown && b.hover.wants_open(now);
+            let want = b.shown && open_one == Some(i);
             if !b.shown {
                 b.anim = Transition::default();
             }

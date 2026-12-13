@@ -105,6 +105,45 @@ pub fn run(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
             println!("FAIL hovering a bubble did not open it");
             failures += 1;
         }
+        // Only one bubble is open, and the open card is in front of every other bubble.
+        {
+            let front_of_all = |cx: &mut App, i: usize| {
+                let order = platform::window_order();
+                let at = |k: usize| platform::window_number(hub.read(cx).bubbles[k].window().unwrap());
+                let mine = order.iter().position(|&w| w == at(i));
+                (0..hub.read(cx).bubbles.len()).filter(|&k| k != i).all(|k| order.iter().position(|&w| w == at(k)) > mine)
+            };
+            let open_count = |cx: &mut App| hub.read(cx).bubbles.iter().filter(|b| b.expanded).count();
+            cx.update(|cx| hub.update(cx, |h, cx| h.set_hover(2, true, cx)));
+            wait(60).await;
+            let (c, f2) = cx.update(|cx| (open_count(cx), front_of_all(cx, 2)));
+            println!("--- one open: bubble 2 opened, open count {c}, in front of all {f2}");
+            // Bubble 1 is lower in the order than bubble 2 by the order they were attached.
+            cx.update(|cx| hub.update(cx, |h, cx| h.set_hover(1, true, cx)));
+            wait(60).await;
+            let (c, f1, e2) = cx.update(|cx| (open_count(cx), front_of_all(cx, 1), hub.read(cx).bubbles[2].expanded));
+            println!("--- one open: bubble 1 took over, open count {c}, bubble 2 still open {e2}, bubble 1 in front of all {f1}");
+            if c != 1 || e2 || !f1 {
+                println!("FAIL the second bubble should replace the first and be in front");
+                failures += 1;
+            }
+            let main_open = cx.update(|cx| handle.update(cx, |_, w, _| platform::ns_window(w)).ok().flatten()).unwrap();
+            platform::bring_forward(main_open);
+            wait(100).await;
+            let (f1, key) = cx.update(|cx| (front_of_all(cx, 1), platform::is_key_window(main_open)));
+            println!("--- document window brought forward: bubble 1 still in front of all {f1}, document key {key}");
+            if !f1 || !key {
+                println!("FAIL order or focus did not survive the document window coming forward");
+                failures += 1;
+            }
+            cx.update(|cx| hub.update(cx, |h, cx| h.set_hover(1, false, cx)));
+            wait(60).await;
+            let f1 = cx.update(|cx| front_of_all(cx, 1));
+            println!("--- while bubble 1 closes it stays in front {f1}");
+            wait(600).await;
+            cx.update(|cx| hub.update(cx, |h, cx| h.set_hover(1, true, cx)));
+            wait(60).await;
+        }
         // Clicks cannot be sent from inside the process (AppKit input handling
         // ignores them), so the Copy and Dismiss actions are called directly.
         cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("x".to_string())));
