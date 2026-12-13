@@ -112,7 +112,7 @@ fn stopping_midway_and_reopening_finishes_without_duplicates() {
     assert_eq!(db::pending_count(&conn, "fake-v1").unwrap(), 24);
     // A second source stored but not yet extracted is picked up too.
     write(&dir, "package/sources/late.txt", "A late paragraph that was copied in but never read.");
-    db::add_source(&conn, &db::NewSource { kind: "txt", title: "late", origin_url: None, path: "sources/late.txt", content_hash: "late" }).unwrap();
+    db::add_source(&conn, &db::NewSource { kind: "txt", title: "late", origin_url: None, path: "sources/late.txt", content_hash: "late", size: None, mtime: None }).unwrap();
     drop(conn);
     let e = Arc::new(FakeEmbedder::new());
     {

@@ -10,7 +10,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: i64 = 1;
+/// Version 2 added `size` and `mtime` to `source`, so a change in the sources
+/// folder can be noticed without hashing every file.
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -57,11 +59,31 @@ pub fn open(path: &Path) -> Result<Connection> {
     conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))?;
     conn.pragma_update(None, "foreign_keys", true)?;
     conn.execute_batch(SCHEMA)?;
-    conn.execute(
-        "INSERT OR IGNORE INTO index_meta (key, value) VALUES ('schema_version', ?1)",
+    migrate(&conn)?;
+    Ok(conn)
+}
+
+/// Brings an older document up to date. Only adds nullable columns, so an
+/// older build can still read the file. A source without stored size and
+/// modified time is hashed once by the folder watcher, which then fills them.
+fn migrate(conn: &Connection) -> Result<()> {
+    let have: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('source')")?
+        .query_map([], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    let tx = conn.unchecked_transaction()?;
+    for col in ["size", "mtime"] {
+        if !have.iter().any(|c| c == col) {
+            tx.execute(&format!("ALTER TABLE source ADD COLUMN {col} INTEGER"), [])?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO index_meta (key, value) VALUES ('schema_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))",
         [SCHEMA_VERSION.to_string()],
     )?;
-    Ok(conn)
+    tx.commit()?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +165,10 @@ pub struct Source {
     pub content_hash: String,
     pub status: Status,
     pub error: Option<ErrorKind>,
+    /// Size and modified time (nanoseconds since the epoch) of the file when
+    /// it was last read. Empty for documents from before the watcher.
+    pub size: Option<i64>,
+    pub mtime: Option<i64>,
 }
 
 pub struct NewSource<'a> {
@@ -151,6 +177,8 @@ pub struct NewSource<'a> {
     pub origin_url: Option<&'a str>,
     pub path: &'a str,
     pub content_hash: &'a str,
+    pub size: Option<i64>,
+    pub mtime: Option<i64>,
 }
 
 /// A paragraph with its sentences, ready to store.
@@ -168,9 +196,9 @@ pub fn source_id_by_hash(conn: &Connection, content_hash: &str) -> Result<Option
 /// the same content hash is already present.
 pub fn add_source(conn: &Connection, s: &NewSource) -> Result<Option<i64>> {
     let n = conn.execute(
-        "INSERT OR IGNORE INTO source (kind, title, origin_url, path, content_hash, status)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'queued')",
-        params![s.kind, s.title, s.origin_url, s.path, s.content_hash],
+        "INSERT OR IGNORE INTO source (kind, title, origin_url, path, content_hash, status, size, mtime)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7)",
+        params![s.kind, s.title, s.origin_url, s.path, s.content_hash, s.size, s.mtime],
     )?;
     Ok(if n == 0 { None } else { Some(conn.last_insert_rowid()) })
 }
@@ -187,10 +215,12 @@ fn row_to_source(r: &rusqlite::Row) -> rusqlite::Result<Source> {
         content_hash: r.get(5)?,
         status: Status::parse(&status),
         error: error.map(|e| ErrorKind::from_code(&e)),
+        size: r.get(8)?,
+        mtime: r.get(9)?,
     })
 }
 
-const SOURCE_COLS: &str = "id, kind, title, origin_url, path, content_hash, status, error";
+const SOURCE_COLS: &str = "id, kind, title, origin_url, path, content_hash, status, error, size, mtime";
 
 pub fn list_sources(conn: &Connection) -> Result<Vec<Source>> {
     let mut st = conn.prepare(&format!("SELECT {SOURCE_COLS} FROM source ORDER BY id"))?;
@@ -291,6 +321,33 @@ pub fn remove_source(conn: &mut Connection, source_id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Stores the size and modified time the file has now, for a source whose
+/// content was checked and is unchanged.
+pub fn set_stat(conn: &Connection, source_id: i64, size: i64, mtime: i64) -> Result<()> {
+    conn.execute("UPDATE source SET size = ?2, mtime = ?3 WHERE id = ?1", params![source_id, size, mtime])?;
+    Ok(())
+}
+
+/// Points a source at the place its file moved to. Passages stay as they are.
+pub fn set_path(conn: &Connection, source_id: i64, path: &str, size: i64, mtime: i64) -> Result<()> {
+    conn.execute("UPDATE source SET path = ?2, size = ?3, mtime = ?4 WHERE id = ?1", params![source_id, path, size, mtime])?;
+    Ok(())
+}
+
+/// A source whose file was edited: new hash and stat, old passages and their
+/// unused vectors removed, back in the queue to be read again.
+pub fn reset_for_reindex(conn: &mut Connection, source_id: i64, hash: &str, size: i64, mtime: i64) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM passage WHERE source_id = ?1", [source_id])?;
+    tx.execute("DELETE FROM embedding WHERE text_hash NOT IN (SELECT text_hash FROM passage)", [])?;
+    tx.execute(
+        "UPDATE source SET content_hash = ?2, size = ?3, mtime = ?4, status = 'queued', error = NULL WHERE id = ?1",
+        params![source_id, hash, size, mtime],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// The next texts to embed for this model, in embed order, each text once.
 pub fn pending_texts(conn: &Connection, model_id: &str, limit: usize) -> Result<Vec<(String, String)>> {
     let mut st = conn.prepare(
@@ -353,7 +410,7 @@ mod tests {
     #[test]
     fn same_hash_is_added_once_and_removal_takes_passages_along() {
         let (dir, mut conn) = temp_db("add");
-        let s = NewSource { kind: "txt", title: "a", origin_url: None, path: "sources/a.txt", content_hash: "h1" };
+        let s = NewSource { kind: "txt", title: "a", origin_url: None, path: "sources/a.txt", content_hash: "h1", size: None, mtime: None };
         let id = add_source(&conn, &s).unwrap().unwrap();
         assert!(add_source(&conn, &s).unwrap().is_none());
         assert_eq!(list_sources(&conn).unwrap().len(), 1);
@@ -364,7 +421,7 @@ mod tests {
         remove_source(&mut conn, id).unwrap();
         assert_eq!(passage_count(&conn).unwrap(), 0);
         let v: String = conn.query_row("SELECT value FROM index_meta WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, "1");
+        assert_eq!(v, "2");
         let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(uv, 0);
         let _ = std::fs::remove_dir_all(dir);

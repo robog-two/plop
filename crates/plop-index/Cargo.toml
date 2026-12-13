@@ -4,6 +4,7 @@ version = "0.0.0"
 edition = "2021"
 
 [dependencies]
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 percent-encoding = "2.3.2"
 plop-embed = { path = "../plop-embed" }
 rusqlite = { version = "0.44", features = ["bundled"] }

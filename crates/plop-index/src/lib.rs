@@ -14,6 +14,7 @@ pub mod pdf;
 pub mod pdftext;
 pub mod search;
 pub mod split;
+pub mod watch;
 pub mod worker;
 
 pub use import::{Extracted, ExtractedParagraph, Importer, MarkdownImporter, PlainTextImporter};
