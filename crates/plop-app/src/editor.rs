@@ -12,6 +12,9 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use plop_app::menu::{ContextState, Format, State};
+use plop_app::pending::{self, Event as PendingEvent};
+use plop_app::styling::{self, Inline, Pending};
 use plop_app::tags::{self, Doc};
 
 use crate::theme::Theme;
@@ -20,7 +23,7 @@ actions!(
     editor,
     [
         Backspace, Delete, Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp, SelectDown, SelectAll,
-        Home, End, Enter, Paste, Cut, Copy, RevealCodes,
+        Home, End, Enter, Paste, Cut, Copy, RevealCodes, Bold, Italic, Heading1, Heading2, Heading3, BodyText,
     ]
 );
 
@@ -56,6 +59,8 @@ pub enum EditorEvent {
     Key,
     /// The paragraph positions changed.
     Anchors(Vec<Anchor>),
+    /// What the menu should show for the caret or selection changed.
+    Format(Format),
 }
 
 /// Where a paragraph is on the screen.
@@ -67,6 +72,17 @@ pub struct Anchor {
     pub bottom: Option<f32>,
     pub heading: bool,
     pub empty: bool,
+}
+
+/// What a right-click at `at` should select: the current selection when the
+/// click is inside it, otherwise the word there, otherwise just a caret.
+fn click_target(text: &str, sel: &Range<usize>, at: usize) -> Range<usize> {
+    if !sel.is_empty() && sel.start <= at && at <= sel.end {
+        return sel.clone();
+    }
+    text.split_word_bound_indices()
+        .find(|(i, seg)| *i <= at && at < i + seg.len() && seg.chars().any(char::is_alphanumeric))
+        .map_or(at..at, |(i, seg)| i..i + seg.len())
 }
 
 const PARAGRAPH_GAP: f32 = 12.0;
@@ -96,6 +112,9 @@ pub struct Editor {
     selecting: bool,
     keep_cursor_visible: bool,
     last_anchors: Vec<Anchor>,
+    /// Bold, italic and heading choices made with only a caret, used by the next typed text.
+    pending: Pending,
+    last_format: Option<Format>,
     pub theme: Theme,
 }
 
@@ -115,6 +134,8 @@ impl Editor {
             selecting: false,
             keep_cursor_visible: false,
             last_anchors: Vec::new(),
+            pending: Pending::default(),
+            last_format: None,
             theme,
         }
     }
@@ -140,7 +161,37 @@ impl Editor {
         self.scroll_y = px(0.);
         self.keep_cursor_visible = true;
         self.last_anchors.clear();
+        self.pending = pending::after(self.pending, PendingEvent::Reset);
+        self.announce_format(cx);
         cx.notify();
+    }
+
+    /// What the Format menu shows for the caret or selection.
+    pub fn format(&self) -> Format {
+        if self.doc.reveal {
+            return pending::format_for(
+                styling::StyleState { bold: false, italic: false, heading: None },
+                Pending::default(),
+                true,
+                true,
+            );
+        }
+        pending::format_for(styling::style_state(&self.doc, &self.sel), self.pending, self.sel.is_empty(), false)
+    }
+
+    /// Tells the app when the menu checkmarks would change.
+    fn announce_format(&mut self, cx: &mut Context<Self>) {
+        let format = self.format();
+        if self.last_format != Some(format) {
+            self.last_format = Some(format);
+            cx.emit(EditorEvent::Format(format));
+        }
+    }
+
+    /// Focus went to something else, so choices made here are dropped.
+    pub fn lost_focus(&mut self, cx: &mut Context<Self>) {
+        self.pending = pending::after(self.pending, PendingEvent::Reset);
+        self.announce_format(cx);
     }
 
     pub fn visible_text(&self) -> &str {
@@ -189,6 +240,8 @@ impl Editor {
             self.goal_x = None;
         }
         self.keep_cursor_visible = true;
+        self.pending = pending::after(self.pending, PendingEvent::Moved);
+        self.announce_format(cx);
         window.notify_text_selection_changed(&self.focus);
         cx.notify();
     }
@@ -207,6 +260,8 @@ impl Editor {
             self.goal_x = None;
         }
         self.keep_cursor_visible = true;
+        self.pending = pending::after(self.pending, PendingEvent::Moved);
+        self.announce_format(cx);
         window.notify_text_selection_changed(&self.focus);
         cx.notify();
     }
@@ -227,19 +282,124 @@ impl Editor {
 
     // Editing.
 
-    /// Replaces a visible range and puts the caret after the new text.
-    fn replace(&mut self, range: Range<usize>, text: &str, mark: bool, window: &Window, cx: &mut Context<Self>) {
-        let raw = self.doc.replace(range.clone(), text);
+    /// Replaces a visible range and puts the caret after the new text. Typed
+    /// text gets the pending bold, italic and heading choices. Everything else
+    /// is plain replacing, and `event` says how it changes the pending choices.
+    fn replace(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        mark: bool,
+        event: PendingEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = match event {
+            PendingEvent::Typed { .. } => styling::insert_styled(&self.doc, &range, text, self.pending),
+            _ => self.doc.replace(range.clone(), text),
+        };
+        let caret = range.start + text.len();
+        self.finish_edit(raw, caret, (mark && !text.is_empty()).then_some(range.start), event, window, cx);
+    }
+
+    /// Takes a new raw text after an edit, puts the caret at `caret` and
+    /// sends the edit event. `mark_from` starts the composing mark.
+    fn finish_edit(
+        &mut self,
+        raw: String,
+        caret: usize,
+        mark_from: Option<usize>,
+        event: PendingEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         self.doc = Doc::new(&raw, self.doc.reveal);
-        let caret = (range.start + text.len()).min(self.doc.vis.len());
+        let caret = caret.min(self.doc.vis.len());
         self.sel = caret..caret;
         self.reversed = false;
-        self.marked = (mark && !text.is_empty()).then_some(range.start..caret);
+        self.marked = mark_from.map(|from| from..caret);
         self.goal_x = None;
         self.keep_cursor_visible = true;
+        self.pending = pending::after(self.pending, event);
+        self.announce_format(cx);
         window.notify_text_input_changed(&self.focus);
         cx.emit(EditorEvent::Key);
         cx.notify();
+    }
+
+    /// Puts a new raw text in place of the current one when the visible text
+    /// is the same, as styling does. The selection, its direction and the
+    /// scroll position stay as they are. Nothing happens when the text is the same.
+    fn apply_style(&mut self, raw: String, cx: &mut Context<Self>) {
+        if raw != self.doc.raw {
+            self.doc = Doc::new(&raw, self.doc.reveal);
+            cx.emit(EditorEvent::Key);
+        }
+        self.announce_format(cx);
+        cx.notify();
+    }
+
+    /// Styling is off while codes are shown, and while an input method is
+    /// composing, because a change then would corrupt the composition.
+    fn can_style(&self) -> bool {
+        !self.doc.reveal && self.marked.is_none()
+    }
+
+    fn style_inline(&mut self, style: Inline, cx: &mut Context<Self>) {
+        if !self.can_style() {
+            return;
+        }
+        if self.sel.is_empty() {
+            let around = styling::style_state(&self.doc, &self.sel);
+            self.pending = pending::choose_inline(self.pending, style, around);
+            self.announce_format(cx);
+            cx.notify();
+        } else {
+            let raw = styling::toggle_inline(&self.doc, &self.sel, style);
+            self.apply_style(raw, cx);
+        }
+    }
+
+    fn style_heading(&mut self, level: u8, cx: &mut Context<Self>) {
+        if !self.can_style() {
+            return;
+        }
+        if self.sel.is_empty() {
+            if self.paragraph_of(self.sel.start).is_empty() {
+                // The raw format cannot hold an empty heading, so it waits for the first text.
+                self.pending = pending::choose_heading_on_empty_line(self.pending, level);
+                self.announce_format(cx);
+                cx.notify();
+                return;
+            }
+            self.pending.heading = None;
+        }
+        let raw = styling::set_heading(&self.doc, &self.sel, level);
+        self.apply_style(raw, cx);
+    }
+
+    fn bold(&mut self, _: &Bold, _: &mut Window, cx: &mut Context<Self>) {
+        self.style_inline(Inline::Bold, cx);
+    }
+
+    fn italic(&mut self, _: &Italic, _: &mut Window, cx: &mut Context<Self>) {
+        self.style_inline(Inline::Italic, cx);
+    }
+
+    fn heading_1(&mut self, _: &Heading1, _: &mut Window, cx: &mut Context<Self>) {
+        self.style_heading(1, cx);
+    }
+
+    fn heading_2(&mut self, _: &Heading2, _: &mut Window, cx: &mut Context<Self>) {
+        self.style_heading(2, cx);
+    }
+
+    fn heading_3(&mut self, _: &Heading3, _: &mut Window, cx: &mut Context<Self>) {
+        self.style_heading(3, cx);
+    }
+
+    fn body_text(&mut self, _: &BodyText, _: &mut Window, cx: &mut Context<Self>) {
+        self.style_heading(0, cx);
     }
 
     fn delete_selection_or(&mut self, other: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -248,7 +408,7 @@ impl Editor {
             window.play_system_bell();
             return;
         }
-        self.replace(range, "", false, window, cx);
+        self.replace(range, "", false, PendingEvent::Deleted, window, cx);
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
@@ -262,25 +422,44 @@ impl Editor {
     }
 
     fn enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
-        self.replace(self.sel.clone(), "\n", false, window, cx);
+        self.replace(self.sel.clone(), "\n", false, PendingEvent::Enter, window, cx);
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace(self.sel.clone(), &text, false, window, cx);
+        let Some(item) = cx.read_from_clipboard() else { return };
+        let Some(text) = item.text() else { return };
+        // Styled text copied in Plop keeps its styles. Anything else is plain.
+        let fragment = if self.doc.reveal { None } else { styling::fragment_from_clip(item.metadata().map(|m| m.as_str()), &text) };
+        match fragment {
+            Some(fragment) => {
+                let pasted = styling::insert_fragment(&self.doc, &self.sel, &fragment);
+                self.finish_edit(pasted.raw, pasted.caret, None, PendingEvent::Pasted, window, cx);
+            }
+            None => self.replace(self.sel.clone(), &text, false, PendingEvent::Pasted, window, cx),
         }
+    }
+
+    /// The plain visible text goes on the clipboard so other apps get clean
+    /// text. With it goes the styled fragment, for pasting back into Plop.
+    fn clipboard_item(&self) -> ClipboardItem {
+        let text = self.doc.vis[self.sel.clone()].to_string();
+        if self.doc.reveal {
+            return ClipboardItem::new_string(text);
+        }
+        let fragment = styling::copy_fragment(&self.doc, &self.sel);
+        ClipboardItem::new_string_with_metadata(text, styling::clip_metadata(&fragment))
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if !self.sel.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.doc.vis[self.sel.clone()].to_string()));
+            cx.write_to_clipboard(self.clipboard_item());
         }
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         if !self.sel.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.doc.vis[self.sel.clone()].to_string()));
-            self.replace(self.sel.clone(), "", false, window, cx);
+            cx.write_to_clipboard(self.clipboard_item());
+            self.replace(self.sel.clone(), "", false, PendingEvent::Deleted, window, cx);
         }
     }
 
@@ -295,6 +474,8 @@ impl Editor {
         self.marked = None;
         self.goal_x = None;
         self.keep_cursor_visible = true;
+        self.pending = pending::after(self.pending, PendingEvent::Reset);
+        self.announce_format(cx);
         window.notify_text_input_changed(&self.focus);
         cx.notify();
     }
@@ -326,6 +507,8 @@ impl Editor {
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
         self.sel = 0..self.doc.vis.len();
         self.reversed = false;
+        self.pending = pending::after(self.pending, PendingEvent::Moved);
+        self.announce_format(cx);
         window.notify_text_selection_changed(&self.focus);
         cx.notify();
     }
@@ -369,6 +552,9 @@ impl Editor {
     // Mouse.
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.modifiers.control {
+            return self.on_context_click(event, window, cx);
+        }
         window.focus(&self.focus, cx);
         self.selecting = true;
         let at = self.index_at_window(event.position);
@@ -377,6 +563,25 @@ impl Editor {
         } else {
             self.move_to(at, false, window, cx);
         }
+    }
+
+    /// Right-click or control-click. The selection stays when the click is inside it,
+    /// otherwise the word under the pointer or a caret is chosen. No drag starts.
+    fn on_context_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.selecting = false;
+        let at = self.index_at_window(event.position);
+        let target = click_target(&self.doc.vis, &self.sel, at);
+        if target != self.sel {
+            self.move_to(target.start, false, window, cx);
+            if !target.is_empty() {
+                self.select_to(target.end, false, window, cx);
+            }
+        }
+        let state = State { document_open: true, format: self.format() };
+        let clipboard_has_text = cx.read_from_clipboard().and_then(|item| item.text()).is_some();
+        let context = ContextState { state, has_selection: !self.sel.is_empty(), clipboard_has_text };
+        crate::show_context_menu(window.window_handle(), context, cx);
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -467,6 +672,15 @@ impl Editor {
     fn range_from_utf16(&self, r: &Range<usize>) -> Range<usize> {
         self.offset_from_utf16(r.start)..self.offset_from_utf16(r.end)
     }
+
+    /// Text from the input method. Empty text outside a composition deletes.
+    fn typed_event(&self, text: &str, composing: bool) -> PendingEvent {
+        if text.is_empty() && !composing && self.marked.is_none() {
+            PendingEvent::Deleted
+        } else {
+            PendingEvent::Typed { composing }
+        }
+    }
 }
 
 impl Focusable for Editor {
@@ -514,7 +728,8 @@ impl EntityInputHandler for Editor {
             .map(|r| self.range_from_utf16(r))
             .or(self.marked.clone())
             .unwrap_or(self.sel.clone());
-        self.replace(range, new_text, false, window, cx);
+        let event = self.typed_event(new_text, false);
+        self.replace(range, new_text, false, event, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -530,13 +745,15 @@ impl EntityInputHandler for Editor {
             .map(|r| self.range_from_utf16(r))
             .or(self.marked.clone())
             .unwrap_or(self.sel.clone());
-        self.replace(range.clone(), new_text, true, window, cx);
+        let event = self.typed_event(new_text, true);
+        self.replace(range.clone(), new_text, true, event, window, cx);
         if let Some(selected) = new_selected_utf16 {
             let start_utf16 = self.offset_to_utf16(range.start);
             let inserted = new_text.encode_utf16().count();
             let s = start_utf16 + selected.start.min(inserted);
             let e = start_utf16 + selected.end.min(inserted);
             self.sel = self.offset_from_utf16(s)..self.offset_from_utf16(e);
+            self.announce_format(cx);
         }
     }
 
@@ -610,16 +827,23 @@ impl Element for EditorElement {
     ) -> Prepaint {
         let base_size = window.text_style().font_size.to_pixels(window.rem_size());
         let text_style = window.text_style();
-        let (doc, theme, marked) = {
+        let (doc, theme, marked, waiting) = {
             let e = self.editor.read(cx);
-            (e.doc.clone(), e.theme, e.marked.clone())
+            // A heading chosen on an empty line is not in the text yet. The
+            // line is drawn at its height so the caret shows it.
+            let waiting = if e.sel.is_empty() { e.pending.heading.map(|level| (e.sel.start, level)) } else { None };
+            (e.doc.clone(), e.theme, e.marked.clone(), waiting)
         };
 
         // Shape each paragraph, wrapped to the width of the view.
         let mut paras = Vec::new();
         let mut top = px(0.);
         for p in doc.paragraphs() {
-            let (scale, weight) = match p.heading {
+            let level = match waiting {
+                Some((at, level)) if p.vis.is_empty() && p.vis.start == at => level,
+                _ => p.heading,
+            };
+            let (scale, weight) = match level {
                 1 => (1.7, true),
                 2 => (1.35, true),
                 3 => (1.15, true),
@@ -831,11 +1055,48 @@ impl Render for Editor {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::reveal_codes))
+            .on_action(cx.listener(Self::bold))
+            .on_action(cx.listener(Self::italic))
+            .on_action(cx.listener(Self::heading_1))
+            .on_action(cx.listener(Self::heading_2))
+            .on_action(cx.listener(Self::heading_3))
+            .on_action(cx.listener(Self::body_text))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_context_click))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(EditorElement { editor: cx.entity() })
+    }
+}
+
+#[cfg(test)]
+mod click_tests {
+    use super::click_target;
+
+    #[test]
+    fn a_click_inside_the_selection_keeps_it() {
+        assert_eq!(click_target("one two three", &(2..9), 5), 2..9);
+        assert_eq!(click_target("one two three", &(2..9), 9), 2..9);
+    }
+
+    #[test]
+    fn a_click_on_a_word_outside_the_selection_selects_the_word() {
+        assert_eq!(click_target("one two three", &(0..0), 5), 4..7);
+        assert_eq!(click_target("one two three", &(0..3), 9), 8..13);
+    }
+
+    #[test]
+    fn whitespace_and_empty_lines_put_the_caret_there() {
+        assert_eq!(click_target("one two", &(0..0), 3), 3..3);
+        assert_eq!(click_target("one\n\ntwo", &(0..0), 4), 4..4);
+        assert_eq!(click_target("one", &(0..0), 3), 3..3);
+    }
+
+    #[test]
+    fn words_with_multibyte_letters_and_apostrophes_stay_whole() {
+        assert_eq!(click_target("a caf\u{e9} b", &(0..0), 4), 2..7);
+        assert_eq!(click_target("don't go", &(0..0), 2), 0..5);
     }
 }

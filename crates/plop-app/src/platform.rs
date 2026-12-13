@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 
 use gpui::Window;
+use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{class, msg_send, sel};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
@@ -753,6 +754,130 @@ fn fake_dragging_info_class() -> &'static AnyClass {
         builder.register() as *const AnyClass as usize
     });
     unsafe { &*(class as *const AnyClass) }
+}
+
+// The right-click menu.
+//
+// A native NSMenu is built, shown at the pointer, and the chosen tag is
+// returned once tracking ends. Showing it runs a nested event loop, so the
+// caller must not hold any GPUI borrow.
+
+pub struct PopItem {
+    pub title: String,
+    /// Handed back when the item is chosen.
+    pub tag: isize,
+    pub enabled: bool,
+    pub checked: bool,
+    /// An SF Symbol name. Leading items that have one are shown as an icon row where AppKit allows.
+    pub symbol: Option<&'static str>,
+}
+
+pub enum PopEntry {
+    Item(PopItem),
+    Separator,
+}
+
+static PICKED: Mutex<Option<isize>> = Mutex::new(None);
+
+extern "C" fn menu_picked(_: &AnyObject, _: Sel, sender: *mut AnyObject) {
+    let tag: isize = unsafe { msg_send![sender, tag] };
+    *PICKED.lock().unwrap() = Some(tag);
+}
+
+fn menu_target_class() -> &'static AnyClass {
+    static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let class = CLASS.get_or_init(|| {
+        let mut builder = ClassBuilder::new(c"PlopMenuTarget", class!(NSObject)).expect("class name is free");
+        unsafe { builder.add_method(sel!(picked:), menu_picked as extern "C" fn(_, _, _)) };
+        builder.register() as *const AnyClass as usize
+    });
+    unsafe { &*(*class as *const AnyClass) }
+}
+
+fn yes_no(on: bool) -> Bool {
+    if on {
+        Bool::YES
+    } else {
+        Bool::NO
+    }
+}
+
+unsafe fn responds(object: &AnyObject, selector: Sel) -> bool {
+    let answer: Bool = msg_send![object, respondsToSelector: selector];
+    answer.as_bool()
+}
+
+unsafe fn make_item(item: &PopItem, target: &AnyObject, icon: bool) -> Retained<AnyObject> {
+    let it: Retained<AnyObject> = msg_send![class!(NSMenuItem), new];
+    let title = NSString::from_str(&item.title);
+    let _: () = msg_send![&*it, setTitle: &*title];
+    let _: () = msg_send![&*it, setToolTip: &*title];
+    let _: () = msg_send![&*it, setAction: sel!(picked:)];
+    let _: () = msg_send![&*it, setTarget: target];
+    let _: () = msg_send![&*it, setTag: item.tag];
+    let _: () = msg_send![&*it, setEnabled: yes_no(item.enabled)];
+    let state: isize = if item.checked { 1 } else { 0 };
+    let _: () = msg_send![&*it, setState: state];
+    if let (true, Some(symbol)) = (icon, item.symbol) {
+        let name = NSString::from_str(symbol);
+        let image: Option<Retained<AnyObject>> =
+            msg_send![class!(NSImage), imageWithSystemSymbolName: &*name, accessibilityDescription: &*title];
+        let _: () = msg_send![&*it, setImage: image.as_deref()];
+    }
+    it
+}
+
+/// Shows the menu at the pointer and returns the tag of the chosen item, or
+/// None when it was dismissed. Must be called with no GPUI update in progress.
+pub fn pop_up(entries: &[PopEntry]) -> Option<isize> {
+    unsafe {
+        let target: Retained<AnyObject> = msg_send![menu_target_class(), new];
+        let menu: Retained<AnyObject> = msg_send![class!(NSMenu), new];
+        // Our own enabled state is used, not AppKit's guess from the responder chain.
+        let _: () = msg_send![&*menu, setAutoenablesItems: Bool::NO];
+
+        let palette_len = entries.iter().take_while(|e| matches!(e, PopEntry::Item(i) if i.symbol.is_some())).count();
+        let mut index = 0;
+        if palette_len > 0 {
+            // The palette presentation style needs macOS 14.
+            let palette: Retained<AnyObject> = msg_send![class!(NSMenu), new];
+            if responds(&palette, sel!(setPresentationStyle:)) {
+                let style: isize = 1;
+                let _: () = msg_send![&*palette, setPresentationStyle: style];
+                if responds(&palette, sel!(setSelectionMode:)) {
+                    let any: isize = 2;
+                    let _: () = msg_send![&*palette, setSelectionMode: any];
+                }
+                let _: () = msg_send![&*palette, setAutoenablesItems: Bool::NO];
+                for entry in &entries[..palette_len] {
+                    if let PopEntry::Item(item) = entry {
+                        let it = make_item(item, &target, true);
+                        let _: () = msg_send![&*palette, addItem: &*it];
+                    }
+                }
+                let holder: Retained<AnyObject> = msg_send![class!(NSMenuItem), new];
+                let _: () = msg_send![&*holder, setSubmenu: &*palette];
+                let _: () = msg_send![&*menu, addItem: &*holder];
+                index = palette_len;
+            }
+        }
+        // Plain items, with checkmarks, for anything not shown in the palette.
+        for entry in &entries[index..] {
+            let it: Retained<AnyObject> = match entry {
+                PopEntry::Item(item) => make_item(item, &target, false),
+                PopEntry::Separator => msg_send![class!(NSMenuItem), separatorItem],
+            };
+            let _: () = msg_send![&*menu, addItem: &*it];
+        }
+
+        *PICKED.lock().unwrap() = None;
+        let at: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+        let _: Bool = msg_send![&*menu, popUpMenuPositioningItem: None::<&AnyObject>, atLocation: at, inView: None::<&AnyObject>];
+        // The target stays alive until tracking has ended.
+        drop(menu);
+        drop(target);
+        PICKED.lock().unwrap().take()
+    }
 }
 
 pub fn is_miniaturized(window: NsWindow) -> bool {

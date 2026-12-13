@@ -2,6 +2,8 @@ mod bubbles;
 mod card;
 mod decor_window;
 mod editor;
+#[cfg(all(test, feature = "snapshot"))]
+mod format_check;
 mod glass;
 #[cfg(all(test, feature = "snapshot"))]
 mod key_events_check;
@@ -213,7 +215,14 @@ impl Root {
         };
         let editor = cx.new(|cx| Editor::new(&start.text, theme, cx));
         window.focus(&editor.focus_handle(cx), cx);
-        cx.subscribe_in(&editor, window, |this, _, event: &EditorEvent, _, cx| {
+        cx.subscribe_in(&editor, window, |this, _, event: &EditorEvent, window, cx| {
+            if let EditorEvent::Format(format) = event {
+                // Only the front document decides what the menu shows.
+                if window.is_window_active() {
+                    install_menus(cx, true, *format);
+                }
+                return;
+            }
             if matches!(event, EditorEvent::Key) {
                 this.edited(cx);
             }
@@ -225,9 +234,25 @@ impl Root {
                     hub.update(cx, |h, cx| h.set_anchors(anchors.clone(), cx));
                     this.scrolled(cx);
                 }
+                EditorEvent::Format(_) => {}
             }
         })
         .detach();
+        // Choices made with a caret only belong to this text, so leaving it drops them.
+        let focus = editor.focus_handle(cx);
+        cx.on_focus_out(&focus, window, |this, _, _, cx| this.editor.update(cx, |e, cx| e.lost_focus(cx))).detach();
+        // When this window comes to the front the Format menu shows its text.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                let format = this.editor.read(cx).format();
+                install_menus(cx, true, format);
+            }
+        })
+        .detach();
+        if window.is_window_active() {
+            let format = editor.read(cx).format();
+            install_menus(cx, true, format);
+        }
         cx.observe_window_bounds(window, |this, _, cx| {
             if let Some(hub) = this.hub.clone() {
                 hub.update(cx, |h, cx| h.apply(cx));
@@ -295,7 +320,8 @@ impl Root {
                 docs.0.retain(|d| d.id != id);
                 !docs.0.is_empty()
             });
-            install_menus(cx, left);
+            let format = if left { front_format(cx) } else { menu::Format::default() };
+            install_menus(cx, left, format);
         })
         .detach();
         let writer = start.store.map(Writer::start);
@@ -969,6 +995,12 @@ fn action_for(command: Command) -> Box<dyn Action> {
         Command::Paste => Box::new(editor::Paste),
         Command::SelectAll => Box::new(editor::SelectAll),
         Command::RevealCodes => Box::new(editor::RevealCodes),
+        Command::Bold => Box::new(editor::Bold),
+        Command::Italic => Box::new(editor::Italic),
+        Command::Heading(1) => Box::new(editor::Heading1),
+        Command::Heading(2) => Box::new(editor::Heading2),
+        Command::Heading(_) => Box::new(editor::Heading3),
+        Command::BodyText => Box::new(editor::BodyText),
     }
 }
 
@@ -998,7 +1030,7 @@ fn to_gpui(menu: &menu::Menu) -> gpui::Menu {
                 name: label(i.label).into(),
                 action: action_for(i.command),
                 os_action: None,
-                checked: false,
+                checked: i.checked,
                 disabled: !i.enabled,
             },
         })
@@ -1006,13 +1038,75 @@ fn to_gpui(menu: &menu::Menu) -> gpui::Menu {
     gpui::Menu { name: label(menu.label).into(), items, disabled: !menu.enabled }
 }
 
-fn install_menus(cx: &mut App, document_open: bool) {
-    let menus = menu::menus(menu::State { document_open });
-    cx.set_menus(menus.iter().map(to_gpui).collect::<Vec<_>>());
+/// The menu bar as last installed, so it is only rebuilt when it would change.
+struct ShownMenu(menu::State);
+impl gpui::Global for ShownMenu {}
+
+fn install_menus(cx: &mut App, document_open: bool, format: menu::Format) {
+    let state = menu::State { document_open, format };
+    if cx.try_global::<ShownMenu>().is_some_and(|shown| shown.0 == state) {
+        return;
+    }
+    cx.set_global(ShownMenu(state));
+    // This can run inside a menu item's own action, while AppKit still uses the
+    // old menu. Replacing it waits for a later turn, and uses the latest state.
+    cx.spawn(async move |cx| {
+        cx.update(|cx| {
+            let latest = cx.try_global::<ShownMenu>().map_or(state, |shown| shown.0);
+            let menus = menu::menus(latest);
+            cx.set_menus(menus.iter().map(to_gpui).collect::<Vec<_>>());
+        });
+    })
+    .detach();
+}
+
+/// Shows the right-click menu for a window, after the current update is over,
+/// then runs the chosen command on that window with the same actions as the menu bar.
+fn show_context_menu(window: gpui::AnyWindowHandle, context: menu::ContextState, cx: &mut App) {
+    let mut commands = Vec::new();
+    let mut entries = Vec::new();
+    for entry in menu::context_menu(context) {
+        match entry {
+            Entry::Item(i) => {
+                let symbol = match i.command {
+                    Command::Bold => Some("bold"),
+                    Command::Italic => Some("italic"),
+                    _ => None,
+                };
+                entries.push(platform::PopEntry::Item(platform::PopItem {
+                    title: label(i.label),
+                    tag: commands.len() as isize,
+                    enabled: i.enabled,
+                    checked: i.checked,
+                    symbol,
+                }));
+                commands.push(i.command);
+            }
+            _ => entries.push(platform::PopEntry::Separator),
+        }
+    }
+    cx.spawn(async move |cx| {
+        // No App borrow is held here, so the menu's own event loop is safe.
+        let Some(tag) = platform::pop_up(&entries) else { return };
+        let Some(command) = usize::try_from(tag).ok().and_then(|i| commands.get(i).copied()) else { return };
+        cx.update(|cx| {
+            // A window closed during tracking just fails to update.
+            window.update(cx, |_, window, cx| window.dispatch_action(action_for(command), cx)).ok();
+        });
+    })
+    .detach();
+}
+
+/// What the Format menu should show for the front document, when it can be read.
+fn front_format(cx: &App) -> menu::Format {
+    message_window(cx)
+        .and_then(|w| w.downcast::<Root>())
+        .and_then(|w| w.read(cx).ok().map(|root| root.editor.read(cx).format()))
+        .unwrap_or_default()
 }
 
 fn bind_menu_shortcuts(cx: &mut App) {
-    let menus = menu::menus(menu::State { document_open: true });
+    let menus = menu::menus(menu::State::with_document(true));
     let bindings: Vec<KeyBinding> = menus
         .iter()
         .flat_map(menu::items)
@@ -1134,7 +1228,8 @@ fn open_document(cx: &mut App, wanted: Wanted) {
     }
     let opening = cx.try_global::<Opening>().map_or(0, |o| o.0);
     cx.set_global(Opening(opening + 1));
-    install_menus(cx, true);
+    let format = front_format(cx);
+    install_menus(cx, true, format);
     let bounds = Bounds::centered(None, size(px(760.), px(620.)), cx);
     let window = cx.open_window(
         WindowOptions {
