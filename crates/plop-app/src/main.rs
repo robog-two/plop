@@ -2,6 +2,7 @@ mod bubbles;
 mod card;
 mod decor_window;
 mod editor;
+mod exporting;
 #[cfg(all(test, feature = "snapshot"))]
 mod format_check;
 mod glass;
@@ -25,6 +26,7 @@ use gpui::{
     PathPromptOptions, WindowHandle, WindowOptions,
 };
 use gpui_platform::application;
+use plop_app::export::file::Kind;
 use plop_app::links::file_name;
 use plop_app::menu::{self, Command, Entry};
 use plop_app::paths::sources_folder;
@@ -39,7 +41,7 @@ use plop_store::{Store, StoreError};
 use plop_app::strings::{t, tf};
 use theme::Theme;
 
-actions!(plop, [Quit, Close, Minimize, Zoom, Save, Open, Export, Sources, Undo, Redo]);
+actions!(plop, [Quit, Close, Minimize, Zoom, Save, Open, ExportMarkdown, ExportPdf, Sources, Undo, Redo]);
 
 pub struct Root {
     id: gpui::EntityId,
@@ -966,6 +968,8 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &Sources, _, cx| this.open_sources(cx)))
             .on_action(cx.listener(|this, _: &Save, _, cx| this.save(cx)))
             .on_action(cx.listener(|this, _: &Open, _, cx| this.open(cx)))
+            .on_action(cx.listener(|this, _: &ExportMarkdown, _, cx| this.export(Kind::Markdown, cx)))
+            .on_action(cx.listener(|this, _: &ExportPdf, _, cx| this.export(Kind::Pdf, cx)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_sources(paths.paths().to_vec(), cx)))
             // The title bar area. It is empty and keeps the window draggable, and
             // it keeps text clear of the close, minimize and zoom buttons.
@@ -998,7 +1002,8 @@ fn action_for(command: Command) -> Box<dyn Action> {
         Command::Zoom => Box::new(Zoom),
         Command::Save => Box::new(Save),
         Command::Open => Box::new(Open),
-        Command::Export => Box::new(Export),
+        Command::ExportMarkdown => Box::new(ExportMarkdown),
+        Command::ExportPdf => Box::new(ExportPdf),
         Command::Sources => Box::new(Sources),
         Command::Undo => Box::new(Undo),
         Command::Redo => Box::new(Redo),

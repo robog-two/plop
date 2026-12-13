@@ -2,6 +2,7 @@
 //! touches the document, its package or its save state: every function takes
 //! the raw text and returns or writes something new.
 
+pub mod file;
 pub mod markdown;
 pub mod pdf;
 
