@@ -135,6 +135,10 @@ impl Indexer {
         let (ptx, prx) = channel();
         // Files that failed as unsupported may be readable now.
         let _ = db::requeue_unsupported(&conn, &|ext| importer_for(ext).is_some());
+        // So may PDFs with no text, now that pictured pages are read.
+        if importer_for("pdf").is_some() {
+            let _ = db::requeue_scans_once(&conn);
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let readings = Readings::default();
         let mut w = Worker {
@@ -1159,6 +1163,38 @@ mod tests {
             .unwrap();
         assert!(stored > 0);
         assert!(db::saved_pages(&conn, &hash).unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_scan_that_failed_before_is_read_on_opening_and_an_empty_one_only_once() {
+        use crate::testpdf::{pdf, Page};
+        let dir = temp("scan-retry");
+        // A document from before scans could be read.
+        {
+            let conn = db::open(&dir.join("package/plop.db")).unwrap();
+            std::fs::copy(scan_input(&dir, "scan.pdf", 1), dir.join("package/sources/scan.pdf")).unwrap();
+            std::fs::write(dir.join("package/sources/blank.pdf"), pdf(&[Page::scan(&[])])).unwrap();
+            for name in ["scan", "blank"] {
+                let path = format!("sources/{name}.pdf");
+                let hash = hash_file(&dir.join("package").join(&path)).unwrap();
+                let new = NewSource { kind: "pdf", title: name, origin_url: None, path: &path, content_hash: &hash, size: None, mtime: None };
+                let id = db::add_source(&conn, &new).unwrap().unwrap();
+                db::set_failed(&conn, id, &ErrorKind::NoText).unwrap();
+            }
+        }
+        let pool = Arc::new(Pool::new(1, resources::MEMORY_BUDGET));
+        let statuses = || sources(&dir).iter().map(|s| s.status).collect::<Vec<_>>();
+        let (ix, rx) = start(&dir, &pool);
+        read_scan(&rx);
+        // The blank one is read too, and fails again.
+        until(&rx, |p| matches!(p, Progress::Idle));
+        assert_eq!(statuses(), [db::Status::Ready, db::Status::Failed]);
+        drop(ix);
+        let (ix, rx) = start(&dir, &pool);
+        ix.wait_idle();
+        assert_eq!(statuses(), [db::Status::Ready, db::Status::Failed]);
+        assert!(!rx.try_iter().any(|p| matches!(p, Progress::Scanning { .. } | Progress::Failed { .. })));
     }
 
     #[test]

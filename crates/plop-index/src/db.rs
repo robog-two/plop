@@ -274,6 +274,28 @@ pub fn requeue_unsupported(conn: &Connection, readable: &dyn Fn(&str) -> bool) -
     Ok(n)
 }
 
+/// Set once PDFs that had no text before scans could be read have been queued.
+const SCANS_RETRIED: &str = "scans_retried";
+
+/// Queues again every PDF that failed with no text, the first time this is
+/// called on a document, since it may be a scan. Those with truly nothing to
+/// read fail again and are then left alone. Returns how many.
+pub fn requeue_scans_once(conn: &Connection) -> Result<usize> {
+    let done = conn.query_row("SELECT 1 FROM index_meta WHERE key = ?1", [SCANS_RETRIED], |_| Ok(())).optional()?;
+    if done.is_some() {
+        return Ok(0);
+    }
+    let tx = conn.unchecked_transaction()?;
+    let n = tx.execute(
+        "UPDATE source SET status = 'queued', error = NULL
+         WHERE status = 'failed' AND error = ?1 AND lower(path) LIKE '%.pdf'",
+        [ErrorKind::NoText.code()],
+    )?;
+    tx.execute("INSERT OR IGNORE INTO index_meta (key, value) VALUES (?1, '1')", [SCANS_RETRIED])?;
+    tx.commit()?;
+    Ok(n)
+}
+
 pub fn get_source(conn: &Connection, source_id: i64) -> Result<Option<Source>> {
     Ok(conn.query_row(&format!("SELECT {SOURCE_COLS} FROM source WHERE id = ?1"), [source_id], row_to_source).optional()?)
 }
@@ -519,6 +541,28 @@ mod tests {
         save_page(&conn, "h3", 0, "one").unwrap();
         remove_source(&mut conn, id).unwrap();
         assert_eq!(kept(&conn, "h3"), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pdfs_with_no_text_are_queued_again_just_once() {
+        let (dir, conn) = temp_db("retry");
+        let add = |path: &str, error: ErrorKind| {
+            let new = NewSource { kind: "x", title: path, origin_url: None, path, content_hash: path, size: None, mtime: None };
+            let id = add_source(&conn, &new).unwrap().unwrap();
+            set_failed(&conn, id, &error).unwrap();
+            id
+        };
+        let scan = add("sources/Scan.PDF", ErrorKind::NoText);
+        let text = add("sources/empty.txt", ErrorKind::NoText);
+        let locked = add("sources/locked.pdf", ErrorKind::Locked);
+        assert_eq!(requeue_scans_once(&conn).unwrap(), 1);
+        let status = |id| get_source(&conn, id).unwrap().unwrap().status;
+        assert_eq!([status(scan), status(text), status(locked)], [Status::Queued, Status::Failed, Status::Failed]);
+        // It had nothing after all.
+        set_failed(&conn, scan, &ErrorKind::NoText).unwrap();
+        assert_eq!(requeue_scans_once(&conn).unwrap(), 0);
+        assert_eq!(status(scan), Status::Failed);
         let _ = std::fs::remove_dir_all(dir);
     }
 
