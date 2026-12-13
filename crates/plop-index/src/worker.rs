@@ -1,17 +1,23 @@
-//! The background indexer. One thread copies dropped files into the package,
-//! extracts and splits them, and embeds the passages in random order, a few
-//! at a time, so every source fills in evenly and can be searched at once.
+//! The background indexer. One thread per document copies dropped files into
+//! the package, stores what is extracted from them, and embeds the passages in
+//! random order, a few at a time, so every source fills in evenly and can be
+//! searched at once. Extraction and splitting run on the threads of `pool`, so
+//! a slow source holds up nothing else. Only the document's own thread writes
+//! to its database.
 
 use crate::db::{self, ErrorKind, NewParagraph, NewSource, Source};
 use crate::import::importer_for;
+use crate::pool::{JobId, Permit, Pool};
 use crate::watch::{self, Action, Entry, FolderWatch, Known, Record};
 use crate::{copy_hashing, hash_file, resources, split, IndexError, Result};
 use plop_embed::Embedder;
 use rusqlite::Connection;
+use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -52,22 +58,52 @@ enum Msg {
     Scan,
     WaitIdle(Sender<()>),
     Stop,
+    /// An extraction ended.
+    Read { source_id: i64, outcome: Outcome, permit: Permit },
 }
 
-/// The extraction under way, so the watcher can cancel it when its file goes.
-struct Current {
+/// What an extraction found.
+enum Outcome {
+    Text { title: String, paragraphs: Vec<NewParagraph> },
+    Failed(ErrorKind),
+    /// It was cancelled.
+    Stopped,
+}
+
+/// A source waiting for extraction or being extracted, as it was when asked for.
+struct Reading {
+    source_id: i64,
+    job: JobId,
+    /// As stored in the database.
+    path: String,
+    hash: String,
     abs: PathBuf,
     size: i64,
     mtime: i64,
     cancel: Arc<AtomicBool>,
 }
 
-type CurrentSlot = Arc<Mutex<Option<Current>>>;
+/// Shared so the watcher can cancel an extraction when its file goes.
+#[derive(Clone, Default)]
+struct Readings(Arc<Mutex<Vec<Reading>>>);
+
+impl Readings {
+    // Nothing panics while holding the lock, so a poisoned one is still sound.
+    fn lock(&self) -> MutexGuard<'_, Vec<Reading>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cancel_all(&self) {
+        for r in self.lock().iter() {
+            r.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
 
 pub struct Indexer {
     tx: Sender<Msg>,
     stop: Arc<AtomicBool>,
-    current: CurrentSlot,
+    readings: Readings,
     handle: Option<JoinHandle<()>>,
     watch: Option<FolderWatch>,
     wake: Option<Sender<()>>,
@@ -79,6 +115,10 @@ impl Indexer {
     /// unfinished work and returns the receiver for progress. Sources are
     /// kept in `sources/` next to the db. Drop the receiver if not needed.
     pub fn start(db_path: &Path, embedder: Arc<dyn Embedder>) -> Result<(Indexer, Receiver<Progress>)> {
+        Self::start_with_pool(db_path, embedder, Pool::shared())
+    }
+
+    fn start_with_pool(db_path: &Path, embedder: Arc<dyn Embedder>, pool: Arc<Pool>) -> Result<(Indexer, Receiver<Progress>)> {
         let conn = db::open(db_path)?;
         let package = db_path.parent().map(Path::to_path_buf).unwrap_or_default();
         let (tx, rx) = channel();
@@ -86,7 +126,7 @@ impl Indexer {
         // Files that failed as unsupported may be readable now.
         let _ = db::requeue_unsupported(&conn, &|ext| importer_for(ext).is_some());
         let stop = Arc::new(AtomicBool::new(false));
-        let current: CurrentSlot = Arc::new(Mutex::new(None));
+        let readings = Readings::default();
         let mut w = Worker {
             stop: stop.clone(),
             conn,
@@ -95,13 +135,15 @@ impl Indexer {
             progress: ptx,
             rng: seed(db_path),
             rx,
+            tx: tx.clone(),
+            pool,
             idle_waiters: Vec::new(),
             announced_idle: true,
-            current: current.clone(),
+            readings: readings.clone(),
             earlier: Vec::new(),
             extras: Vec::new(),
             rescan_at: None,
-            hold_until: None,
+            hold: HashMap::new(),
         };
         // Compare the folder with the database as soon as the thread starts.
         let _ = tx.send(Msg::Scan);
@@ -113,16 +155,16 @@ impl Indexer {
         let (wake, wake_rx) = channel();
         let watch = FolderWatch::start(&package, wake.clone()).ok();
         let watch_handle = {
-            let (tx, stop, current) = (tx.clone(), stop.clone(), current.clone());
+            let (tx, stop, readings) = (tx.clone(), stop.clone(), readings.clone());
             std::thread::Builder::new().name("plop-watch".into()).spawn(move || {
                 resources::lower_thread_priority();
-                watch_loop(wake_rx, tx, stop, current)
+                watch_loop(wake_rx, tx, stop, readings)
             })?
         };
-        Ok((Indexer { tx, stop, current, handle: Some(handle), watch, wake: Some(wake), watch_handle: Some(watch_handle) }, prx))
+        Ok((Indexer { tx, stop, readings, handle: Some(handle), watch, wake: Some(wake), watch_handle: Some(watch_handle) }, prx))
     }
 
-    /// Queues a file. The copy, extraction and embedding happen on the thread.
+    /// Queues a file. The copy, extraction and embedding happen in the background.
     pub fn add_file(&self, path: impl Into<PathBuf>) {
         let _ = self.tx.send(Msg::Add(path.into()));
     }
@@ -135,11 +177,9 @@ impl Indexer {
     /// Tells the indexer to give up what it is doing, without waiting for it.
     /// Dropping it waits.
     pub fn stop(&self) {
-        // Tells a long extraction to give up; the Stop message covers the rest.
+        // Tells long extractions to give up; the Stop message covers the rest.
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(c) = self.current.lock().ok().and_then(|g| g.as_ref().map(|c| c.cancel.clone())) {
-            c.store(true, Ordering::Relaxed);
-        }
+        self.readings.cancel_all();
         let _ = self.tx.send(Msg::Stop);
     }
 
@@ -168,10 +208,10 @@ impl Drop for Indexer {
 }
 
 /// Turns folder events into comparisons: waits for the folder to go quiet,
-/// asks for a comparison, and asks again every `FALLBACK_SCAN`. While a
-/// source is being read it also checks that its file is still there and
-/// unchanged, and cancels the reading if not.
-fn watch_loop(events: Receiver<()>, tx: Sender<Msg>, stop: Arc<AtomicBool>, current: CurrentSlot) {
+/// asks for a comparison, and asks again every `FALLBACK_SCAN`. While sources
+/// are being read it also checks that their files are still there and
+/// unchanged, and cancels a reading if not.
+fn watch_loop(events: Receiver<()>, tx: Sender<Msg>, stop: Arc<AtomicBool>, readings: Readings) {
     use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
     let mut last_scan = Instant::now();
     loop {
@@ -202,18 +242,57 @@ fn watch_loop(events: Receiver<()>, tx: Sender<Msg>, stop: Arc<AtomicBool>, curr
                 return;
             }
         }
-        if let Ok(guard) = current.lock() {
-            if let Some(c) = guard.as_ref() {
-                let gone = match std::fs::metadata(&c.abs) {
-                    Ok(m) => watch::stat_of(&m) != (c.size, c.mtime),
-                    Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-                };
-                if gone {
-                    c.cancel.store(true, Ordering::Relaxed);
-                }
+        let mut cancelled = false;
+        for r in readings.lock().iter() {
+            let gone = match std::fs::metadata(&r.abs) {
+                Ok(m) => watch::stat_of(&m) != (r.size, r.mtime),
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            };
+            if gone && !r.cancel.swap(true, Ordering::Relaxed) {
+                cancelled = true;
             }
         }
+        // A comparison takes back a reading that has not started.
+        if cancelled && tx.send(Msg::Scan).is_err() {
+            return;
+        }
     }
+}
+
+/// Reads one file and splits it into passages. Runs on an extraction thread.
+fn read_source(abs: &Path, ext: &str, file_name: &str, cancel: &AtomicBool) -> Outcome {
+    let cancelled = || cancel.load(Ordering::Relaxed);
+    if cancelled() {
+        return Outcome::Stopped;
+    }
+    let Some(importer) = importer_for(ext) else { return Outcome::Failed(ErrorKind::Unsupported(ext.to_string())) };
+    let bytes = match resources::read_up_to(abs, resources::max_source_bytes(ext)) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Outcome::Failed(ErrorKind::TooLarge),
+        Err(_) => return Outcome::Failed(ErrorKind::Unreadable),
+    };
+    let extracted = match importer.extract_stoppable(&bytes, file_name, cancel) {
+        Ok(e) => e,
+        Err(IndexError::Stopped) => return Outcome::Stopped,
+        Err(IndexError::Protected) => return Outcome::Failed(ErrorKind::Protected),
+        Err(IndexError::Locked) => return Outcome::Failed(ErrorKind::Locked),
+        Err(IndexError::Unsupported(_)) => return Outcome::Failed(ErrorKind::Unsupported(ext.to_string())),
+        Err(_) => return Outcome::Failed(ErrorKind::Unreadable),
+    };
+    drop(bytes);
+    let mut paragraphs: Vec<NewParagraph> = Vec::new();
+    for (i, p) in extracted.paragraphs.iter().enumerate() {
+        if i % 256 == 0 && cancelled() {
+            return Outcome::Stopped;
+        }
+        if let Some(piece) = split::piece(&p.text) {
+            paragraphs.push(NewParagraph { text: piece.text, locator: p.locator.clone(), sentences: piece.sentences });
+        }
+    }
+    if paragraphs.is_empty() {
+        return Outcome::Failed(ErrorKind::NoText);
+    }
+    Outcome::Text { title: extracted.title, paragraphs }
 }
 
 fn seed(path: &Path) -> u64 {
@@ -230,9 +309,12 @@ struct Worker {
     progress: Sender<Progress>,
     rng: u64,
     rx: Receiver<Msg>,
+    /// Handed to extraction jobs, to send back what they found.
+    tx: Sender<Msg>,
+    pool: Arc<Pool>,
     idle_waiters: Vec<Sender<()>>,
     announced_idle: bool,
-    current: CurrentSlot,
+    readings: Readings,
     /// The listing at the last comparison, to see whether files are still changing.
     earlier: Vec<Entry>,
     /// Files in the folder that need no record, each with its content hash:
@@ -240,8 +322,8 @@ struct Worker {
     extras: Vec<(Known, String)>,
     /// Compare again at this time, because a file was still being copied.
     rescan_at: Option<Instant>,
-    /// Leave queued sources alone until this time.
-    hold_until: Option<Instant>,
+    /// Sources whose extraction was cancelled, left alone until this time.
+    hold: HashMap<i64, Instant>,
 }
 
 impl Worker {
@@ -260,6 +342,25 @@ impl Worker {
     }
 
     fn run(&mut self) {
+        self.work();
+        self.wind_down();
+    }
+
+    /// Takes back the extractions that have not started and waits for the
+    /// others, so nothing reads from the package once the indexer is gone.
+    fn wind_down(&mut self) {
+        self.readings.cancel_all();
+        self.readings.lock().retain(|r| !self.pool.withdraw(r.job));
+        while !self.readings.lock().is_empty() {
+            match self.rx.recv() {
+                Ok(Msg::Read { source_id, .. }) => self.readings.lock().retain(|r| r.source_id != source_id),
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn work(&mut self) {
         // After an embedding failure, wait for a new message before retrying.
         let mut embed_blocked = false;
         loop {
@@ -271,7 +372,7 @@ impl Worker {
                 match self.rx.try_recv() {
                     Ok(Msg::Stop) | Err(TryRecvError::Disconnected) => return,
                     Ok(m) => {
-                        if !matches!(m, Msg::WaitIdle(_) | Msg::Scan) {
+                        if matches!(m, Msg::Add(_)) {
                             embed_blocked = false;
                         }
                         self.handle(m);
@@ -281,24 +382,10 @@ impl Worker {
             }
             let now = Instant::now();
             if self.rescan_at.is_some_and(|t| t <= now) {
-                self.scan();
+                self.compare();
             }
-            if self.hold_until.is_some_and(|t| t <= now) {
-                self.hold_until = None;
-            }
-            let queued = match db::queued_sources(&self.conn) {
-                Ok(q) if self.hold_until.is_none() => q,
-                Ok(_) => Vec::new(),
-                Err(e) => {
-                    self.report(Progress::EmbedFailed { detail: e.to_string() });
-                    Vec::new()
-                }
-            };
-            if let Some(src) = queued.into_iter().next() {
-                self.announced_idle = false;
-                self.extract(&src);
-                continue;
-            }
+            self.hold.retain(|_, t| *t > now);
+            self.start_readings();
             if !embed_blocked {
                 match self.embed_batch() {
                     Ok(true) => {
@@ -312,15 +399,18 @@ impl Worker {
                     }
                 }
             }
-            // Nothing to do: tell everyone, then sleep until a message comes.
-            if !self.announced_idle && !embed_blocked {
-                self.report(Progress::Idle);
+            // Nothing to do until an extraction ends or a message comes. With
+            // none under way, tell everyone first.
+            if self.readings.lock().is_empty() {
+                if !self.announced_idle && !embed_blocked {
+                    self.report(Progress::Idle);
+                }
+                self.announced_idle = true;
+                for w in self.idle_waiters.drain(..) {
+                    let _ = w.send(());
+                }
             }
-            self.announced_idle = true;
-            for w in self.idle_waiters.drain(..) {
-                let _ = w.send(());
-            }
-            let wake = [self.rescan_at, self.hold_until].into_iter().flatten().min();
+            let wake = self.rescan_at.into_iter().chain(self.hold.values().copied()).min();
             let msg = match wake {
                 Some(t) => match self.rx.recv_timeout(t.saturating_duration_since(Instant::now())) {
                     Ok(m) => Some(m),
@@ -335,7 +425,7 @@ impl Worker {
             match msg {
                 Some(Msg::Stop) => return,
                 Some(m) => {
-                    if !matches!(m, Msg::WaitIdle(_) | Msg::Scan) {
+                    if matches!(m, Msg::Add(_)) {
                         embed_blocked = false;
                     }
                     self.handle(m);
@@ -351,9 +441,14 @@ impl Worker {
                 self.announced_idle = false;
                 self.add(&path)
             }
-            Msg::Scan => self.scan(),
+            Msg::Scan => self.compare(),
             Msg::WaitIdle(tx) => self.idle_waiters.push(tx),
             Msg::Stop => {}
+            Msg::Read { source_id, outcome, permit } => {
+                self.finish_reading(source_id, outcome);
+                // The memory counts until the text is stored.
+                drop(permit);
+            }
         }
     }
 
@@ -434,71 +529,130 @@ impl Worker {
         }
     }
 
-    fn extract(&mut self, src: &Source) {
-        let ext = Path::new(&src.path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let file_name = Path::new(&src.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let Some(importer) = importer_for(&ext) else {
-            return self.fail_source(src.id, &src.title, ErrorKind::Unsupported(ext));
+    /// Asks for queued sources to be extracted, oldest first, up to as many as
+    /// the pool runs at once, so that documents take turns.
+    fn start_readings(&mut self) {
+        let queued = match db::queued_sources(&self.conn) {
+            Ok(q) => q,
+            Err(e) => return self.report(Progress::EmbedFailed { detail: e.to_string() }),
         };
-        let abs = self.package.join(&src.path);
-        let bytes = match resources::read_up_to(&abs, resources::max_source_bytes(&ext)) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => return self.fail_source(src.id, &src.title, ErrorKind::TooLarge),
-            Err(_) => return self.fail_source(src.id, &src.title, ErrorKind::Unreadable),
-        };
-        // Tell the watcher what is being read, so it can cancel if the file goes.
-        let cancel = Arc::new(AtomicBool::new(self.stop.load(Ordering::Relaxed)));
-        let (size, mtime) = std::fs::metadata(&abs).map(|m| watch::stat_of(&m)).unwrap_or((src.size.unwrap_or(0), src.mtime.unwrap_or(0)));
-        if let Ok(mut g) = self.current.lock() {
-            *g = Some(Current { abs, size, mtime, cancel: cancel.clone() });
-        }
-        let result = importer.extract_stoppable(&bytes, &file_name, &cancel);
-        if let Ok(mut g) = self.current.lock() {
-            *g = None;
-        }
-        let extracted = match result {
-            Ok(e) => e,
-            // Quitting or file gone: leave the source queued. A comparison follows.
-            Err(IndexError::Stopped) => return self.cancelled(),
-            Err(IndexError::Protected) => return self.fail_source(src.id, &src.title, ErrorKind::Protected),
-            Err(IndexError::Locked) => return self.fail_source(src.id, &src.title, ErrorKind::Locked),
-            Err(IndexError::Unsupported(_)) => return self.fail_source(src.id, &src.title, ErrorKind::Unsupported(ext)),
-            Err(_) => return self.fail_source(src.id, &src.title, ErrorKind::Unreadable),
-        };
-        let mut paragraphs: Vec<NewParagraph> = Vec::new();
-        for (i, p) in extracted.paragraphs.iter().enumerate() {
-            if i % 256 == 0 && (self.stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed)) {
-                return self.cancelled();
+        for src in queued {
+            {
+                let readings = self.readings.lock();
+                if readings.len() >= self.pool.slots() {
+                    return;
+                }
+                if readings.iter().any(|r| r.source_id == src.id) {
+                    continue;
+                }
             }
-            if let Some(piece) = split::piece(&p.text) {
-                paragraphs.push(NewParagraph { text: piece.text, locator: p.locator.clone(), sentences: piece.sentences });
+            if !self.hold.contains_key(&src.id) {
+                self.announced_idle = false;
+                self.start_reading(src);
             }
-        }
-        if paragraphs.is_empty() {
-            return self.fail_source(src.id, &src.title, ErrorKind::NoText);
-        }
-        let count: usize = paragraphs.iter().map(|p| 1 + p.sentences.len()).sum();
-        let mut rng = self.rng;
-        let mut next = || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            (rng >> 1) as i64
-        };
-        let res = db::store_passages(&mut self.conn, src.id, &extracted.title, &paragraphs, &mut next);
-        self.rng = rng;
-        match res {
-            Ok(()) => self.report(Progress::Extracted { source_id: src.id, passages: count }),
-            Err(_) => self.fail_source(src.id, &src.title, ErrorKind::Unreadable),
         }
     }
 
-    /// An extraction was cancelled. When not quitting, compare the folder at
-    /// once and leave the source alone for a moment.
-    fn cancelled(&mut self) {
-        if !self.stop.load(Ordering::Relaxed) {
-            self.hold_until = Some(Instant::now() + RETRY_AFTER_CANCEL);
-            self.rescan_at = Some(Instant::now());
+    fn start_reading(&mut self, src: Source) {
+        let ext = Path::new(&src.path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let file_name = Path::new(&src.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if importer_for(&ext).is_none() {
+            return self.fail_source(src.id, &src.title, ErrorKind::Unsupported(ext));
+        }
+        let abs = self.package.join(&src.path);
+        let Ok((size, mtime)) = std::fs::metadata(&abs).map(|m| watch::stat_of(&m)) else {
+            return self.fail_source(src.id, &src.title, ErrorKind::Unreadable);
+        };
+        if size as u64 > resources::max_source_bytes(&ext) {
+            return self.fail_source(src.id, &src.title, ErrorKind::TooLarge);
+        }
+        let cancel = Arc::new(AtomicBool::new(self.stop.load(Ordering::Relaxed)));
+        let job = {
+            let (tx, abs, cancel, source_id) = (self.tx.clone(), abs.clone(), cancel.clone(), src.id);
+            self.pool.submit(resources::extraction_cost(size as u64), move |permit| {
+                // The document must hear back even if an importer panics.
+                let outcome = catch_unwind(AssertUnwindSafe(|| read_source(&abs, &ext, &file_name, &cancel)))
+                    .unwrap_or(Outcome::Failed(ErrorKind::Unreadable));
+                let _ = tx.send(Msg::Read { source_id, outcome, permit });
+            })
+        };
+        self.readings.lock().push(Reading { source_id: src.id, job, path: src.path, hash: src.content_hash, abs, size, mtime, cancel });
+    }
+
+    /// Stores what an extraction found, unless the source or its file changed
+    /// while it was being read.
+    fn finish_reading(&mut self, source_id: i64, outcome: Outcome) {
+        let reading = {
+            let mut readings = self.readings.lock();
+            let Some(at) = readings.iter().position(|r| r.source_id == source_id) else { return };
+            readings.remove(at)
+        };
+        self.announced_idle = false;
+        if self.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        // Removed, renamed or edited: the comparison that saw it reported that,
+        // and a source still queued is asked for again.
+        let Some(src) = self.still_wanted(&reading) else { return };
+        let changed = std::fs::metadata(&reading.abs).map(|m| watch::stat_of(&m)).ok() != Some((reading.size, reading.mtime));
+        if changed || reading.cancel.load(Ordering::Relaxed) {
+            return self.try_later(source_id);
+        }
+        match outcome {
+            Outcome::Stopped => self.try_later(source_id),
+            Outcome::Failed(error) => self.fail_source(source_id, &src.title, error),
+            Outcome::Text { title, paragraphs } => {
+                let count: usize = paragraphs.iter().map(|p| 1 + p.sentences.len()).sum();
+                let mut rng = self.rng;
+                let mut next = || {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    (rng >> 1) as i64
+                };
+                let res = db::store_passages(&mut self.conn, source_id, &title, &paragraphs, &mut next);
+                self.rng = rng;
+                match res {
+                    Ok(()) => self.report(Progress::Extracted { source_id, passages: count }),
+                    Err(_) => self.fail_source(source_id, &src.title, ErrorKind::Unreadable),
+                }
+            }
+        }
+    }
+
+    /// The source a reading is for, when it is still queued with the same file.
+    fn still_wanted(&self, reading: &Reading) -> Option<Source> {
+        let src = db::get_source(&self.conn, reading.source_id).ok().flatten()?;
+        (src.status == db::Status::Queued && src.content_hash == reading.hash && src.path == reading.path).then_some(src)
+    }
+
+    /// An extraction was cancelled. Compare the folder at once and leave the
+    /// source alone for a moment.
+    fn try_later(&mut self, source_id: i64) {
+        self.hold.insert(source_id, Instant::now() + RETRY_AFTER_CANCEL);
+        self.rescan_at = Some(Instant::now());
+    }
+
+    /// Compares the folder, then cancels the readings the result has overtaken.
+    fn compare(&mut self) {
+        self.scan();
+        let mut held = Vec::new();
+        self.readings.lock().retain(|r| {
+            let wanted = self.still_wanted(r).is_some();
+            if !wanted {
+                r.cancel.store(true, Ordering::Relaxed);
+            }
+            // One that has started is left to notice and report back.
+            if r.cancel.load(Ordering::Relaxed) && self.pool.withdraw(r.job) {
+                if wanted {
+                    held.push(r.source_id);
+                }
+                return false;
+            }
+            true
+        });
+        for id in held {
+            self.try_later(id);
         }
     }
 
@@ -648,5 +802,161 @@ impl Worker {
         self.report(Progress::Embedded { remaining });
         let _ = self.next_random();
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plop_embed::FakeEmbedder;
+
+    const SOON: Duration = Duration::from_secs(10);
+    const A: &str = "Coffee improves alertness in tired adults. The caffeine in coffee blocks adenosine receptors.";
+    const B: &str = "Granite quarries in Vermont supply stone for buildings and monuments across the country.";
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("plop-worker-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("package/sources")).unwrap();
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        dir
+    }
+
+    fn input(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let p = dir.join("in").join(name);
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    fn start(dir: &Path, pool: &Arc<Pool>) -> (Indexer, Receiver<Progress>) {
+        Indexer::start_with_pool(&dir.join("package/plop.db"), Arc::new(FakeEmbedder::new()), pool.clone()).unwrap()
+    }
+
+    fn sources(dir: &Path) -> Vec<Source> {
+        db::list_sources(&db::open(&dir.join("package/plop.db")).unwrap()).unwrap()
+    }
+
+    /// Fills one slot, as a slow source would, until the sender is dropped.
+    fn occupy(pool: &Pool) -> Sender<()> {
+        let (release, wait) = channel::<()>();
+        let (started, has_started) = channel();
+        pool.submit(1, move |_permit| {
+            started.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        has_started.recv_timeout(SOON).unwrap();
+        release
+    }
+
+    fn until(rx: &Receiver<Progress>, wanted: impl Fn(&Progress) -> bool) -> Vec<Progress> {
+        let mut seen = Vec::new();
+        loop {
+            let p = rx.recv_timeout(SOON).unwrap_or_else(|_| panic!("not reported, only {seen:?}"));
+            let done = wanted(&p);
+            seen.push(p);
+            if done {
+                return seen;
+            }
+        }
+    }
+
+    #[test]
+    fn while_extraction_waits_drops_are_taken_and_embedding_goes_on() {
+        let dir = temp("busy");
+        let pool = Arc::new(Pool::new(1, resources::MEMORY_BUDGET));
+        // A source extracted earlier whose passages still have no vectors.
+        {
+            let mut conn = db::open(&dir.join("package/plop.db")).unwrap();
+            let new = NewSource { kind: "txt", title: "old", origin_url: None, path: "sources/old.txt", content_hash: "old", size: None, mtime: None };
+            std::fs::write(dir.join("package/sources/old.txt"), B).unwrap();
+            let id = db::add_source(&conn, &new).unwrap().unwrap();
+            let paragraphs = [NewParagraph { text: B.into(), locator: String::new(), sentences: vec![] }];
+            db::store_passages(&mut conn, id, "old", &paragraphs, &mut || 1).unwrap();
+        }
+        let slow = occupy(&pool);
+        let (ix, rx) = start(&dir, &pool);
+        ix.add_file(input(&dir, "a.txt", A));
+        let seen = until(&rx, |p| matches!(p, Progress::Queued { .. }));
+        if !seen.iter().any(|p| matches!(p, Progress::Embedded { .. })) {
+            until(&rx, |p| matches!(p, Progress::Embedded { .. }));
+        }
+        // Not idle while a source waits.
+        let (done, waited) = channel();
+        ix.tx.send(Msg::WaitIdle(done)).unwrap();
+        assert!(waited.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(slow);
+        waited.recv_timeout(SOON).unwrap();
+        until(&rx, |p| matches!(p, Progress::Idle));
+        assert!(sources(&dir).iter().all(|s| s.status == db::Status::Ready));
+    }
+
+    #[test]
+    fn many_files_are_all_extracted() {
+        let dir = temp("many");
+        let pool = Arc::new(Pool::new(3, resources::MEMORY_BUDGET));
+        let (ix, rx) = start(&dir, &pool);
+        for i in 0..12 {
+            ix.add_file(input(&dir, &format!("{i}.txt"), &format!("File number {i} says something useful about subject{i} here.")));
+        }
+        ix.wait_idle();
+        assert_eq!(rx.try_iter().filter(|p| matches!(p, Progress::Extracted { .. })).count(), 12);
+        assert!(sources(&dir).iter().all(|s| s.status == db::Status::Ready));
+    }
+
+    #[test]
+    fn closing_does_not_wait_for_a_slot() {
+        let dir = temp("close");
+        let pool = Arc::new(Pool::new(1, resources::MEMORY_BUDGET));
+        let slow = occupy(&pool);
+        let (ix, rx) = start(&dir, &pool);
+        ix.add_file(input(&dir, "a.txt", A));
+        until(&rx, |p| matches!(p, Progress::Queued { .. }));
+        // Would hang here if it waited for the other work.
+        drop(ix);
+        assert_eq!(sources(&dir)[0].status, db::Status::Queued);
+        drop(slow);
+        // The work left behind is picked up on the next open.
+        let (ix, _rx) = start(&dir, &pool);
+        ix.wait_idle();
+        assert_eq!(sources(&dir)[0].status, db::Status::Ready);
+    }
+
+    #[test]
+    fn a_file_removed_while_it_waits_is_not_extracted() {
+        let dir = temp("removed");
+        let pool = Arc::new(Pool::new(1, resources::MEMORY_BUDGET));
+        let slow = occupy(&pool);
+        let (ix, rx) = start(&dir, &pool);
+        ix.add_file(input(&dir, "a.txt", A));
+        until(&rx, |p| matches!(p, Progress::Queued { .. }));
+        std::fs::remove_file(dir.join("package/sources/a.txt")).unwrap();
+        ix.rescan();
+        until(&rx, |p| matches!(p, Progress::Removed { .. }));
+        // The slot is still taken, and the document is done all the same.
+        ix.wait_idle();
+        assert!(sources(&dir).is_empty());
+        assert!(!rx.try_iter().any(|p| matches!(p, Progress::Failed { .. })));
+        drop(slow);
+    }
+
+    #[test]
+    fn a_file_renamed_while_it_waits_is_read_under_its_new_name() {
+        let dir = temp("renamed");
+        let pool = Arc::new(Pool::new(1, resources::MEMORY_BUDGET));
+        let slow = occupy(&pool);
+        let (ix, rx) = start(&dir, &pool);
+        ix.add_file(input(&dir, "a.txt", A));
+        until(&rx, |p| matches!(p, Progress::Queued { .. }));
+        let (from, to) = (dir.join("package/sources/a.txt"), dir.join("package/sources/b.txt"));
+        // Old enough to count as fully copied.
+        let file = std::fs::OpenOptions::new().write(true).open(&from).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(30)).unwrap();
+        std::fs::rename(&from, &to).unwrap();
+        ix.rescan();
+        until(&rx, |p| matches!(p, Progress::Removed { .. }));
+        drop(slow);
+        ix.wait_idle();
+        let s = sources(&dir);
+        assert_eq!((s.len(), s[0].path.as_str(), s[0].title.as_str(), s[0].status), (1, "sources/b.txt", "b", db::Status::Ready));
     }
 }

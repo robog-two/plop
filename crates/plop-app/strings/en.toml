@@ -46,6 +46,7 @@ dismiss = "Dismiss"
 
 [source]
 indexing = "Indexing {name}"
+indexing_many = "Indexing {count} files"
 no_text = "No text found in {name}"
 download_failed = "Couldn't download {url}"
 unsupported = "Can't read {extension} files"

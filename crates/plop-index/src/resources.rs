@@ -14,6 +14,29 @@ pub const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
 /// is pictures and fonts. Extraction holds the whole file in memory.
 pub const MAX_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Memory that the extractions under way may need between them, as estimated by
+/// `extraction_cost`. Sized for an 18 GB Mac.
+pub const MEMORY_BUDGET: u64 = 1536 * 1024 * 1024;
+
+/// About how much memory extracting a file of this size takes: the file
+/// itself, the copy and caches an importer keeps, and the text that comes out.
+/// Anything heavier added to extraction, such as reading pictures of pages,
+/// is counted here.
+pub fn extraction_cost(file_bytes: u64) -> u64 {
+    64 * 1024 * 1024 + file_bytes.saturating_mul(3)
+}
+
+/// Extractions that run at once, across all open documents. A third of the
+/// cores the model leaves, 1 to 3. That is 3 on an 11 core Mac, which with the
+/// model's 2 threads leaves 6 cores free.
+pub fn extraction_slots() -> usize {
+    slots_for(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2), model_threads())
+}
+
+fn slots_for(cores: usize, model: usize) -> usize {
+    (cores.saturating_sub(model) / 3).clamp(1, 3)
+}
+
 /// The size limit for a file with this lowercase extension.
 pub fn max_source_bytes(extension: &str) -> u64 {
     match extension {
@@ -48,6 +71,17 @@ mod tests {
         assert_eq!(read_up_to(&path, 4).unwrap(), None);
         std::fs::remove_file(&path).unwrap();
         assert!(read_up_to(&path, 4).is_err());
+    }
+
+    #[test]
+    fn few_extractions_run_at_once() {
+        assert_eq!([(2, 1), (4, 1), (8, 2), (11, 2), (24, 4)].map(|(c, m)| slots_for(c, m)), [1, 1, 2, 3, 3]);
+    }
+
+    #[test]
+    fn usual_books_share_the_budget_and_the_largest_file_does_not() {
+        assert!(extraction_slots() as u64 * extraction_cost(20 * 1024 * 1024) <= MEMORY_BUDGET);
+        assert!(extraction_cost(MAX_SOURCE_BYTES) > MEMORY_BUDGET);
     }
 
     #[test]

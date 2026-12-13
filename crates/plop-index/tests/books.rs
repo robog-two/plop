@@ -99,6 +99,32 @@ fn a_pdf_is_indexed_with_its_page_and_a_pdf_without_text_fails() {
     assert!(events.iter().any(|p| matches!(p, Progress::Failed { error: ErrorKind::NoText, .. })));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn several_pdfs_dropped_together_are_each_read_correctly() {
+    let dir = temp("pdfs");
+    let e = Arc::new(FakeEmbedder::new());
+    let (ix, rx) = Indexer::start(&db_path(&dir), e).unwrap();
+    for i in 0..9 {
+        let file = dir.join(format!("{i}.pdf"));
+        std::fs::write(&file, tiny_pdf(&[&format!("Specimen number {i} was collected from the north shore"), "and pressed flat between two sheets of paper."])).unwrap();
+        ix.add_file(&file);
+    }
+    ix.wait_idle();
+    assert_eq!(rx.try_iter().filter(|p| matches!(p, Progress::Extracted { .. })).count(), 9);
+    let conn = db::open(&db_path(&dir)).unwrap();
+    for i in 0..9 {
+        let found: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM passage p JOIN source s ON s.id = p.source_id WHERE p.kind = 'paragraph' AND s.path = ?1 AND p.text LIKE ?2",
+                [format!("sources/{i}.pdf"), format!("Specimen number {i} %")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 1);
+    }
+}
+
 #[test]
 fn files_that_failed_as_unsupported_are_read_again_on_open_and_when_dropped_again() {
     let dir = temp("retry");

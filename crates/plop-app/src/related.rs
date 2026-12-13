@@ -8,6 +8,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::strings::tf;
 use plop_embed::{EmbedError, Embedder, GraniteEmbedder, Vector, GRANITE_MODEL_ID};
 use plop_index::{Hit, IndexError, Indexer, Progress, Query, Searcher};
 
@@ -139,6 +140,39 @@ pub fn model_dir(exe: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
         candidates.push(cwd.join("models").join(MODEL_FOLDER));
     }
     candidates.into_iter().find(|d| d.join("model_quantized.onnx").is_file() && d.join("tokenizer.json").is_file())
+}
+
+/// The sources being indexed since the indexer was last idle, for the status
+/// line. Several are extracted and embedded at once, in no set order, so one
+/// is named only when it is the only one.
+#[derive(Default)]
+pub struct InProgress(Vec<(i64, String)>);
+
+impl InProgress {
+    pub fn queued(&mut self, source_id: i64, name: String) {
+        self.gone(source_id);
+        self.0.push((source_id, name));
+    }
+
+    /// A source failed or left the document. False when it was not counted.
+    pub fn gone(&mut self, source_id: i64) -> bool {
+        let before = self.0.len();
+        self.0.retain(|(id, _)| *id != source_id);
+        self.0.len() < before
+    }
+
+    /// The indexer has nothing left to do.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn status(&self) -> Option<String> {
+        match self.0.as_slice() {
+            [] => None,
+            [(_, name)] => Some(tf("source.indexing", &[("name", name)])),
+            many => Some(tf("source.indexing_many", &[("count", &many.len().to_string())])),
+        }
+    }
 }
 
 /// One document's indexer and searcher on its plop.db.
@@ -306,6 +340,24 @@ mod tests {
         std::fs::write(models.join("model_quantized.onnx"), b"x").unwrap();
         std::fs::write(models.join("tokenizer.json"), b"x").unwrap();
         assert_eq!(model_dir(Some(&app.join("MacOS/plop-app")), None), Some(models));
+    }
+
+    #[test]
+    fn the_status_names_one_source_and_counts_several() {
+        let mut sources = InProgress::default();
+        assert_eq!(sources.status(), None);
+        sources.queued(1, "a.txt".into());
+        sources.queued(1, "a.txt".into());
+        assert_eq!(sources.status().as_deref(), Some("Indexing a.txt"));
+        sources.queued(2, "b.txt".into());
+        sources.queued(3, "c.txt".into());
+        assert_eq!(sources.status().as_deref(), Some("Indexing 3 files"));
+        assert!(sources.gone(1));
+        assert!(sources.gone(3));
+        assert!(!sources.gone(3));
+        assert_eq!(sources.status().as_deref(), Some("Indexing b.txt"));
+        sources.clear();
+        assert_eq!(sources.status(), None);
     }
 
     #[test]

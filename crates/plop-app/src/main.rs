@@ -79,6 +79,7 @@ pub struct Root {
     refresh_wanted: bool,
     last_refresh: Instant,
     index_status: Option<String>,
+    indexing: related::InProgress,
     index_failures: Vec<String>,
 }
 
@@ -385,6 +386,7 @@ impl Root {
             refresh_wanted: true,
             last_refresh: Instant::now(),
             index_status: None,
+            indexing: Default::default(),
             index_failures: Vec::new(),
         };
         root.register(window.window_handle(), cx);
@@ -449,6 +451,7 @@ impl Root {
             });
         }
         self.index_status = None;
+        self.indexing.clear();
         self.index_failures.clear();
         self.last_search = None;
         self.index.take()
@@ -480,7 +483,13 @@ impl Root {
         match &self.index {
             Some(index) => {
                 index.add_files(&paths);
-                self.index_status = Some(tf("source.indexing", &[("name", &name)]));
+                // Shown until the indexer says what it took.
+                self.index_status = self.indexing.status().or_else(|| {
+                    Some(match paths.len() {
+                        1 => tf("source.indexing", &[("name", &name)]),
+                        n => tf("source.indexing_many", &[("count", &n.to_string())]),
+                    })
+                });
             }
             None if self.moving => self.index_failures.push(tf("source.wait", &[("name", &name)])),
             None => self.index_failures.push(tf("source.no_document", &[("name", &name)])),
@@ -508,17 +517,29 @@ impl Root {
         let reports = self.index.as_ref().map(|i| i.poll()).unwrap_or_default();
         for report in reports {
             match report {
-                Progress::Queued { name, .. } => self.index_status = Some(tf("source.indexing", &[("name", &name)])),
+                Progress::Queued { source_id, name } => {
+                    self.indexing.queued(source_id, name);
+                    self.index_status = self.indexing.status();
+                }
                 Progress::Duplicate { name } => self.fail_source(tf("source.duplicate", &[("name", &name)])),
                 Progress::Extracted { .. } | Progress::Embedded { .. } => self.refresh_wanted = true,
                 // A source left the index: refresh now so its bubbles go.
-                Progress::Removed { .. } => {
+                Progress::Removed { source_id, .. } => {
+                    if self.indexing.gone(source_id) {
+                        self.index_status = self.indexing.status();
+                    }
                     self.refresh_wanted = true;
                     self.last_refresh = Instant::now().checked_sub(Duration::from_secs(2)).unwrap_or_else(Instant::now);
                 }
-                Progress::Failed { name, error, .. } => self.fail_source(failure_text(&error, &name)),
+                Progress::Failed { source_id, name, error } => {
+                    if source_id.is_some_and(|id| self.indexing.gone(id)) {
+                        self.index_status = self.indexing.status();
+                    }
+                    self.fail_source(failure_text(&error, &name));
+                }
                 Progress::EmbedFailed { detail } => self.fail_source(tf("source.embed_failed", &[("detail", &detail)])),
                 Progress::Idle => {
+                    self.indexing.clear();
                     self.index_status = None;
                     self.refresh_wanted = true;
                 }
