@@ -64,8 +64,8 @@ enum Msg {
     Stop,
     /// An extraction ended. `permit` is the memory it holds, if any.
     Read { source_id: i64, outcome: Outcome, permit: Option<Permit> },
-    /// A pictured page was read.
-    Page { source_id: i64, done: usize, total: usize },
+    /// A pictured page was read, of the file with this hash.
+    Page { source_id: i64, hash: String, page: usize, text: String, done: usize, total: usize },
 }
 
 /// What an extraction found.
@@ -317,15 +317,22 @@ fn text_outcome(extracted: Extracted, cancel: &AtomicBool) -> Outcome {
 
 /// One turn of a scan, on the pool's thread for those. True while pages are
 /// left. When none are, or it failed or was cancelled, the document hears.
-fn scan_turn(scan: &mut Option<Box<dyn Scan>>, source_id: i64, abs: &Path, cancel: &AtomicBool, tx: &Sender<Msg>) -> bool {
+fn scan_turn(
+    scan: &mut Option<Box<dyn Scan>>,
+    source_id: i64,
+    hash: &str,
+    abs: &Path,
+    cancel: &AtomicBool,
+    tx: &Sender<Msg>,
+) -> bool {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         if cancel.load(Ordering::Relaxed) {
             return Some(Outcome::Stopped);
         }
         let Some(pages) = scan.as_mut() else { return Some(Outcome::Stopped) };
         let total = pages.total();
-        let turn = pages.turn(abs, resources::SCAN_PAGES_PER_TURN, cancel, &mut |_, _, done| {
-            let _ = tx.send(Msg::Page { source_id, done, total });
+        let turn = pages.turn(abs, resources::SCAN_PAGES_PER_TURN, cancel, &mut |page, text, done| {
+            let _ = tx.send(Msg::Page { source_id, hash: hash.to_string(), page, text: text.to_string(), done, total });
         });
         match turn {
             Ok(false) => None,
@@ -400,13 +407,21 @@ impl Worker {
     fn wind_down(&mut self) {
         self.readings.cancel_all();
         self.readings.lock().retain(|r| !r.scanning && !self.pool.withdraw(r.job));
-        while !self.readings.lock().is_empty() {
-            match self.rx.recv() {
-                Ok(Msg::Read { source_id, .. }) => self.readings.lock().retain(|r| r.source_id != source_id),
-                Ok(_) => {}
-                Err(_) => return,
+        loop {
+            // Once no reading is left to wait for, take what has arrived.
+            let msg = if self.readings.lock().is_empty() { self.rx.try_recv().ok() } else { self.rx.recv().ok() };
+            match msg {
+                Some(Msg::Read { source_id, .. }) => self.readings.lock().retain(|r| r.source_id != source_id),
+                Some(Msg::Page { hash, page, text, .. }) => self.save_page(&hash, page, &text),
+                Some(_) => {}
+                None => return,
             }
         }
+    }
+
+    /// A page that can't be saved is only read again if the scan is interrupted.
+    fn save_page(&self, hash: &str, page: usize, text: &str) {
+        let _ = db::save_page(&self.conn, hash, page, text);
     }
 
     fn work(&mut self) {
@@ -498,7 +513,8 @@ impl Worker {
                 // The memory counts until the text is stored.
                 drop(permit);
             }
-            Msg::Page { source_id, done, total } => {
+            Msg::Page { source_id, hash, page, text, done, total } => {
+                self.save_page(&hash, page, &text);
                 if let Some(name) = self.scan_name(source_id) {
                     self.report(Progress::Scanning { source_id, name, done, total });
                 }
@@ -642,16 +658,20 @@ impl Worker {
     }
 
     /// Queues the reading of a source's pictured pages.
-    fn start_scan(&mut self, mut reading: Reading, scan: Box<dyn Scan>) {
+    fn start_scan(&mut self, mut reading: Reading, mut scan: Box<dyn Scan>) {
         reading.scanning = true;
+        scan.restore(db::saved_pages(&self.conn, &reading.hash).unwrap_or_default());
         let (source_id, done, total) = (reading.source_id, scan.done(), scan.total());
         let (tx, abs, cancel) = (self.tx.clone(), reading.abs.clone(), reading.cancel.clone());
+        let hash = reading.hash.clone();
         let mut scan = Some(scan);
         self.readings.lock().push(reading);
         if let Some(name) = self.scan_name(source_id) {
             self.report(Progress::Scanning { source_id, name, done, total });
         }
-        self.pool.submit_turns(resources::RECOGNITION_MEMORY, move || scan_turn(&mut scan, source_id, &abs, &cancel, &tx));
+        self.pool.submit_turns(resources::RECOGNITION_MEMORY, move || {
+            scan_turn(&mut scan, source_id, &hash, &abs, &cancel, &tx)
+        });
     }
 
     /// Stores what an extraction found, unless the source or its file changed
@@ -1019,11 +1039,14 @@ mod tests {
     fn scan_input(dir: &Path, name: &str, pages: usize) -> PathBuf {
         use crate::testpdf::{pdf, Page};
         // Pages that say the same would be taken for running headers.
-        const PAGES: [&[&str]; 2] = [
-            &["Granite quarries in Vermont supply stone for many", "buildings and monuments across the whole country."],
-            &["Lichen is a partnership of a fungus and an alga that", "lives on bare rock for hundreds of years."],
-        ];
-        let pages: Vec<Page> = (0..pages).map(|i| Page::scan(PAGES[i])).collect();
+        const WORDS: [&str; 11] =
+            ["granite", "lichen", "coffee", "harbour", "violin", "orchard", "glacier", "lantern", "meadow", "copper", "falcon"];
+        let lines: Vec<[String; 2]> = WORDS[..pages]
+            .iter()
+            .map(|w| [format!("The {w} is described on this page in some detail,"), format!("and more about the {w} follows underneath it.")])
+            .collect();
+        let lines: Vec<[&str; 2]> = lines.iter().map(|[a, b]| [a.as_str(), b.as_str()]).collect();
+        let pages: Vec<Page> = lines.iter().map(|l| Page::scan(l)).collect();
         let p = dir.join("in").join(name);
         std::fs::write(&p, pdf(&pages)).unwrap();
         p
@@ -1098,6 +1121,44 @@ mod tests {
         ix.wait_idle();
         assert!(sources(&dir).is_empty());
         assert!(!rx.try_iter().any(|p| matches!(p, Progress::Failed { .. } | Progress::Extracted { .. })));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_interrupted_scan_goes_on_where_it_was() {
+        let dir = temp("scan-resume");
+        let pool = Arc::new(Pool::new(1, resources::MEMORY_BUDGET));
+        let pages = resources::SCAN_PAGES_PER_TURN + 1;
+        let (ix, rx) = start(&dir, &pool);
+        ix.add_file(scan_input(&dir, "scan.pdf", pages));
+        let done = |n: usize| move |p: &Progress| matches!(p, Progress::Scanning { done, .. } if *done >= n);
+        let long = Duration::from_secs(120);
+        while !done(1)(&rx.recv_timeout(long).unwrap()) {}
+        // Takes the scan thread when the first turn ends, so the last page waits.
+        let (release, wait) = channel::<()>();
+        pool.submit_turns(1, move || {
+            let _ = wait.recv();
+            false
+        });
+        while !done(pages - 1)(&rx.recv_timeout(long).unwrap()) {}
+        drop(ix);
+        drop(release);
+        let conn = db::open(&dir.join("package/plop.db")).unwrap();
+        let hash = sources(&dir)[0].content_hash.clone();
+        assert_eq!(db::saved_pages(&conn, &hash).unwrap().len(), pages - 1);
+        // Stands for the first page, to show it is not read a second time.
+        db::save_page(&conn, &hash, 0, "This sentence was saved earlier and stands for the first page.").unwrap();
+
+        let (ix, rx) = start(&dir, &pool);
+        let seen = until(&rx, |p| matches!(p, Progress::Scanning { .. }));
+        assert!(matches!(seen.last(), Some(Progress::Scanning { done, total, .. }) if (*done, *total) == (pages - 1, pages)));
+        assert_eq!(read_scan(&rx), [pages]);
+        ix.wait_idle();
+        let stored: i64 = conn
+            .query_row("SELECT COUNT(*) FROM passage WHERE text LIKE 'This sentence was saved earlier%'", [], |r| r.get(0))
+            .unwrap();
+        assert!(stored > 0);
+        assert!(db::saved_pages(&conn, &hash).unwrap().is_empty());
     }
 
     #[test]

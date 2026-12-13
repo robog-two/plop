@@ -7,6 +7,7 @@
 use crate::{IndexError, Result};
 use plop_embed::{quantize, DIM};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -49,6 +50,12 @@ CREATE TABLE IF NOT EXISTS dismissal (
     query_hash TEXT NOT NULL,
     passage_id INTEGER NOT NULL REFERENCES passage(id) ON DELETE CASCADE,
     PRIMARY KEY (query_hash, passage_id)
+);
+CREATE TABLE IF NOT EXISTS scanned_page (
+    content_hash TEXT NOT NULL,
+    page INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    PRIMARY KEY (content_hash, page)
 );
 ";
 
@@ -272,7 +279,43 @@ pub fn get_source(conn: &Connection, source_id: i64) -> Result<Option<Source>> {
 }
 
 pub fn set_failed(conn: &Connection, source_id: i64, error: &ErrorKind) -> Result<()> {
+    forget_pages(conn, source_id)?;
     conn.execute("UPDATE source SET status = 'failed', error = ?2 WHERE id = ?1", params![source_id, error.code()])?;
+    Ok(())
+}
+
+/// Keeps the text read from one pictured page until its source is finished, so
+/// that an interrupted scan does not start again. Nothing is kept for a file
+/// that no queued source has.
+pub fn save_page(conn: &Connection, content_hash: &str, page: usize, text: &str) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO scanned_page (content_hash, page, text)
+         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM source WHERE content_hash = ?1 AND status = 'queued')",
+        params![content_hash, page as i64, text],
+    )?;
+    Ok(())
+}
+
+/// The pages of this file read before, by number.
+pub fn saved_pages(conn: &Connection, content_hash: &str) -> Result<HashMap<usize, String>> {
+    let mut st = conn.prepare("SELECT page, text FROM scanned_page WHERE content_hash = ?1")?;
+    let rows = st
+        .query_map([content_hash], |r| Ok((r.get::<_, i64>(0)? as usize, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(rows)
+}
+
+fn forget_pages(conn: &Connection, source_id: i64) -> Result<()> {
+    conn.execute(
+        "DELETE FROM scanned_page WHERE content_hash IN (SELECT content_hash FROM source WHERE id = ?1)",
+        [source_id],
+    )?;
+    Ok(())
+}
+
+/// Drops the pages of files no source has any more.
+fn forget_orphan_pages(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM scanned_page WHERE content_hash NOT IN (SELECT content_hash FROM source)", [])?;
     Ok(())
 }
 
@@ -320,6 +363,7 @@ pub fn store_passages(
         }
     }
     tx.execute("UPDATE source SET status = 'ready', error = NULL, title = ?2 WHERE id = ?1", params![source_id, title])?;
+    forget_pages(&tx, source_id)?;
     tx.commit()?;
     Ok(())
 }
@@ -329,6 +373,7 @@ pub fn store_passages(
 pub fn remove_source(conn: &mut Connection, source_id: i64) -> Result<()> {
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM source WHERE id = ?1", [source_id])?;
+    forget_orphan_pages(&tx)?;
     tx.execute("DELETE FROM embedding WHERE text_hash NOT IN (SELECT text_hash FROM passage)", [])?;
     tx.commit()?;
     Ok(())
@@ -363,6 +408,7 @@ pub fn reset_for_reindex(conn: &mut Connection, source_id: i64, hash: &str, size
         "UPDATE source SET content_hash = ?2, size = ?3, mtime = ?4, status = 'queued', error = NULL WHERE id = ?1",
         params![source_id, hash, size, mtime],
     )?;
+    forget_orphan_pages(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -443,6 +489,36 @@ mod tests {
         assert_eq!(v, "2");
         let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(uv, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_pages_are_kept_only_while_their_source_waits() {
+        let (dir, mut conn) = temp_db("pages");
+        let new = |hash| NewSource { kind: "pdf", title: "a", origin_url: None, path: "sources/a.pdf", content_hash: hash, size: None, mtime: None };
+        let kept = |conn: &Connection, hash| saved_pages(conn, hash).unwrap().len();
+        save_page(&conn, "gone", 0, "no source has this").unwrap();
+        assert_eq!(kept(&conn, "gone"), 0);
+
+        let id = add_source(&conn, &new("h1")).unwrap().unwrap();
+        save_page(&conn, "h1", 0, "one").unwrap();
+        save_page(&conn, "h1", 2, "three").unwrap();
+        assert_eq!(saved_pages(&conn, "h1").unwrap()[&2], "three");
+        store_passages(&mut conn, id, "a", &[], &mut || 1).unwrap();
+        assert_eq!(kept(&conn, "h1"), 0);
+
+        // Edited, removed or failed: nothing is left behind.
+        reset_for_reindex(&mut conn, id, "h2", 1, 1).unwrap();
+        save_page(&conn, "h2", 0, "one").unwrap();
+        reset_for_reindex(&mut conn, id, "h3", 1, 1).unwrap();
+        assert_eq!(kept(&conn, "h2"), 0);
+        save_page(&conn, "h3", 0, "one").unwrap();
+        set_failed(&conn, id, &ErrorKind::NoText).unwrap();
+        assert_eq!(kept(&conn, "h3"), 0);
+        requeue(&conn, id).unwrap();
+        save_page(&conn, "h3", 0, "one").unwrap();
+        remove_source(&mut conn, id).unwrap();
+        assert_eq!(kept(&conn, "h3"), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
