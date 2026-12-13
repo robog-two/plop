@@ -1,4 +1,5 @@
-use crate::{normalize, EmbedError, Embedder, Vector, DIM};
+use crate::{normalize, resources, EmbedError, Embedder, Vector, DIM};
+use ort::session::builder::AutoDevicePolicy;
 use ort::session::Session;
 use ort::value::Tensor;
 use std::path::Path;
@@ -13,8 +14,7 @@ const TOKENIZER_FILE: &str = "tokenizer.json";
 
 #[derive(Clone, Debug)]
 pub struct GraniteConfig {
-    /// Threads ONNX Runtime may use. Default is a quarter of the cores, 1 to 4,
-    /// so indexing stays out of the way of typing.
+    /// Threads ONNX Runtime may use. See `resources::model_threads`.
     pub threads: usize,
     /// Texts per model run.
     pub batch_size: usize,
@@ -24,8 +24,7 @@ pub struct GraniteConfig {
 
 impl Default for GraniteConfig {
     fn default() -> Self {
-        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
-        GraniteConfig { threads: (cores / 4).clamp(1, 4), batch_size: 16, max_tokens: 512 }
+        GraniteConfig { threads: resources::model_threads(), batch_size: 16, max_tokens: 512 }
     }
 }
 
@@ -51,6 +50,25 @@ fn rt<E: std::fmt::Display>(e: E) -> EmbedError {
     EmbedError::Runtime(e.to_string())
 }
 
+/// A session on the CPU only. Left to choose, ONNX Runtime adds CoreML on a
+/// Mac, which took about ten times the memory and twice the time for this model.
+fn build_session(model: &Path, threads: usize) -> Result<Session, EmbedError> {
+    Session::builder(environment()?)
+        .map_err(rt)?
+        .with_auto_device(AutoDevicePolicy::PreferCPU)
+        .map_err(rt)?
+        .with_intra_threads(threads)
+        .map_err(rt)?
+        // Idle threads sleep instead of spinning.
+        .with_intra_op_spinning(false)
+        .map_err(rt)?
+        // Batches differ in shape, so remembering each shape's layout only costs memory.
+        .with_memory_pattern(false)
+        .map_err(rt)?
+        .commit_from_file(model)
+        .map_err(rt)
+}
+
 impl GraniteEmbedder {
     /// `model_dir` holds model_quantized.onnx, model_quantized.onnx_data and
     /// tokenizer.json, as put there by scripts/fetch-model.sh.
@@ -70,13 +88,7 @@ impl GraniteEmbedder {
         tokenizer
             .with_truncation(Some(tokenizers::TruncationParams { max_length: config.max_tokens, ..Default::default() }))
             .map_err(|e| EmbedError::Tokenizer(e.to_string()))?;
-        let env = environment()?;
-        let session = Session::builder(env)
-            .map_err(rt)?
-            .with_intra_threads(config.threads)
-            .map_err(rt)?
-            .commit_from_file(&model)
-            .map_err(rt)?;
+        let session = build_session(&model, config.threads)?;
         let wants_token_types = session.inputs().iter().any(|i| i.name() == "token_type_ids");
         let pooled_output = session.outputs().iter().any(|o| o.name() == "sentence_embedding");
         Ok(GraniteEmbedder { session: Mutex::new(session), tokenizer, config, wants_token_types, pooled_output })

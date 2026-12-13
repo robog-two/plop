@@ -7,6 +7,7 @@
 
 mod fake;
 mod granite;
+pub mod resources;
 
 pub use fake::FakeEmbedder;
 pub use granite::{GraniteConfig, GraniteEmbedder, GRANITE_MODEL_ID};
