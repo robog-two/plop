@@ -1,6 +1,8 @@
 //! Limits that keep indexing and importing out of the way of the rest of the
 //! Mac. Heavy background work takes its numbers from here.
 
+use std::ops::Range;
+
 /// Lowers the calling thread to macOS's utility class, for indexing, file
 /// watching and the like: work the user started but is not waiting on. The
 /// lower background class is not used, because macOS keeps it on the
@@ -38,6 +40,41 @@ fn threads_for(cores: usize) -> usize {
     (cores / 4).clamp(1, 4)
 }
 
+/// Most texts in one model run.
+pub const MAX_BATCH_TEXTS: usize = 16;
+/// Most token places in one model run: texts times the longest one, since the
+/// others are padded to it. The model takes about 150 KB for each, so this is
+/// about 350 MB, or 4 texts of the full 512 tokens.
+pub const MAX_BATCH_TOKENS: usize = 2048;
+/// A text is cut to this many characters per token the model reads, before it
+/// is split into tokens. Far more than real text needs, so nothing changes
+/// except for a huge paragraph, such as a file with no blank lines.
+pub const MAX_CHARS_PER_TOKEN: usize = 32;
+
+/// Splits texts, sorted shortest first and given by their token counts, into
+/// model runs of at most `max_texts` and at most `max_tokens` places. A text
+/// larger than that by itself runs alone.
+pub fn batches(lengths: &[usize], max_texts: usize, max_tokens: usize) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, &len) in lengths.iter().enumerate() {
+        let count = i - start + 1;
+        if count > 1 && (count > max_texts || count * len > max_tokens) {
+            out.push(start..i);
+            start = i;
+        }
+    }
+    if start < lengths.len() {
+        out.push(start..lengths.len());
+    }
+    out
+}
+
+/// The first `max_chars` characters of `text`.
+pub fn cut(text: &str, max_chars: usize) -> &str {
+    text.char_indices().nth(max_chars).map_or(text, |(at, _)| &text[..at])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,6 +88,23 @@ mod tests {
         });
         assert!(lowered.join().unwrap());
         assert!(!thread_is_lowered());
+    }
+
+    #[test]
+    fn batches_keep_within_both_limits() {
+        assert!(batches(&[], 16, 100).is_empty());
+        assert_eq!(batches(&[10; 5], 2, 100), vec![0..2, 2..4, 4..5]);
+        // Three of 40 would pad to 120 places.
+        assert_eq!(batches(&[10, 20, 40, 40, 500, 600], 16, 100), vec![0..2, 2..4, 4..5, 5..6]);
+        let lengths = vec![512; 16];
+        assert!(batches(&lengths, MAX_BATCH_TEXTS, MAX_BATCH_TOKENS).iter().all(|r| r.len() == 4));
+    }
+
+    #[test]
+    fn cutting_keeps_whole_characters() {
+        assert_eq!(cut("h\u{e9}llo", 2), "h\u{e9}");
+        assert_eq!(cut("abc", 3), "abc");
+        assert_eq!(cut("", 0), "");
     }
 
     #[test]

@@ -4,7 +4,7 @@ use ort::session::Session;
 use ort::value::Tensor;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use tokenizers::Tokenizer;
+use tokenizers::{Encoding, Tokenizer};
 
 /// The id stored with every vector this model makes.
 pub const GRANITE_MODEL_ID: &str = "granite-embedding-small-english-r2-q8-cls-v1";
@@ -16,15 +16,22 @@ const TOKENIZER_FILE: &str = "tokenizer.json";
 pub struct GraniteConfig {
     /// Threads ONNX Runtime may use. See `resources::model_threads`.
     pub threads: usize,
-    /// Texts per model run.
+    /// Most texts per model run.
     pub batch_size: usize,
+    /// Most token places per model run. See `resources::MAX_BATCH_TOKENS`.
+    pub max_batch_tokens: usize,
     /// Longer texts are cut at this many tokens.
     pub max_tokens: usize,
 }
 
 impl Default for GraniteConfig {
     fn default() -> Self {
-        GraniteConfig { threads: resources::model_threads(), batch_size: 16, max_tokens: 512 }
+        GraniteConfig {
+            threads: resources::model_threads(),
+            batch_size: resources::MAX_BATCH_TEXTS,
+            max_batch_tokens: resources::MAX_BATCH_TOKENS,
+            max_tokens: 512,
+        }
     }
 }
 
@@ -94,11 +101,14 @@ impl GraniteEmbedder {
         Ok(GraniteEmbedder { session: Mutex::new(session), tokenizer, config, wants_token_types, pooled_output })
     }
 
-    fn run_batch(&self, texts: &[&str]) -> Result<Vec<Vector>, EmbedError> {
-        let encodings = self
-            .tokenizer
-            .encode_batch(texts.to_vec(), true)
-            .map_err(|e| EmbedError::Tokenizer(e.to_string()))?;
+    /// One at a time on the calling thread: the tokenizer's batch call would
+    /// use every core.
+    fn encode(&self, text: &str) -> Result<Encoding, EmbedError> {
+        let text = resources::cut(text, self.config.max_tokens.saturating_mul(resources::MAX_CHARS_PER_TOKEN));
+        self.tokenizer.encode(text, true).map_err(|e| EmbedError::Tokenizer(e.to_string()))
+    }
+
+    fn run_batch(&self, encodings: &[&Encoding]) -> Result<Vec<Vector>, EmbedError> {
         let n = encodings.len();
         let len = encodings.iter().map(|e| e.get_ids().len()).max().unwrap_or(0).max(1);
         let pad = self.tokenizer.get_padding().map(|p| p.pad_id).unwrap_or(50283) as i64;
@@ -157,12 +167,15 @@ impl Embedder for GraniteEmbedder {
     }
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vector>, EmbedError> {
+        let encodings = texts.iter().map(|t| self.encode(t)).collect::<Result<Vec<_>, _>>()?;
         // Sort by length so batches pad little, then put results back in order.
         let mut order: Vec<usize> = (0..texts.len()).collect();
-        order.sort_by_key(|&i| texts[i].len());
+        order.sort_by_key(|&i| encodings[i].get_ids().len());
+        let lengths: Vec<usize> = order.iter().map(|&i| encodings[i].get_ids().len()).collect();
         let mut out: Vec<Vector> = vec![Vec::new(); texts.len()];
-        for chunk in order.chunks(self.config.batch_size.max(1)) {
-            let batch: Vec<&str> = chunk.iter().map(|&i| texts[i]).collect();
+        for range in resources::batches(&lengths, self.config.batch_size.max(1), self.config.max_batch_tokens) {
+            let chunk = &order[range];
+            let batch: Vec<&Encoding> = chunk.iter().map(|&i| &encodings[i]).collect();
             for (&i, v) in chunk.iter().zip(self.run_batch(&batch)?) {
                 out[i] = v;
             }
