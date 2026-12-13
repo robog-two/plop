@@ -59,14 +59,21 @@ impl Embedder for Handle {
     }
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vector>, EmbedError> {
+        self.loaded()?.embed(texts)
+    }
+
+    fn embed_background(&self, texts: &[&str]) -> Result<Vec<Vector>, EmbedError> {
+        self.loaded()?.embed_background(texts)
+    }
+}
+
+impl Handle {
+    /// The model, once loaded. Waits for it when this handle is one that waits.
+    fn loaded(&self) -> Result<Arc<dyn Embedder>, EmbedError> {
         let mut state = self.shared.state.lock().unwrap();
         loop {
             match &*state {
-                State::Ready(e) => {
-                    let e = e.clone();
-                    drop(state);
-                    return e.embed(texts);
-                }
+                State::Ready(e) => return Ok(e.clone()),
                 State::Failed(why) => return Err(EmbedError::Runtime(why.clone())),
                 State::Loading if self.wait => state = self.shared.changed.wait(state).unwrap(),
                 State::Loading => return Err(EmbedError::Runtime("the model is still loading".into())),
@@ -186,6 +193,20 @@ impl DocIndex {
     /// Stops the indexer and closes both database connections, so the package
     /// can be moved. Returns when nothing holds plop.db open any more.
     pub fn close(self) {}
+
+    /// Tells the indexer to stop, without waiting for it.
+    pub fn stop(&self) {
+        if let Some(i) = &self.indexer {
+            i.stop();
+        }
+    }
+
+    /// `close` on a thread of its own. The indexer may be partway through a
+    /// batch, which the interface thread must not wait for.
+    pub fn close_in_background(self) -> std::thread::JoinHandle<()> {
+        self.stop();
+        std::thread::spawn(move || self.close())
+    }
 }
 
 impl Drop for DocIndex {
@@ -318,6 +339,49 @@ mod tests {
         assert!(to.join("sources/bees.txt").is_file());
         index.close();
         assert!(!to.join("plop.db-wal").exists());
+    }
+
+    /// Holds each indexing batch until the test lets it go.
+    struct Held {
+        inner: FakeEmbedder,
+        entered: std::sync::mpsc::Sender<()>,
+        release: Mutex<Receiver<()>>,
+    }
+
+    impl Embedder for Held {
+        fn model_id(&self) -> &str {
+            self.inner.model_id()
+        }
+
+        fn embed(&self, texts: &[&str]) -> Result<Vec<Vector>, EmbedError> {
+            self.inner.embed(texts)
+        }
+
+        fn embed_background(&self, texts: &[&str]) -> Result<Vec<Vector>, EmbedError> {
+            self.entered.send(()).ok();
+            self.release.lock().unwrap().recv().ok();
+            self.embed(texts)
+        }
+    }
+
+    #[test]
+    fn closing_in_the_background_does_not_wait_for_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = package(dir.path(), "A.plop");
+        let (entered, has_entered) = std::sync::mpsc::channel();
+        let (let_go, release) = std::sync::mpsc::channel();
+        let model = Model::ready(Arc::new(Held { inner: FakeEmbedder::new(), entered, release: Mutex::new(release) }));
+        let src = dir.path().join("bees.txt");
+        std::fs::write(&src, BEES).unwrap();
+        let index = DocIndex::open(&p, &model).unwrap();
+        index.add_files(&[src]);
+        has_entered.recv().unwrap();
+        // Returns although the batch is still held. It would hang here if it waited.
+        let closing = index.close_in_background();
+        assert!(!closing.is_finished());
+        let_go.send(()).unwrap();
+        closing.join().unwrap();
+        assert!(!p.join("plop.db-wal").exists());
     }
 
     #[test]

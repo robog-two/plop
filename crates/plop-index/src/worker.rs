@@ -5,7 +5,7 @@
 use crate::db::{self, ErrorKind, NewParagraph, NewSource, Source};
 use crate::import::importer_for;
 use crate::watch::{self, Action, Entry, FolderWatch, Known, Record};
-use crate::{hash_bytes, split, IndexError, Result};
+use crate::{copy_hashing, hash_file, resources, split, IndexError, Result};
 use plop_embed::Embedder;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -105,13 +105,19 @@ impl Indexer {
         };
         // Compare the folder with the database as soon as the thread starts.
         let _ = tx.send(Msg::Scan);
-        let handle = std::thread::Builder::new().name("plop-index".into()).spawn(move || w.run())?;
+        let handle = std::thread::Builder::new().name("plop-index".into()).spawn(move || {
+            resources::lower_thread_priority();
+            w.run()
+        })?;
         // The watch is a convenience: without it the periodic comparison still runs.
         let (wake, wake_rx) = channel();
         let watch = FolderWatch::start(&package, wake.clone()).ok();
         let watch_handle = {
             let (tx, stop, current) = (tx.clone(), stop.clone(), current.clone());
-            std::thread::Builder::new().name("plop-watch".into()).spawn(move || watch_loop(wake_rx, tx, stop, current))?
+            std::thread::Builder::new().name("plop-watch".into()).spawn(move || {
+                resources::lower_thread_priority();
+                watch_loop(wake_rx, tx, stop, current)
+            })?
         };
         Ok((Indexer { tx, stop, current, handle: Some(handle), watch, wake: Some(wake), watch_handle: Some(watch_handle) }, prx))
     }
@@ -126,6 +132,17 @@ impl Indexer {
         let _ = self.tx.send(Msg::Scan);
     }
 
+    /// Tells the indexer to give up what it is doing, without waiting for it.
+    /// Dropping it waits.
+    pub fn stop(&self) {
+        // Tells a long extraction to give up; the Stop message covers the rest.
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(c) = self.current.lock().ok().and_then(|g| g.as_ref().map(|c| c.cancel.clone())) {
+            c.store(true, Ordering::Relaxed);
+        }
+        let _ = self.tx.send(Msg::Stop);
+    }
+
     /// Blocks until everything queued so far is done or has failed.
     pub fn wait_idle(&self) {
         let (tx, rx) = channel();
@@ -137,12 +154,7 @@ impl Indexer {
 
 impl Drop for Indexer {
     fn drop(&mut self) {
-        // Tells a long extraction to give up; the Stop message covers the rest.
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(c) = self.current.lock().ok().and_then(|g| g.as_ref().map(|c| c.cancel.clone())) {
-            c.store(true, Ordering::Relaxed);
-        }
-        let _ = self.tx.send(Msg::Stop);
+        self.stop();
         // Ending the watch closes the wake channel, which ends the watch thread.
         self.watch.take();
         self.wake.take();
@@ -351,8 +363,7 @@ impl Worker {
 
     fn add(&mut self, path: &Path) {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let Ok(bytes) = std::fs::read(path) else { return self.fail_copy(name) };
-        let hash = hash_bytes(&bytes);
+        let Ok(hash) = hash_file(path) else { return self.fail_copy(name) };
         match db::source_id_by_hash(&self.conn, &hash) {
             Ok(Some(id)) => {
                 // Dropping a file that failed before, and is readable now, tries it again.
@@ -365,7 +376,8 @@ impl Worker {
             Ok(None) => {}
             Err(_) => return self.fail_copy(name),
         }
-        let Ok(rel) = self.copy_into_package(&name, &bytes) else { return self.fail_copy(name) };
+        // The record takes the hash of what was copied, in case the file changed meanwhile.
+        let Ok((rel, hash)) = self.copy_into_package(path, &name, &hash) else { return self.fail_copy(name) };
         let ext = Path::new(&name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         // The copy is recorded with its own size and time, so the next folder comparison finds nothing to do.
         let (size, mtime) = std::fs::metadata(self.package.join(&rel)).map(|m| watch::stat_of(&m)).map(|(a, b)| (Some(a), Some(b))).unwrap_or((None, None));
@@ -382,9 +394,10 @@ impl Worker {
         }
     }
 
-    /// Writes the bytes to sources/<name>, choosing "name 2.ext" and so on
-    /// when a different file already has that name. Returns the relative path.
-    fn copy_into_package(&self, name: &str, bytes: &[u8]) -> std::io::Result<String> {
+    /// Copies the file at `from` to sources/<name>, choosing "name 2.ext" and so
+    /// on when a different file already has that name. `hash` is the file's.
+    /// Returns the relative path and the hash of the copy.
+    fn copy_into_package(&self, from: &Path, name: &str, hash: &str) -> std::io::Result<(String, String)> {
         let dir = self.package.join("sources");
         std::fs::create_dir_all(&dir)?;
         let p = Path::new(name);
@@ -395,15 +408,17 @@ impl Worker {
             let candidate = if n == 1 { name.to_string() } else { format!("{stem} {n}{ext}") };
             let target = dir.join(&candidate);
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    f.write_all(bytes)?;
-                    return Ok(format!("sources/{candidate}"));
+                Ok(f) => {
+                    let copied = std::fs::File::open(from).and_then(|source| copy_hashing(source, f));
+                    if copied.is_err() {
+                        let _ = std::fs::remove_file(&target);
+                    }
+                    return Ok((format!("sources/{candidate}"), copied?));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     // A leftover from a stopped copy with the same bytes can be reused.
-                    if std::fs::read(&target).map(|b| b == bytes).unwrap_or(false) {
-                        return Ok(format!("sources/{candidate}"));
+                    if hash_file(&target).is_ok_and(|h| h == hash) {
+                        return Ok((format!("sources/{candidate}"), hash.to_string()));
                     }
                     n += 1;
                 }
@@ -426,8 +441,10 @@ impl Worker {
             return self.fail_source(src.id, &src.title, ErrorKind::Unsupported(ext));
         };
         let abs = self.package.join(&src.path);
-        let Ok(bytes) = std::fs::read(&abs) else {
-            return self.fail_source(src.id, &src.title, ErrorKind::Unreadable);
+        let bytes = match resources::read_up_to(&abs, resources::max_source_bytes(&ext)) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return self.fail_source(src.id, &src.title, ErrorKind::TooLarge),
+            Err(_) => return self.fail_source(src.id, &src.title, ErrorKind::Unreadable),
         };
         // Tell the watcher what is being read, so it can cancel if the file goes.
         let cancel = Arc::new(AtomicBool::new(self.stop.load(Ordering::Relaxed)));
@@ -512,12 +529,10 @@ impl Worker {
             }
             let Some(entry) = listing.iter().find(|e| &e.path == path) else { continue };
             let known_entry = Known { path: path.clone(), size: entry.size, mtime: entry.mtime };
-            let Ok(bytes) = std::fs::read(self.package.join(path)) else {
+            let Ok(hash) = hash_file(&self.package.join(path)) else {
                 self.extras.push((known_entry, String::new()));
                 continue;
             };
-            let hash = hash_bytes(&bytes);
-            drop(bytes);
             let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let same_path = sources.iter().find(|s| &s.path == path).map(|s| s.id).and_then(|id| db::get_source(&self.conn, id).ok().flatten());
             let by_hash = db::source_id_by_hash(&self.conn, &hash).ok().flatten().and_then(|id| db::get_source(&self.conn, id).ok().flatten());
@@ -626,7 +641,7 @@ impl Worker {
             return Ok(false);
         }
         let texts: Vec<&str> = pending.iter().map(|(_, t)| t.as_str()).collect();
-        let vectors = self.embedder.embed(&texts)?;
+        let vectors = self.embedder.embed_background(&texts)?;
         let items: Vec<(String, Vec<f32>)> = pending.iter().map(|(h, _)| h.clone()).zip(vectors).collect();
         db::store_vectors(&mut self.conn, &model, &items)?;
         let remaining = db::pending_count(&self.conn, &model)?;

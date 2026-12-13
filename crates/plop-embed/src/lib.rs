@@ -7,6 +7,7 @@
 
 mod fake;
 mod granite;
+pub mod resources;
 
 pub use fake::FakeEmbedder;
 pub use granite::{GraniteConfig, GraniteEmbedder, GRANITE_MODEL_ID};
@@ -37,6 +38,12 @@ pub trait Embedder: Send + Sync {
     /// One normalized vector per text, in the same order. Empty input gives
     /// empty output. Safe to call from several threads.
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vector>, EmbedError>;
+
+    /// Like `embed`, for indexing: bulk work that runs below the priority of
+    /// searches. The caller should have lowered its own thread.
+    fn embed_background(&self, texts: &[&str]) -> Result<Vec<Vector>, EmbedError> {
+        self.embed(texts)
+    }
 }
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {

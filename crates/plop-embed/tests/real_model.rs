@@ -26,3 +26,38 @@ fn related_sentences_score_above_unrelated() {
     assert!(related > unrelated + 0.1);
     assert!((dot(&v[0], &v[0]) - 1.0).abs() < 1e-3);
 }
+
+#[test]
+fn split_batches_give_each_text_its_own_vector() {
+    let Some(dir) = model_dir() else {
+        eprintln!("model absent, skipped");
+        return;
+    };
+    let e = GraniteEmbedder::load(&dir).unwrap();
+    // More than one run can hold, long and short mixed, and one far past the token limit.
+    let huge = "The harbour was quiet in the early morning. ".repeat(2000);
+    let long = "Bees carry nectar from the flowers back to the hive. ".repeat(60);
+    let mut texts = vec!["The tax deadline moves to April.", huge.as_str()];
+    texts.extend([long.as_str(); 6]);
+    texts.push("Caffeine improves attention.");
+    let together = e.embed(&texts).unwrap();
+    for (text, v) in texts.iter().zip(&together) {
+        // Quantization scales over the whole run, so a text differs a little with its company.
+        assert!(dot(v, &e.embed(&[*text]).unwrap()[0]) > 0.99);
+    }
+}
+
+#[test]
+fn indexing_runs_give_the_same_vectors_as_searches() {
+    let Some(dir) = model_dir() else {
+        eprintln!("model absent, skipped");
+        return;
+    };
+    let e = GraniteEmbedder::load(&dir).unwrap();
+    let texts = ["Coffee drinkers showed better alertness in the morning.", "The tax deadline moves to April."];
+    let searched = e.embed(&texts).unwrap();
+    let indexed = e.embed_background(&texts).unwrap();
+    for (a, b) in searched.iter().zip(&indexed) {
+        assert!(dot(a, b) > 0.999);
+    }
+}

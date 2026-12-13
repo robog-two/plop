@@ -71,6 +71,15 @@ fn migrate(conn: &Connection) -> Result<()> {
         .prepare("SELECT name FROM pragma_table_info('source')")?
         .query_map([], |r| r.get(0))?
         .collect::<std::result::Result<_, _>>()?;
+    // Writing waits for any other writer, such as the indexer storing a large
+    // source, and this runs on the interface thread. So an up to date file is
+    // only read.
+    let stored: Option<String> =
+        conn.query_row("SELECT value FROM index_meta WHERE key = 'schema_version'", [], |r| r.get(0)).optional()?;
+    let current = stored.and_then(|v| v.parse::<i64>().ok()).is_some_and(|v| v >= SCHEMA_VERSION);
+    if current && ["size", "mtime"].iter().all(|col| have.iter().any(|c| c == col)) {
+        return Ok(());
+    }
     let tx = conn.unchecked_transaction()?;
     for col in ["size", "mtime"] {
         if !have.iter().any(|c| c == col) {
@@ -128,6 +137,8 @@ pub enum ErrorKind {
     Protected,
     /// The file needs a password.
     Locked,
+    /// The file is over `resources::max_source_bytes`.
+    TooLarge,
 }
 
 impl ErrorKind {
@@ -140,6 +151,7 @@ impl ErrorKind {
             ErrorKind::Embed => "embed".into(),
             ErrorKind::Protected => "protected".into(),
             ErrorKind::Locked => "locked".into(),
+            ErrorKind::TooLarge => "too_large".into(),
         }
     }
     pub fn from_code(code: &str) -> ErrorKind {
@@ -148,6 +160,7 @@ impl ErrorKind {
             "embed" => ErrorKind::Embed,
             "protected" => ErrorKind::Protected,
             "locked" => ErrorKind::Locked,
+            "too_large" => ErrorKind::TooLarge,
             c if c.starts_with("unsupported:") => ErrorKind::Unsupported(c["unsupported:".len()..].to_string()),
             _ => ErrorKind::Unreadable,
         }
@@ -434,8 +447,19 @@ mod tests {
     }
 
     #[test]
+    fn opening_an_up_to_date_file_does_not_wait_for_a_writer() {
+        let (dir, conn) = temp_db("busy");
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = std::time::Instant::now();
+        open(&dir.join("plop.db")).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        conn.execute_batch("ROLLBACK").unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn error_codes_round_trip() {
-        for e in [ErrorKind::Unsupported("pdf".into()), ErrorKind::NoText, ErrorKind::Unreadable, ErrorKind::Embed, ErrorKind::Protected, ErrorKind::Locked] {
+        for e in [ErrorKind::Unsupported("pdf".into()), ErrorKind::NoText, ErrorKind::Unreadable, ErrorKind::Embed, ErrorKind::Protected, ErrorKind::Locked, ErrorKind::TooLarge] {
             assert_eq!(ErrorKind::from_code(&e.code()), e);
         }
     }

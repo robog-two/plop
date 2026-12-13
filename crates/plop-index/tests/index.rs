@@ -173,3 +173,17 @@ fn failures_are_stored_and_reported_and_names_do_not_collide() {
     assert!(dir.join("package/sources/notes.txt").exists());
     assert!(dir.join("package/sources/notes 2.txt").exists());
 }
+
+#[test]
+fn a_text_file_over_the_size_limit_is_refused() {
+    let dir = temp("too-large");
+    let source = dir.join("huge.txt");
+    // A sparse file: the size without the disk space or the time to write it.
+    std::fs::File::create(&source).unwrap().set_len(plop_index::resources::MAX_TEXT_BYTES + 1).unwrap();
+    let (indexer, events) = start(&dir, Arc::new(FakeEmbedder::new()));
+    indexer.add_file(&source);
+    indexer.wait_idle();
+    assert!(events.try_iter().any(|p| matches!(p, Progress::Failed { error: ErrorKind::TooLarge, .. })));
+    drop(indexer);
+    let _ = std::fs::remove_dir_all(dir);
+}

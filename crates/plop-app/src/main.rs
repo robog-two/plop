@@ -181,6 +181,7 @@ fn failure_text(error: &ErrorKind, name: &str) -> String {
         ErrorKind::Embed => tf("source.index_file_failed", &[("name", name)]),
         ErrorKind::Protected => tf("source.protected", &[("name", name)]),
         ErrorKind::Locked => tf("source.locked", &[("name", name)]),
+        ErrorKind::TooLarge => tf("source.too_large", &[("name", name)]),
     }
 }
 
@@ -295,7 +296,8 @@ impl Root {
         });
         cx.on_app_quit(|this, cx| {
             this.flush(cx);
-            this.close_index(cx);
+            // Quitting waits for the indexer, so the database is closed properly.
+            drop(this.close_index(cx));
             async {}
         })
         .detach();
@@ -313,7 +315,9 @@ impl Root {
                     h.close_all();
                 });
             }
-            root.index = None;
+            if let Some(index) = root.index.take() {
+                index.close_in_background();
+            }
             // Other documents keep their menu items and bubbles.
             let id = root.id;
             let left = cx.update_global(|docs: &mut Documents, _| {
@@ -432,9 +436,11 @@ impl Root {
         self.refresh_wanted = true;
     }
 
-    /// Stops the indexer and closes the document's database connections, so
-    /// the package can be moved or another one opened. Bubbles are emptied.
-    fn close_index(&mut self, cx: &mut Context<Self>) {
+    /// Lets go of the document's indexer and searcher and empties the bubbles,
+    /// so the package can be moved or another one opened. The caller closes the
+    /// index, which can take as long as a batch.
+    #[must_use]
+    fn close_index(&mut self, cx: &mut Context<Self>) -> Option<DocIndex> {
         self.search_seq += 1;
         if let Some(hub) = self.hub.clone() {
             hub.update(cx, |h, cx| {
@@ -445,9 +451,7 @@ impl Root {
         self.index_status = None;
         self.index_failures.clear();
         self.last_search = None;
-        if let Some(index) = self.index.take() {
-            index.close();
-        }
+        self.index.take()
     }
 
     /// Starts the indexer and searcher for the current package.
@@ -772,11 +776,12 @@ impl Root {
             return;
         }
         let text = self.editor.read(cx).raw().to_string();
+        let mut closing = None;
         if self.writer.is_some() {
             // Nothing may hold plop.db open while the folder moves, so the
             // indexer stops and the connections close first. They start again
             // afterwards.
-            self.close_index(cx);
+            closing = self.close_index(cx);
             self.moving = true;
         }
         let Some(writer) = &self.writer else {
@@ -800,6 +805,11 @@ impl Root {
         };
         self.pending.push(writer.save(text));
         self.dirty = false;
+        // The writer thread waits for the index to close, not the window.
+        if let Some(index) = closing {
+            index.stop();
+            writer.run(move || index.close());
+        }
         let moved = writer.move_to(&target.path, target.replace);
         let path = target.path;
         cx.spawn(async move |this, cx| {
@@ -896,9 +906,11 @@ impl Root {
         if !self.flush(cx) {
             return;
         }
-        // The old document's indexer stops and its connections close before
-        // the new document's start.
-        self.close_index(cx);
+        // The old document's indexer finishes on a thread of its own. It has a
+        // different database from the new one, so nothing waits for it.
+        if let Some(index) = self.close_index(cx) {
+            index.close_in_background();
+        }
         if let Some(old) = self.writer.take() {
             old.close();
         }
