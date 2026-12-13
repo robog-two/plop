@@ -17,6 +17,7 @@ pub mod reopen;
 pub mod sample;
 pub mod session;
 pub mod strings;
+pub mod styling;
 pub mod tags;
 pub mod transition;
 pub mod typing;

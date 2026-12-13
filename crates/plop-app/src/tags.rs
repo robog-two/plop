@@ -45,16 +45,16 @@ pub struct Doc {
     pub reveal: bool,
 }
 
-struct Tag<'a> {
-    name: &'a str,
-    closing: bool,
-    attrs: &'a str,
-    len: usize,
+pub(crate) struct Tag<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) closing: bool,
+    pub(crate) attrs: &'a str,
+    pub(crate) len: usize,
 }
 
 /// Reads a tag at the start of `s`, such as `<Bold>`, `</Bold>` or
 /// `<Color value="rgb(1,2,3)">`.
-fn read_tag(s: &str) -> Option<Tag<'_>> {
+pub(crate) fn read_tag(s: &str) -> Option<Tag<'_>> {
     let rest = s.strip_prefix('<')?;
     let (closing, rest) = match rest.strip_prefix('/') {
         Some(r) => (true, r),
@@ -84,7 +84,7 @@ fn read_tag(s: &str) -> Option<Tag<'_>> {
     Some(Tag { name, closing, attrs: attrs.trim(), len })
 }
 
-fn read_entity(s: &str) -> Option<(char, usize)> {
+pub(crate) fn read_entity(s: &str) -> Option<(char, usize)> {
     for (text, ch) in [("&lt;", '<'), ("&gt;", '>'), ("&amp;", '&'), ("&quot;", '"'), ("&apos;", '\'')] {
         if s.starts_with(text) {
             return Some((ch, text.len()));
@@ -181,7 +181,7 @@ pub fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;")
 }
 
-const KNOWN_TAGS: [&str; 6] = ["Bold", "Italic", "Color", "H1", "H2", "H3"];
+pub(crate) const KNOWN_TAGS: [&str; 6] = ["Bold", "Italic", "Color", "H1", "H2", "H3"];
 
 /// True when the text holds anything but tags.
 fn visible_before(text: &str) -> bool {
@@ -198,7 +198,7 @@ fn visible_before(text: &str) -> bool {
 /// The tags the editor knows that are open at the end of `text`, which starts
 /// somewhere in a line, as the text of their opening tags. Only the last line
 /// of `text` counts.
-fn open_tags(text: &str) -> Vec<String> {
+pub(crate) fn open_tags(text: &str) -> Vec<String> {
     let line = &text[text.rfind('\n').map_or(0, |i| i + 1)..];
     let mut open: Vec<(String, String)> = Vec::new();
     let mut i = 0;
@@ -224,7 +224,7 @@ fn open_tags(text: &str) -> Vec<String> {
     open.into_iter().map(|(_, text)| text).collect()
 }
 
-fn tag_name(open: &str) -> &str {
+pub(crate) fn tag_name(open: &str) -> &str {
     let inner = &open[1..];
     &inner[..inner.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(inner.len())]
 }
