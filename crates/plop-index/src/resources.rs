@@ -20,8 +20,8 @@ pub const MEMORY_BUDGET: u64 = 1536 * 1024 * 1024;
 
 /// About how much memory extracting a file of this size takes: the file
 /// itself, the copy and caches an importer keeps, and the text that comes out.
-/// Anything heavier added to extraction, such as reading pictures of pages,
-/// is counted here.
+/// Reading pictures of pages comes after it and is counted apart, as
+/// `RECOGNITION_MEMORY`.
 pub fn extraction_cost(file_bytes: u64) -> u64 {
     64 * 1024 * 1024 + file_bytes.saturating_mul(3)
 }

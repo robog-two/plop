@@ -13,7 +13,7 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread, ClassType};
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo,
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetData, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo,
 };
 use objc2_foundation::{ns_string, NSArray, NSDictionary};
 use objc2_pdf_kit::{PDFDisplayBox, PDFPage};
@@ -31,19 +31,40 @@ const MAX_SIDE: f64 = 3000.0;
 const MIN_CONFIDENCE: f32 = 0.3;
 
 /// The picture's size for a page of this size in points, and pixels per point.
-fn picture_size(width: f64, height: f64) -> (usize, usize, f64) {
-    let scale = (DPI / 72.0).min(MAX_SIDE / width.max(height).max(1.0));
+fn picture_size(width: f64, height: f64, dpi: f64) -> (usize, usize, f64) {
+    let scale = (dpi / 72.0).min(MAX_SIDE / width.max(height).max(1.0));
     (((width * scale) as usize).max(1), ((height * scale) as usize).max(1), scale)
+}
+
+/// Dots per inch for only looking whether there is anything on a page.
+const GLANCE_DPI: f64 = 36.0;
+
+/// Whether nothing at all is drawn on the page. A scan of an empty sheet has
+/// specks and shadows, so it does not count.
+pub(crate) fn is_blank(page: &PDFPage) -> bool {
+    autoreleasepool(|_| {
+        let Some((context, w, h)) = draw_at(page, GLANCE_DPI) else { return false };
+        let data = CGBitmapContextGetData(Some(&context)) as *const u8;
+        if data.is_null() {
+            return false;
+        }
+        // The context holds `w` bytes for each of its `h` rows.
+        unsafe { std::slice::from_raw_parts(data, w * h) }.iter().all(|&gray| gray > 250)
+    })
 }
 
 /// The page as it is shown, turned as the file says, in gray on white.
 pub(crate) fn draw(page: &PDFPage) -> Option<(CFRetained<CGContext>, usize, usize)> {
+    draw_at(page, DPI)
+}
+
+fn draw_at(page: &PDFPage, dpi: f64) -> Option<(CFRetained<CGContext>, usize, usize)> {
     let bounds = unsafe { page.boundsForBox(PDFDisplayBox::CropBox) };
     let (mut width, mut height) = (bounds.size.width, bounds.size.height);
     if unsafe { page.rotation() } % 180 != 0 {
         std::mem::swap(&mut width, &mut height);
     }
-    let (w, h, scale) = picture_size(width, height);
+    let (w, h, scale) = picture_size(width, height, dpi);
     let gray = CGColorSpace::new_device_gray()?;
     // With no buffer given, the context makes and frees its own.
     let context =
@@ -142,8 +163,8 @@ mod tests {
 
     #[test]
     fn the_picture_is_bounded_whatever_the_page_size() {
-        assert_eq!(picture_size(612.0, 792.0).0, 1700);
-        let (w, h, _) = picture_size(14400.0, 7200.0);
+        assert_eq!(picture_size(612.0, 792.0, DPI).0, 1700);
+        let (w, h, _) = picture_size(14400.0, 7200.0, DPI);
         assert_eq!((w, h), (3000, 1500));
     }
 }

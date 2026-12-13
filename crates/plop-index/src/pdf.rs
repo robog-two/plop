@@ -189,7 +189,18 @@ fn look(bytes: &[u8], file_name: &str, stop: &AtomicBool) -> Result<PdfScan> {
             });
             pages.push(text);
         }
-        let todo: VecDeque<usize> = pdftext::pages_to_recognise(&pages).into();
+        let mut todo: VecDeque<usize> = pdftext::pages_to_recognise(&pages).into();
+        // A printed book has empty pages between its chapters, which are not
+        // scans. In a file that is mostly pictures the look is not worth it.
+        if todo.len() * 2 < count {
+            todo.retain(|&i| {
+                !stop.load(Ordering::Relaxed)
+                    && autoreleasepool(|_| !unsafe { doc.pageAtIndex(i) }.is_some_and(|p| ocr::is_blank(&p)))
+            });
+            if stop.load(Ordering::Relaxed) {
+                return Err(IndexError::Stopped);
+            }
+        }
         Ok(PdfScan { title, total: todo.len(), todo, pages, failed: 0 })
     })
 }
@@ -224,6 +235,14 @@ mod tests {
     fn a_pdf_with_good_text_is_done_at_the_first_look() {
         let pdf = testpdf::pdf(&[Page::text(PRINTED), Page::text(LAST)]);
         assert!(matches!(PdfImporter.first_pass(&pdf, "a.pdf", &go()).unwrap(), Pass::Done(_)));
+    }
+
+    #[test]
+    fn empty_pages_in_a_printed_file_are_not_taken_for_scans() {
+        let pdf = testpdf::pdf(&[Page::text(PRINTED), Page::text(&[]), Page::text(LAST)]);
+        assert!(matches!(PdfImporter.first_pass(&pdf, "a.pdf", &go()).unwrap(), Pass::Done(_)));
+        let pdf = testpdf::pdf(&[Page::text(PRINTED), Page::scan(SCANNED), Page::text(LAST)]);
+        assert!(matches!(PdfImporter.first_pass(&pdf, "a.pdf", &go()).unwrap(), Pass::Scan(s) if s.total() == 1));
     }
 
     #[test]
