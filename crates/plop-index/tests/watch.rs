@@ -92,6 +92,43 @@ fn a_rename_or_move_keeps_the_passages() {
 }
 
 #[test]
+fn a_renamed_file_gets_its_new_name_as_title() {
+    let pkg = package("rename-title");
+    put(&pkg, "a.txt", A);
+    let (ix, _rx) = start(&pkg);
+    settle(&ix);
+    assert_eq!(sources(&pkg)[0].title, "a");
+    std::fs::rename(pkg.join("sources/a.txt"), pkg.join("sources/renamed.txt")).unwrap();
+    settle(&ix);
+    assert_eq!(sources(&pkg)[0].title, "renamed");
+}
+
+#[test]
+fn a_title_from_the_book_is_kept_on_rename() {
+    use std::io::Write;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (n, c) in [
+        ("META-INF/container.xml", "<container><rootfiles><rootfile full-path=\"c.opf\"/></rootfiles></container>"),
+        ("c.opf", "<package><metadata><dc:title>Moss Book</dc:title></metadata><manifest><item id=\"a\" href=\"a.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"a\"/></spine></package>"),
+        ("a.xhtml", "<html><body><p>Moss grows on the north side of old stones in damp forests and shade.</p></body></html>"),
+    ] {
+        w.start_file(n, zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(c.as_bytes()).unwrap();
+    }
+    let pkg = package("rename-book");
+    let p = pkg.join("sources/moss.epub");
+    std::fs::write(&p, w.finish().unwrap().into_inner()).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(SystemTime::now() - Duration::from_secs(30)).unwrap();
+    let (ix, _rx) = start(&pkg);
+    settle(&ix);
+    assert_eq!(sources(&pkg)[0].title, "Moss Book");
+    std::fs::rename(&p, pkg.join("sources/other.epub")).unwrap();
+    settle(&ix);
+    let s = sources(&pkg);
+    assert_eq!((s[0].path.as_str(), s[0].title.as_str()), ("sources/other.epub", "Moss Book"));
+}
+
+#[test]
 fn an_edited_file_is_read_again_and_old_passages_go() {
     let pkg = package("edit");
     put(&pkg, "a.txt", A);
