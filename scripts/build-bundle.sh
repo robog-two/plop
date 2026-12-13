@@ -98,13 +98,14 @@ lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchSe
 # id, and that cache outlives re-registering, so the type id app.plop.package is
 # new: the earlier id app.plop.document stayed plain in Finder. Each build has a
 # rising CFBundleVersion, and older registered copies of this bundle id are
-# unregistered here.
+# unregistered here. Unregistering is best effort (a copy that was never
+# registered makes lsregister fail), so it must not stop the script under set -e.
 new_version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$app/Contents/Info.plist")
 bundle_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Contents/Info.plist")
 mdfind "kMDItemCFBundleIdentifier == '$bundle_id'" | while IFS= read -r other; do
   [ "$other" = "$PWD/$app" ] || [ "$other" = "$app" ] && continue
   old_version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$other/Contents/Info.plist" 2>/dev/null || echo 0)
-  if [ "$old_version" -lt "$new_version" ] 2>/dev/null; then "$lsregister" -u "$other"; fi
+  if [ "$old_version" -lt "$new_version" ] 2>/dev/null; then "$lsregister" -u "$other" >/dev/null 2>&1 || true; fi
 done
 "$lsregister" -f "$app"
 
