@@ -2,11 +2,12 @@
 //! the package, stores what is extracted from them, and embeds the passages in
 //! random order, a few at a time, so every source fills in evenly and can be
 //! searched at once. Extraction and splitting run on the threads of `pool`, so
-//! a slow source holds up nothing else. Only the document's own thread writes
-//! to its database.
+//! a slow source holds up nothing else. Pictured pages take much longer and are
+//! read a turn at a time on the pool's thread for that. Only the document's own
+//! thread writes to its database.
 
 use crate::db::{self, ErrorKind, NewParagraph, NewSource, Source};
-use crate::import::importer_for;
+use crate::import::{importer_for, Extracted, Pass, Scan};
 use crate::pool::{JobId, Permit, Pool};
 use crate::watch::{self, Action, Entry, FolderWatch, Known, Record};
 use crate::{copy_hashing, hash_file, resources, split, IndexError, Result};
@@ -40,6 +41,9 @@ pub enum Progress {
     Duplicate { name: String },
     /// A source was taken out of the index because its file left `sources/`.
     Removed { source_id: i64, name: String },
+    /// Pages of a source are being read from their pictures. `total` counts
+    /// those pages only, and `done` how many of them have been read.
+    Scanning { source_id: i64, name: String, done: usize, total: usize },
     /// A source holds passages now.
     Extracted { source_id: i64, passages: usize },
     /// A file failed. `source_id` is empty when it could not even be copied.
@@ -58,14 +62,18 @@ enum Msg {
     Scan,
     WaitIdle(Sender<()>),
     Stop,
-    /// An extraction ended.
-    Read { source_id: i64, outcome: Outcome, permit: Permit },
+    /// An extraction ended. `permit` is the memory it holds, if any.
+    Read { source_id: i64, outcome: Outcome, permit: Option<Permit> },
+    /// A pictured page was read.
+    Page { source_id: i64, done: usize, total: usize },
 }
 
 /// What an extraction found.
 enum Outcome {
     Text { title: String, paragraphs: Vec<NewParagraph> },
     Failed(ErrorKind),
+    /// Pictured pages have to be read before the text is complete.
+    Scan(Box<dyn Scan>),
     /// It was cancelled.
     Stopped,
 }
@@ -81,6 +89,8 @@ struct Reading {
     size: i64,
     mtime: i64,
     cancel: Arc<AtomicBool>,
+    /// Its pictured pages are being read, which takes none of the pool's slots.
+    scanning: bool,
 }
 
 /// Shared so the watcher can cancel an extraction when its file goes.
@@ -271,18 +281,28 @@ fn read_source(abs: &Path, ext: &str, file_name: &str, cancel: &AtomicBool) -> O
         Ok(None) => return Outcome::Failed(ErrorKind::TooLarge),
         Err(_) => return Outcome::Failed(ErrorKind::Unreadable),
     };
-    let extracted = match importer.extract_stoppable(&bytes, file_name, cancel) {
-        Ok(e) => e,
-        Err(IndexError::Stopped) => return Outcome::Stopped,
-        Err(IndexError::Protected) => return Outcome::Failed(ErrorKind::Protected),
-        Err(IndexError::Locked) => return Outcome::Failed(ErrorKind::Locked),
-        Err(IndexError::Unsupported(_)) => return Outcome::Failed(ErrorKind::Unsupported(ext.to_string())),
-        Err(_) => return Outcome::Failed(ErrorKind::Unreadable),
-    };
-    drop(bytes);
+    match importer.first_pass(&bytes, file_name, cancel) {
+        Ok(Pass::Done(extracted)) => text_outcome(extracted, cancel),
+        Ok(Pass::Scan(scan)) => Outcome::Scan(scan),
+        Err(error) => error_outcome(error, ext),
+    }
+}
+
+fn error_outcome(error: IndexError, ext: &str) -> Outcome {
+    match error {
+        IndexError::Stopped => Outcome::Stopped,
+        IndexError::Protected => Outcome::Failed(ErrorKind::Protected),
+        IndexError::Locked => Outcome::Failed(ErrorKind::Locked),
+        IndexError::Unsupported(_) => Outcome::Failed(ErrorKind::Unsupported(ext.to_string())),
+        _ => Outcome::Failed(ErrorKind::Unreadable),
+    }
+}
+
+/// Splits what was extracted into passages.
+fn text_outcome(extracted: Extracted, cancel: &AtomicBool) -> Outcome {
     let mut paragraphs: Vec<NewParagraph> = Vec::new();
     for (i, p) in extracted.paragraphs.iter().enumerate() {
-        if i % 256 == 0 && cancelled() {
+        if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
             return Outcome::Stopped;
         }
         if let Some(piece) = split::piece(&p.text) {
@@ -293,6 +313,33 @@ fn read_source(abs: &Path, ext: &str, file_name: &str, cancel: &AtomicBool) -> O
         return Outcome::Failed(ErrorKind::NoText);
     }
     Outcome::Text { title: extracted.title, paragraphs }
+}
+
+/// One turn of a scan, on the pool's thread for those. True while pages are
+/// left. When none are, or it failed or was cancelled, the document hears.
+fn scan_turn(scan: &mut Option<Box<dyn Scan>>, source_id: i64, abs: &Path, cancel: &AtomicBool, tx: &Sender<Msg>) -> bool {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if cancel.load(Ordering::Relaxed) {
+            return Some(Outcome::Stopped);
+        }
+        let Some(pages) = scan.as_mut() else { return Some(Outcome::Stopped) };
+        let total = pages.total();
+        let turn = pages.turn(abs, resources::SCAN_PAGES_PER_TURN, cancel, &mut |_, _, done| {
+            let _ = tx.send(Msg::Page { source_id, done, total });
+        });
+        match turn {
+            Ok(false) => None,
+            Ok(true) => scan.take().map(|s| match s.finish() {
+                Ok(extracted) => text_outcome(extracted, cancel),
+                Err(error) => error_outcome(error, "pdf"),
+            }),
+            Err(error) => Some(error_outcome(error, "pdf")),
+        }
+    }))
+    .unwrap_or(Some(Outcome::Failed(ErrorKind::Unreadable)));
+    let Some(outcome) = outcome else { return true };
+    let _ = tx.send(Msg::Read { source_id, outcome, permit: None });
+    false
 }
 
 fn seed(path: &Path) -> u64 {
@@ -347,10 +394,12 @@ impl Worker {
     }
 
     /// Takes back the extractions that have not started and waits for the
-    /// others, so nothing reads from the package once the indexer is gone.
+    /// others, so nothing reads from the package once the indexer is gone. A
+    /// scan is not waited for, since a page can take a while and another
+    /// document's turn may come first. It ends itself at its next page.
     fn wind_down(&mut self) {
         self.readings.cancel_all();
-        self.readings.lock().retain(|r| !self.pool.withdraw(r.job));
+        self.readings.lock().retain(|r| !r.scanning && !self.pool.withdraw(r.job));
         while !self.readings.lock().is_empty() {
             match self.rx.recv() {
                 Ok(Msg::Read { source_id, .. }) => self.readings.lock().retain(|r| r.source_id != source_id),
@@ -449,6 +498,11 @@ impl Worker {
                 // The memory counts until the text is stored.
                 drop(permit);
             }
+            Msg::Page { source_id, done, total } => {
+                if let Some(name) = self.scan_name(source_id) {
+                    self.report(Progress::Scanning { source_id, name, done, total });
+                }
+            }
         }
     }
 
@@ -539,7 +593,7 @@ impl Worker {
         for src in queued {
             {
                 let readings = self.readings.lock();
-                if readings.len() >= self.pool.slots() {
+                if readings.iter().filter(|r| !r.scanning).count() >= self.pool.slots() {
                     return;
                 }
                 if readings.iter().any(|r| r.source_id == src.id) {
@@ -573,10 +627,31 @@ impl Worker {
                 // The document must hear back even if an importer panics.
                 let outcome = catch_unwind(AssertUnwindSafe(|| read_source(&abs, &ext, &file_name, &cancel)))
                     .unwrap_or(Outcome::Failed(ErrorKind::Unreadable));
-                let _ = tx.send(Msg::Read { source_id, outcome, permit });
+                let _ = tx.send(Msg::Read { source_id, outcome, permit: Some(permit) });
             })
         };
-        self.readings.lock().push(Reading { source_id: src.id, job, path: src.path, hash: src.content_hash, abs, size, mtime, cancel });
+        let reading = Reading { source_id: src.id, job, path: src.path, hash: src.content_hash, abs, size, mtime, cancel, scanning: false };
+        self.readings.lock().push(reading);
+    }
+
+    /// The file name of a source whose scan is still wanted.
+    fn scan_name(&self, source_id: i64) -> Option<String> {
+        let readings = self.readings.lock();
+        let r = readings.iter().find(|r| r.source_id == source_id && !r.cancel.load(Ordering::Relaxed))?;
+        Path::new(&r.path).file_name().map(|n| n.to_string_lossy().into_owned())
+    }
+
+    /// Queues the reading of a source's pictured pages.
+    fn start_scan(&mut self, mut reading: Reading, scan: Box<dyn Scan>) {
+        reading.scanning = true;
+        let (source_id, done, total) = (reading.source_id, scan.done(), scan.total());
+        let (tx, abs, cancel) = (self.tx.clone(), reading.abs.clone(), reading.cancel.clone());
+        let mut scan = Some(scan);
+        self.readings.lock().push(reading);
+        if let Some(name) = self.scan_name(source_id) {
+            self.report(Progress::Scanning { source_id, name, done, total });
+        }
+        self.pool.submit_turns(resources::RECOGNITION_MEMORY, move || scan_turn(&mut scan, source_id, &abs, &cancel, &tx));
     }
 
     /// Stores what an extraction found, unless the source or its file changed
@@ -599,6 +674,7 @@ impl Worker {
             return self.try_later(source_id);
         }
         match outcome {
+            Outcome::Scan(scan) => self.start_scan(reading, scan),
             Outcome::Stopped => self.try_later(source_id),
             Outcome::Failed(error) => self.fail_source(source_id, &src.title, error),
             Outcome::Text { title, paragraphs } => {
@@ -937,6 +1013,91 @@ mod tests {
         assert!(sources(&dir).is_empty());
         assert!(!rx.try_iter().any(|p| matches!(p, Progress::Failed { .. })));
         drop(slow);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn scan_input(dir: &Path, name: &str, pages: usize) -> PathBuf {
+        use crate::testpdf::{pdf, Page};
+        // Pages that say the same would be taken for running headers.
+        const PAGES: [&[&str]; 2] = [
+            &["Granite quarries in Vermont supply stone for many", "buildings and monuments across the whole country."],
+            &["Lichen is a partnership of a fungus and an alga that", "lives on bare rock for hundreds of years."],
+        ];
+        let pages: Vec<Page> = (0..pages).map(|i| Page::scan(PAGES[i])).collect();
+        let p = dir.join("in").join(name);
+        std::fs::write(&p, pdf(&pages)).unwrap();
+        p
+    }
+
+    /// Keeps the scan thread busy until the sender is dropped.
+    #[cfg(target_os = "macos")]
+    fn occupy_scans(pool: &Pool) -> Sender<()> {
+        let (release, wait) = channel::<()>();
+        let (started, has_started) = channel();
+        pool.submit_turns(1, move || {
+            let _ = started.send(());
+            let _ = wait.recv();
+            false
+        });
+        has_started.recv_timeout(SOON).unwrap();
+        release
+    }
+
+    /// Recognition can take half a minute the first time a program uses it.
+    #[cfg(target_os = "macos")]
+    fn read_scan(rx: &Receiver<Progress>) -> Vec<usize> {
+        let mut pages = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(120)).expect("the scan goes on") {
+                Progress::Scanning { done, .. } => pages.push(done),
+                Progress::Extracted { .. } => return pages,
+                p @ Progress::Failed { .. } => panic!("{p:?} after pages {pages:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_scan_reports_its_pages_and_takes_no_slot() {
+        let dir = temp("scan");
+        let pool = Arc::new(Pool::new(1, resources::MEMORY_BUDGET));
+        let slow = occupy_scans(&pool);
+        let (ix, rx) = start(&dir, &pool);
+        ix.add_file(scan_input(&dir, "scan.pdf", 2));
+        let seen = until(&rx, |p| matches!(p, Progress::Scanning { done: 0, total: 2, .. }));
+        assert!(matches!(seen.last(), Some(Progress::Scanning { name, .. }) if name == "scan.pdf"));
+        // The only slot is free for another file while the scan waits.
+        ix.add_file(input(&dir, "a.txt", A));
+        until(&rx, |p| matches!(p, Progress::Extracted { .. }));
+        drop(slow);
+        assert_eq!(read_scan(&rx), [1, 2]);
+        ix.wait_idle();
+        assert!(sources(&dir).iter().all(|s| s.status == db::Status::Ready));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn closing_does_not_wait_for_a_scan_and_removing_one_ends_it() {
+        let dir = temp("scan-close");
+        let pool = Arc::new(Pool::new(1, resources::MEMORY_BUDGET));
+        let slow = occupy_scans(&pool);
+        let (ix, rx) = start(&dir, &pool);
+        ix.add_file(scan_input(&dir, "scan.pdf", 1));
+        until(&rx, |p| matches!(p, Progress::Scanning { .. }));
+        // Would hang here if it waited for the scan's turn.
+        drop(ix);
+        assert_eq!(sources(&dir)[0].status, db::Status::Queued);
+
+        let (ix, rx) = start(&dir, &pool);
+        until(&rx, |p| matches!(p, Progress::Scanning { .. }));
+        std::fs::remove_file(dir.join("package/sources/scan.pdf")).unwrap();
+        ix.rescan();
+        until(&rx, |p| matches!(p, Progress::Removed { .. }));
+        drop(slow);
+        ix.wait_idle();
+        assert!(sources(&dir).is_empty());
+        assert!(!rx.try_iter().any(|p| matches!(p, Progress::Failed { .. } | Progress::Extracted { .. })));
     }
 
     #[test]

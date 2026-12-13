@@ -146,28 +146,62 @@ pub fn model_dir(exe: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
 /// line. Several are extracted and embedded at once, in no set order, so one
 /// is named only when it is the only one.
 #[derive(Default)]
-pub struct InProgress(Vec<(i64, String)>);
+pub struct InProgress {
+    files: Vec<(i64, String)>,
+    /// Sources with pictured pages still to read, the latest to report last.
+    scans: Vec<Scanned>,
+}
+
+struct Scanned {
+    source_id: i64,
+    name: String,
+    done: usize,
+    total: usize,
+}
 
 impl InProgress {
     pub fn queued(&mut self, source_id: i64, name: String) {
         self.gone(source_id);
-        self.0.push((source_id, name));
+        self.files.push((source_id, name));
+    }
+
+    /// Pictured pages of a source are being read. A source queued again when
+    /// its document was opened is first heard of here.
+    pub fn scanning(&mut self, source_id: i64, name: String, done: usize, total: usize) {
+        self.scanned(source_id);
+        if done < total {
+            self.scans.push(Scanned { source_id, name, done, total });
+        }
+    }
+
+    /// A source has no pictured pages left to read. False when it had none.
+    pub fn scanned(&mut self, source_id: i64) -> bool {
+        let before = self.scans.len();
+        self.scans.retain(|s| s.source_id != source_id);
+        self.scans.len() < before
     }
 
     /// A source failed or left the document. False when it was not counted.
     pub fn gone(&mut self, source_id: i64) -> bool {
-        let before = self.0.len();
-        self.0.retain(|(id, _)| *id != source_id);
-        self.0.len() < before
+        let scanned = self.scanned(source_id);
+        let before = self.files.len();
+        self.files.retain(|(id, _)| *id != source_id);
+        self.files.len() < before || scanned
     }
 
     /// The indexer has nothing left to do.
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.files.clear();
+        self.scans.clear();
     }
 
     pub fn status(&self) -> Option<String> {
-        match self.0.as_slice() {
+        if let Some(s) = self.scans.last() {
+            let key = if s.total == 1 { "source.scanning_one" } else { "source.scanning" };
+            let (done, total) = (s.done.to_string(), s.total.to_string());
+            return Some(tf(key, &[("name", &s.name), ("done", &done), ("total", &total)]));
+        }
+        match self.files.as_slice() {
             [] => None,
             [(_, name)] => Some(tf("source.indexing", &[("name", name)])),
             many => Some(tf("source.indexing_many", &[("count", &many.len().to_string())])),
@@ -358,6 +392,26 @@ mod tests {
         assert_eq!(sources.status().as_deref(), Some("Indexing b.txt"));
         sources.clear();
         assert_eq!(sources.status(), None);
+    }
+
+    #[test]
+    fn the_status_says_how_far_a_scan_has_got() {
+        let mut sources = InProgress::default();
+        sources.queued(1, "a.txt".into());
+        sources.queued(2, "b.pdf".into());
+        sources.scanning(2, "b.pdf".into(), 0, 300);
+        assert_eq!(sources.status().as_deref(), Some("0 of 300 scanned pages read in b.pdf"));
+        sources.scanning(2, "b.pdf".into(), 12, 300);
+        assert_eq!(sources.status().as_deref(), Some("12 of 300 scanned pages read in b.pdf"));
+        // One queued again on opening was never counted as a file.
+        sources.scanning(3, "c.pdf".into(), 0, 1);
+        assert_eq!(sources.status().as_deref(), Some("Reading a scanned page in c.pdf"));
+        assert!(sources.gone(3));
+        sources.scanning(2, "b.pdf".into(), 300, 300);
+        assert_eq!(sources.status().as_deref(), Some("Indexing 2 files"));
+        sources.scanning(2, "b.pdf".into(), 1, 3);
+        assert!(sources.scanned(2));
+        assert_eq!(sources.status().as_deref(), Some("Indexing 2 files"));
     }
 
     #[test]
