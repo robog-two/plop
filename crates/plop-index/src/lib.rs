@@ -9,6 +9,8 @@ pub mod db;
 pub mod epub;
 pub mod import;
 pub mod markup;
+#[cfg(target_os = "macos")]
+mod ocr;
 pub mod ocr_layout;
 #[cfg(target_os = "macos")]
 pub mod pdf;
@@ -17,6 +19,8 @@ pub mod pool;
 pub mod resources;
 pub mod search;
 pub mod split;
+#[cfg(all(test, target_os = "macos"))]
+mod testpdf;
 pub mod watch;
 pub mod worker;
 
@@ -85,6 +89,8 @@ pub enum IndexError {
     Locked,
     #[error("the file is damaged: {0}")]
     Malformed(String),
+    #[error("reading a scanned page: {0}")]
+    Recognition(String),
     #[error("stopped")]
     Stopped,
 }
