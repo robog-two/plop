@@ -17,6 +17,10 @@ impl Embedder for Watching {
     }
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vector>, EmbedError> {
+        self.inner.embed(texts)
+    }
+
+    fn embed_background(&self, texts: &[&str]) -> Result<Vec<Vector>, EmbedError> {
         self.lowered.store(resources::thread_is_lowered(), Ordering::SeqCst);
         self.inner.embed(texts)
     }
@@ -24,7 +28,7 @@ impl Embedder for Watching {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn the_indexer_thread_is_lowered_and_the_caller_is_not() {
+fn indexing_is_lowered_and_the_caller_is_not() {
     let dir = std::env::temp_dir().join(format!("plop-priority-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

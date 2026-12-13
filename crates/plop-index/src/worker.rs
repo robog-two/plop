@@ -632,7 +632,7 @@ impl Worker {
             return Ok(false);
         }
         let texts: Vec<&str> = pending.iter().map(|(_, t)| t.as_str()).collect();
-        let vectors = self.embedder.embed(&texts)?;
+        let vectors = self.embedder.embed_background(&texts)?;
         let items: Vec<(String, Vec<f32>)> = pending.iter().map(|(h, _)| h.clone()).zip(vectors).collect();
         db::store_vectors(&mut self.conn, &model, &items)?;
         let remaining = db::pending_count(&self.conn, &model)?;

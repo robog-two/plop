@@ -59,14 +59,21 @@ impl Embedder for Handle {
     }
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vector>, EmbedError> {
+        self.loaded()?.embed(texts)
+    }
+
+    fn embed_background(&self, texts: &[&str]) -> Result<Vec<Vector>, EmbedError> {
+        self.loaded()?.embed_background(texts)
+    }
+}
+
+impl Handle {
+    /// The model, once loaded. Waits for it when this handle is one that waits.
+    fn loaded(&self) -> Result<Arc<dyn Embedder>, EmbedError> {
         let mut state = self.shared.state.lock().unwrap();
         loop {
             match &*state {
-                State::Ready(e) => {
-                    let e = e.clone();
-                    drop(state);
-                    return e.embed(texts);
-                }
+                State::Ready(e) => return Ok(e.clone()),
                 State::Failed(why) => return Err(EmbedError::Runtime(why.clone())),
                 State::Loading if self.wait => state = self.shared.changed.wait(state).unwrap(),
                 State::Loading => return Err(EmbedError::Runtime("the model is still loading".into())),

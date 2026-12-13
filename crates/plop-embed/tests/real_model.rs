@@ -46,3 +46,18 @@ fn split_batches_give_each_text_its_own_vector() {
         assert!(dot(v, &e.embed(&[*text]).unwrap()[0]) > 0.99);
     }
 }
+
+#[test]
+fn indexing_runs_give_the_same_vectors_as_searches() {
+    let Some(dir) = model_dir() else {
+        eprintln!("model absent, skipped");
+        return;
+    };
+    let e = GraniteEmbedder::load(&dir).unwrap();
+    let texts = ["Coffee drinkers showed better alertness in the morning.", "The tax deadline moves to April."];
+    let searched = e.embed(&texts).unwrap();
+    let indexed = e.embed_background(&texts).unwrap();
+    for (a, b) in searched.iter().zip(&indexed) {
+        assert!(dot(a, b) > 0.999);
+    }
+}
