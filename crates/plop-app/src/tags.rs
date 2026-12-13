@@ -230,11 +230,11 @@ pub(crate) fn tag_name(open: &str) -> &str {
 }
 
 /// Closing tags for `open`, innermost first, leaving the first `keep` open.
-fn closers(open: &[String], keep: usize) -> String {
+pub(crate) fn closers(open: &[String], keep: usize) -> String {
     open[keep.min(open.len())..].iter().rev().map(|t| format!("</{}>", tag_name(t))).collect()
 }
 
-fn openers(open: &[String], skip: usize) -> String {
+pub(crate) fn openers(open: &[String], skip: usize) -> String {
     open[skip.min(open.len())..].concat()
 }
 

@@ -17,7 +17,7 @@
 
 use std::ops::Range;
 
-use crate::tags::{normalize, open_tags, parse, read_entity, read_tag, tag_name, Doc, KNOWN_TAGS};
+use crate::tags::{closers, normalize, open_tags, openers, parse, read_entity, read_tag, tag_name, Doc, KNOWN_TAGS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inline {
@@ -390,6 +390,217 @@ pub fn insert_styled(doc: &Doc, range: &Range<usize>, text: &str, pending: Pendi
     raw
 }
 
+/// What goes on the clipboard next to the plain text, so a paste inside Plop
+/// can keep styles. The first line marks it as Plop's own, so metadata from
+/// another app is ignored.
+const CLIP_MARK: &str = "plop-styled-text-v1\n";
+
+pub fn clip_metadata(fragment: &str) -> String {
+    format!("{CLIP_MARK}{fragment}")
+}
+
+/// The styled fragment for a paste, when the metadata is Plop's own and its
+/// visible text is exactly the text on the clipboard. Unknown tags are
+/// dropped, so a damaged fragment cannot unbalance the document.
+pub fn fragment_from_clip(metadata: Option<&str>, clip_text: &str) -> Option<String> {
+    let fragment = clean_fragment(metadata?.strip_prefix(CLIP_MARK)?);
+    (parse(&fragment).vis == clip_text).then_some(fragment)
+}
+
+/// Keeps known tags and text, drops everything else, and tidies the result.
+fn clean_fragment(fragment: &str) -> String {
+    let toks: Vec<Tok> = tokenize(fragment).into_iter().filter(|t| !matches!(t, Tok::Hidden(_))).collect();
+    normalize(&render(&toks))
+}
+
+fn run_tags(style: &crate::tags::Style) -> (String, String) {
+    let (mut open, mut close) = (String::new(), String::new());
+    if style.bold {
+        open.push_str("<Bold>");
+        close.insert_str(0, "</Bold>");
+    }
+    if style.italic {
+        open.push_str("<Italic>");
+        close.insert_str(0, "</Italic>");
+    }
+    if let Some(crate::tags::Rgb(r, g, b)) = style.color {
+        open.push_str(&format!("<Color value=\"rgb({r},{g},{b})\">"));
+        close.insert_str(0, "</Color>");
+    }
+    (open, close)
+}
+
+/// The raw text for a visible range, to carry on the clipboard. Every line
+/// is balanced on its own. A heading is kept only for a line whose whole text
+/// is in the range. Unknown tags and bubbles are left out. The visible text of
+/// the result is the visible text of the range.
+pub fn copy_fragment(doc: &Doc, range: &Range<usize>) -> String {
+    if doc.reveal || range.is_empty() {
+        return String::new();
+    }
+    let line_start = doc.vis[..range.start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = doc.vis[range.end..].find('\n').map_or(doc.vis.len(), |i| range.end + i);
+    let mut lines: Vec<Vec<&crate::tags::Atom>> = vec![Vec::new()];
+    for atom in doc.atoms.iter().filter(|a| a.vis.start >= range.start && a.vis.end <= range.end) {
+        if &doc.vis[atom.vis.clone()] == "\n" {
+            lines.push(Vec::new());
+        } else {
+            lines.last_mut().unwrap().push(atom);
+        }
+    }
+    let count = lines.len();
+    let out: Vec<String> = lines
+        .iter()
+        .enumerate()
+        .map(|(n, atoms)| {
+            let (Some(first), Some(last)) = (atoms.first(), atoms.last()) else { return String::new() };
+            let whole = (n > 0 || first.vis.start == line_start) && (n + 1 < count || last.vis.end == line_end);
+            let mut text = String::new();
+            let mut at = 0;
+            while at < atoms.len() {
+                let style = &atoms[at].style;
+                let mut end = at;
+                while end + 1 < atoms.len() && same_inline(&atoms[end + 1].style, style) {
+                    end += 1;
+                }
+                let (open, close) = run_tags(style);
+                text.push_str(&open);
+                for a in &atoms[at..=end] {
+                    text.push_str(&crate::tags::escape(&doc.vis[a.vis.clone()]));
+                }
+                text.push_str(&close);
+                at = end + 1;
+            }
+            match first.style.heading {
+                level @ 1..=3 if whole => format!("<H{level}>{text}</H{level}>"),
+                _ => text,
+            }
+        })
+        .collect();
+    normalize(&out.join("\n"))
+}
+
+fn same_inline(a: &crate::tags::Style, b: &crate::tags::Style) -> bool {
+    a.bold == b.bold && a.italic == b.italic && a.color == b.color
+}
+
+/// The result of putting a fragment into a document.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Pasted {
+    pub raw: String,
+    /// Visible offset just after the pasted text.
+    pub caret: usize,
+}
+
+/// One line of a fragment: its heading and its inline tags without the heading.
+fn fragment_lines(fragment: &str) -> Vec<(u8, String)> {
+    clean_fragment(fragment)
+        .split('\n')
+        .map(|line| {
+            let toks = tokenize(line);
+            let mut stack = Vec::new();
+            let mut level = 0;
+            let mut kept = Vec::new();
+            for tok in toks {
+                track(&mut stack, &tok);
+                if level == 0 && matches!(tok, Tok::Char(..)) {
+                    level = heading_in(&stack);
+                }
+                if !matches!(&tok, Tok::Open(n, _) | Tok::Close(n) if matches!(n.as_str(), "H1" | "H2" | "H3")) {
+                    kept.push(tok);
+                }
+            }
+            (level, normalize(&render(&kept)))
+        })
+        .collect()
+}
+
+fn is_heading_open(tag: &str) -> bool {
+    matches!(tag_name(tag), "H1" | "H2" | "H3")
+}
+
+fn wrap_heading(level: u8, inline: &str) -> String {
+    if level > 0 && !inline.is_empty() {
+        format!("<H{level}>{inline}</H{level}>")
+    } else {
+        inline.to_string()
+    }
+}
+
+fn close_all(open: &[String]) -> String {
+    open.iter().rev().map(|t| format!("</{}>", tag_name(t))).collect()
+}
+
+/// Replaces a visible range with a fragment made by `copy_fragment`. The text
+/// looks as it did when copied, whatever is around it. A heading of the
+/// fragment applies only to a line the pasted text fills: the first line when
+/// nothing comes before it (and nothing after it, unless the paste has more
+/// lines), the last line when nothing comes after it, and every line between.
+/// Other lines keep the heading they had. Not for use while codes are shown.
+pub fn insert_fragment(doc: &Doc, range: &Range<usize>, fragment: &str) -> Pasted {
+    let lines = fragment_lines(fragment);
+    let plain_len = parse(&clean_fragment(fragment)).vis.len();
+    let caret = range.start + plain_len;
+    // Remove the range first, which also settles line joins and stray brackets.
+    let raw0 = doc.replace(range.clone(), "");
+    let doc0 = parse(&raw0);
+    let at = doc0.vis_to_raw_insert(range.start);
+    let line_raw = raw0[..at].rfind('\n').map_or(0, |i| i + 1);
+    let vis_line = doc0.vis[..range.start].rfind('\n').map_or(0, |i| i + 1);
+    let prefix_empty = vis_line == range.start;
+    let suffix_empty = doc0.vis[range.start..].starts_with('\n') || range.start == doc0.vis.len();
+    let ctx = open_tags(&raw0[..at]);
+    let lead = ctx.iter().take_while(|t| is_heading_open(t)).count();
+    let inline_ctx = &ctx[lead..];
+    let wrap_inline = |inline: &str| format!("{}{}{}", closers(inline_ctx, 0), inline, openers(inline_ctx, 0));
+    let multi = lines.len() > 1;
+    let (level0, inline0) = &lines[0];
+    let fill_first = prefix_empty && *level0 > 0 && (multi || suffix_empty);
+
+    let mut out;
+    let first_ctx: Vec<String> = if fill_first {
+        out = raw0[..line_raw].to_string();
+        let head = format!("<H{level0}>");
+        out.push_str(&head);
+        vec![head]
+    } else {
+        out = raw0[..at].to_string();
+        ctx.clone()
+    };
+    let first_inline_ctx: Vec<String> = first_ctx.iter().filter(|t| !is_heading_open(t)).cloned().collect();
+    out.push_str(&closers(&first_inline_ctx, 0));
+    out.push_str(inline0);
+    out.push_str(&openers(&first_inline_ctx, 0));
+    if !multi {
+        if fill_first {
+            out.push_str(&format!("</H{level0}>"));
+        }
+        out.push_str(&raw0[at..]);
+        return Pasted { raw: normalize(&out), caret };
+    }
+    out.push_str(&close_all(&first_ctx));
+    out.push('\n');
+    for (level, inline) in &lines[1..lines.len() - 1] {
+        out.push_str(&wrap_heading(*level, inline));
+        out.push('\n');
+    }
+    let (level_last, inline_last) = lines.last().unwrap();
+    let rest = &raw0[at..];
+    let (rest_line, after) = rest.split_at(rest.find('\n').unwrap_or(rest.len()));
+    if suffix_empty && *level_last > 0 {
+        // The line holds only the pasted text, so it takes the heading. What
+        // is left of the old line is only closing tags.
+        out.push_str(&wrap_heading(*level_last, inline_last));
+        out.push_str(after);
+    } else {
+        out.push_str(&openers(&ctx, 0));
+        out.push_str(&wrap_inline(inline_last));
+        out.push_str(rest_line);
+        out.push_str(after);
+    }
+    Pasted { raw: normalize(&out), caret }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,5 +824,178 @@ mod tests {
         assert_eq!(flags[5..], [n, n, n, n, n]);
         assert_eq!(parse(&c).vis, d.vis);
         assert_eq!(normalize(&c), c);
+    }
+
+    // Copy and paste of styled fragments.
+
+    fn copy(raw: &str, range: Range<usize>) -> String {
+        let d = doc(raw);
+        let f = copy_fragment(&d, &range);
+        assert_eq!(normalize(&f), f, "fragment not normalized");
+        assert_eq!(parse(&f).vis, d.vis[range], "fragment text differs");
+        f
+    }
+
+    /// Pastes and checks the visible text, the caret and that the result is tidy.
+    fn paste(raw: &str, range: Range<usize>, fragment: &str) -> String {
+        let d = doc(raw);
+        let p = insert_fragment(&d, &range, fragment);
+        let mut want = d.vis.clone();
+        want.replace_range(range.clone(), &parse(fragment).vis);
+        assert_eq!(normalize(&p.raw), p.raw, "not normalized");
+        assert_eq!(parse(&p.raw).vis, want, "visible text wrong");
+        assert_eq!(p.caret, range.start + parse(fragment).vis.len());
+        p.raw
+    }
+
+    #[test]
+    fn copy_partial_bold_and_plain() {
+        assert_eq!(copy("a<Bold>bcd</Bold>e", 0..3), "a<Bold>bc</Bold>");
+        assert_eq!(copy("a<Bold>bcd</Bold>e", 2..5), "<Bold>cd</Bold>e");
+    }
+
+    #[test]
+    fn copy_keeps_nested_styles_and_color() {
+        let raw = format!("<Bold><Italic>{RED}ab</Color></Italic></Bold>");
+        let f = copy(&raw, 0..2);
+        let s = styles(&f);
+        assert!(s.iter().all(|x| x.bold && x.italic && x.color.is_some()));
+    }
+
+    #[test]
+    fn copy_escapes_and_multibyte() {
+        assert_eq!(copy("<Bold>a<b&c</Bold>", 0..5), "<Bold>a&lt;b&amp;c</Bold>");
+        let f = copy("é<Bold>😀 x</Bold>", 0..8);
+        assert_eq!(f, "é<Bold>😀 x</Bold>");
+        assert_eq!(copy("é<Bold>😀</Bold>", 2..6), "<Bold>😀</Bold>");
+    }
+
+    #[test]
+    fn copy_heading_only_for_whole_lines() {
+        assert_eq!(copy("<H1>Title</H1>", 0..5), "<H1>Title</H1>");
+        assert_eq!(copy("<H1>Title</H1>", 1..5), "itle");
+        assert_eq!(copy("<H1>Title</H1>", 0..3), "Tit");
+        // A range that stops at the end of a line holds the whole last line.
+        assert_eq!(copy("a\n<H2>bc</H2>\nd", 0..4), "a\n<H2>bc</H2>");
+        assert_eq!(copy("a\n<H2>bc</H2>\nd", 0..3), "a\nb");
+        assert_eq!(copy("<H1>x<Bold>y</Bold></H1>", 0..2), "<H1>x<Bold>y</Bold></H1>");
+    }
+
+    #[test]
+    fn copy_multi_line_with_empty_line() {
+        let f = copy("<Bold>ab</Bold>\n\n<Bold>cd</Bold>", 1..5);
+        assert_eq!(f, "<Bold>b</Bold>\n\n<Bold>c</Bold>");
+    }
+
+    #[test]
+    fn copy_drops_unknown_tags_and_bubbles() {
+        let raw = "a<Bubble id=\"3\">b<Foo>c</Foo></Bubble><Bold>d</Bold>";
+        let f = copy(raw, 0..4);
+        assert_eq!(f, "abc<Bold>d</Bold>");
+        // A fragment from outside is cleaned the same way.
+        let d = doc("xy");
+        let p = insert_fragment(&d, &(1..1), "<Foo>a</Foo><Bubble>b</Bubble>");
+        assert_eq!(p.raw, "xaby");
+    }
+
+    #[test]
+    fn paste_styled_into_plain_and_plain_into_bold() {
+        assert_eq!(paste("abcd", 2..2, "<Bold>XY</Bold>"), "ab<Bold>XY</Bold>cd");
+        // Copied plain text stays plain inside a bold run.
+        assert_eq!(paste("<Bold>abcd</Bold>", 2..2, "XY"), "<Bold>ab</Bold>XY<Bold>cd</Bold>");
+        // Bold copied into italic keeps its own look and the italic around.
+        assert_eq!(paste("<Italic>abcd</Italic>", 4..4, "<Bold>X</Bold>"), "<Italic>abcd</Italic><Bold>X</Bold>");
+    }
+
+    #[test]
+    fn paste_replaces_a_range_and_places_the_caret() {
+        let raw = paste("a<Bold>bcd</Bold>e", 1..4, "é<Italic>😀</Italic>");
+        assert_eq!(raw, "aé<Italic>😀</Italic>e");
+    }
+
+    #[test]
+    fn paste_escapes_survive() {
+        assert_eq!(paste("xy", 1..1, "&lt;<Bold>&amp;</Bold>"), "x&lt;<Bold>&amp;</Bold>y");
+    }
+
+    #[test]
+    fn paste_heading_line_rules() {
+        // On an empty line it makes a heading.
+        assert_eq!(paste("", 0..0, "<H1>Title</H1>"), "<H1>Title</H1>");
+        assert_eq!(paste("a\n\nb", 2..2, "<H2>T</H2>"), "a\n<H2>T</H2>\nb");
+        // In the middle of a line with text it does not change the heading.
+        assert_eq!(paste("abcd", 2..2, "<H1>T</H1>"), "abTcd");
+        assert_eq!(paste("<H3>abcd</H3>", 2..2, "<H1>T</H1>"), "<H3>abTcd</H3>");
+        // After the text of a body line, or before it, also no heading.
+        assert_eq!(paste("abcd", 4..4, "<H1>T</H1>"), "abcdT");
+        assert_eq!(paste("abcd", 0..0, "<H1>T</H1>"), "Tabcd");
+    }
+
+    #[test]
+    fn paste_multi_line_keeps_middle_headings() {
+        let frag = "x\n<H1>Mid</H1>\ny\n<H2>Last</H2>";
+        // Into the middle of a body line: ends are joined to the text around.
+        let raw = paste("abcd", 2..2, frag);
+        assert_eq!(raw, "abx\n<H1>Mid</H1>\ny\nLastcd");
+        // Into a heading line, the first and last line keep that heading.
+        let raw = paste("<H3>abcd</H3>", 2..2, "x\n<H1>Mid</H1>\ny");
+        assert_eq!(raw, "<H3>abx</H3>\n<H1>Mid</H1>\n<H3>ycd</H3>");
+        // On an empty line the heading lines at the ends are made too.
+        let raw = paste("", 0..0, "<H1>A</H1>\n\n<H2>B</H2>");
+        assert_eq!(raw, "<H1>A</H1>\n\n<H2>B</H2>");
+        // A body line in the middle of a heading target has no heading.
+        let raw = paste("<H1>ab</H1>", 1..1, "p\nq\nr");
+        assert_eq!(raw, "<H1>ap</H1>\nq\n<H1>rb</H1>");
+    }
+
+    #[test]
+    fn paste_multi_line_in_bold_text() {
+        let raw = paste("<Bold>abcd</Bold>", 2..2, "x\n<Italic>y</Italic>\n\nz");
+        assert_eq!(raw, "<Bold>ab</Bold>x\n<Italic>y</Italic>\n\nz<Bold>cd</Bold>");
+    }
+
+    #[test]
+    fn paste_heading_line_at_start_of_text_in_multi_paste() {
+        // First pasted line is a whole heading line placed at the start of a line.
+        assert_eq!(paste("abc", 0..0, "<H1>T</H1>\nx"), "<H1>T</H1>\nxabc");
+        // At the end of a line, a last heading line fills the line.
+        assert_eq!(paste("abc", 3..3, "x\n<H1>T</H1>"), "abcx\n<H1>T</H1>");
+    }
+
+    #[test]
+    fn paste_over_a_range_across_lines() {
+        let raw = paste("<H1>ab</H1>\ncd", 1..4, "<Bold>X</Bold>");
+        assert_eq!(raw, "<H1>a<Bold>X</Bold>d</H1>");
+    }
+
+    #[test]
+    fn paste_leaves_unknown_tags_around_alone() {
+        let raw = "<Bubble id=\"1\">ab</Bubble><Foo>cd</Foo>";
+        let out = paste(raw, 2..2, "<Bold>X</Bold>");
+        assert!(out.contains("<Bubble id=\"1\">") && out.contains("<Foo>"));
+        assert_eq!(parse(&out).vis, "abXcd");
+    }
+
+    #[test]
+    fn round_trip_copy_then_paste() {
+        let src = "é<Bold>a<b</Bold>\n<H1>head</H1>\n<Italic>😀z</Italic>";
+        let d = doc(src);
+        let f = copy_fragment(&d, &(0..d.vis.len()));
+        assert_eq!(f, src.replace("a<b", "a&lt;b"));
+        let out = paste("", 0..0, &f);
+        assert_eq!(out, f);
+    }
+
+    #[test]
+    fn clip_metadata_checks() {
+        let meta = clip_metadata("<Bold>a</Bold>");
+        assert_eq!(fragment_from_clip(Some(&meta), "a").as_deref(), Some("<Bold>a</Bold>"));
+        // Text that differs from the clipboard text, other apps and none.
+        assert_eq!(fragment_from_clip(Some(&meta), "b"), None);
+        assert_eq!(fragment_from_clip(Some("{\"zed\":1}"), "a"), None);
+        assert_eq!(fragment_from_clip(None, "a"), None);
+        // Tags we do not know are dropped from the fragment.
+        let odd = clip_metadata("<Bubble>a</Bubble>");
+        assert_eq!(fragment_from_clip(Some(&odd), "a").as_deref(), Some("a"));
     }
 }
