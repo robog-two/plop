@@ -4,6 +4,7 @@
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Command {
+    About,
     Quit,
     Close,
     Minimize,
@@ -86,7 +87,7 @@ fn implemented(command: Command) -> bool {
 
 /// Commands that act on the front document.
 fn needs_document(command: Command) -> bool {
-    !matches!(command, Command::Quit)
+    !matches!(command, Command::About | Command::Quit)
 }
 
 fn is_format(command: Command) -> bool {
@@ -115,7 +116,11 @@ pub fn menus(state: State) -> Vec<Menu> {
         Menu {
             label: "app.name",
             enabled: true,
-            entries: vec![item("menu.quit", Command::Quit, Some("cmd-q"), state)],
+            entries: vec![
+                item("menu.about", Command::About, None, state),
+                Entry::Separator,
+                item("menu.quit", Command::Quit, Some("cmd-q"), state),
+            ],
         },
         Menu {
             label: "menu.file",
@@ -268,6 +273,14 @@ mod tests {
     }
 
     #[test]
+    fn the_app_menu_starts_with_about_and_ends_with_quit() {
+        let app = &menus(NONE)[0];
+        assert!(matches!(&app.entries[0], Entry::Item(i) if i.command == Command::About && i.enabled));
+        assert_eq!(app.entries[1], Entry::Separator);
+        assert!(matches!(&app.entries[2], Entry::Item(i) if i.command == Command::Quit));
+    }
+
+    #[test]
     fn the_file_menu_holds_the_five_words_in_order() {
         let file = &menus(OPEN)[1];
         let labels: Vec<_> = file
@@ -322,7 +335,7 @@ mod tests {
         let commands: Vec<_> = m.iter().flat_map(items).map(|i| i.command).collect();
         let unique: HashSet<_> = commands.iter().collect();
         assert_eq!(commands.len(), unique.len());
-        assert_eq!(commands.len(), 22);
+        assert_eq!(commands.len(), 23);
     }
 
     #[test]
@@ -383,10 +396,10 @@ mod tests {
     }
 
     #[test]
-    fn document_items_are_disabled_without_a_document_and_quit_stays() {
+    fn document_items_are_disabled_without_a_document_and_about_and_quit_stay() {
         let m = menus(NONE);
         for i in m.iter().flat_map(items) {
-            assert_eq!(i.enabled, i.command == Command::Quit, "{:?}", i.command);
+            assert_eq!(i.enabled, matches!(i.command, Command::About | Command::Quit), "{:?}", i.command);
         }
     }
 

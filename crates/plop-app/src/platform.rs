@@ -9,10 +9,11 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 
 use gpui::Window;
-use objc2::rc::Retained;
+use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{class, msg_send, sel};
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize, NSString};
+use plop_app::about::Credits;
 use plop_app::bubble_layout::Rect;
 use plop_app::links::extract_url;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -557,6 +558,65 @@ pub fn is_file_package(path: &str) -> bool {
     }
 }
 
+// The About screen is the standard macOS panel, which takes the icon, name and
+// version from the bundle. We add the credits under them.
+
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {
+    static NSAboutPanelOptionCredits: &'static NSString;
+    static NSFontAttributeName: &'static NSString;
+    static NSForegroundColorAttributeName: &'static NSString;
+    static NSLinkAttributeName: &'static NSString;
+    static NSParagraphStyleAttributeName: &'static NSString;
+}
+
+const NS_TEXT_ALIGNMENT_CENTER: isize = 1;
+
+/// The credits as AppKit's styled text. The colour is a system one, which
+/// follows light and dark mode.
+fn styled_credits(credits: &Credits) -> Retained<AnyObject> {
+    unsafe {
+        let text = NSString::from_str(&credits.text);
+        let styled: Allocated<AnyObject> = msg_send![class!(NSMutableAttributedString), alloc];
+        let styled: Retained<AnyObject> = msg_send![styled, initWithString: &*text];
+        let all = NSRange::new(0, text.length());
+
+        let size: f64 = msg_send![class!(NSFont), smallSystemFontSize];
+        let font: Retained<AnyObject> = msg_send![class!(NSFont), systemFontOfSize: size];
+        let color: Retained<AnyObject> = msg_send![class!(NSColor), labelColor];
+        let paragraph: Retained<AnyObject> = msg_send![class!(NSMutableParagraphStyle), new];
+        let _: () = msg_send![&*paragraph, setAlignment: NS_TEXT_ALIGNMENT_CENTER];
+        for (name, value) in [
+            (NSFontAttributeName, &font),
+            (NSForegroundColorAttributeName, &color),
+            (NSParagraphStyleAttributeName, &paragraph),
+        ] {
+            let _: () = msg_send![&*styled, addAttribute: name, value: &**value, range: all];
+        }
+
+        for link in &credits.links {
+            let url = NSString::from_str(&link.url);
+            let url: Option<Retained<AnyObject>> = msg_send![class!(NSURL), URLWithString: &*url];
+            let Some(url) = url else { continue };
+            let range = NSRange::new(link.start, link.len);
+            let _: () = msg_send![&*styled, addAttribute: NSLinkAttributeName, value: &*url, range: range];
+        }
+        styled
+    }
+}
+
+/// Opens the About panel, or brings it forward. Must be called on the main
+/// thread.
+pub fn show_about(credits: &Credits) {
+    unsafe {
+        let styled = styled_credits(credits);
+        let options: Retained<AnyObject> =
+            msg_send![class!(NSDictionary), dictionaryWithObject: &*styled, forKey: NSAboutPanelOptionCredits];
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![app, orderFrontStandardAboutPanelWithOptions: &*options];
+    }
+}
+
 // Dragged links.
 //
 // GPUI registers its window for file drops only. A drag from a browser carries
@@ -909,6 +969,31 @@ mod tests {
         assert!(!merge(&mut list, 1, Some(Rect::new(0.0, 0.0, 99.0, 10.0)), None));
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].frame, Some(Rect::new(0.0, 0.0, 99.0, 10.0)));
+    }
+
+    /// The value of one attribute at a place in the styled text.
+    fn attribute(styled: &AnyObject, name: &NSString, at: usize) -> Option<Retained<AnyObject>> {
+        let none = std::ptr::null_mut::<NSRange>();
+        unsafe { msg_send![styled, attribute: name, atIndex: at, effectiveRange: none] }
+    }
+
+    fn description(object: &AnyObject) -> String {
+        let text: Retained<NSString> = unsafe { msg_send![object, description] };
+        text.to_string()
+    }
+
+    #[test]
+    fn the_about_credits_carry_links_and_an_adaptive_colour() {
+        let credits = plop_app::about::credits();
+        let styled = styled_credits(&credits);
+        let color: Retained<AnyObject> = unsafe { msg_send![class!(NSColor), labelColor] };
+        for at in 0..credits.text.encode_utf16().count() {
+            let link = credits.links.iter().find(|l| (l.start..l.start + l.len).contains(&at));
+            let found = attribute(&styled, unsafe { NSLinkAttributeName }, at);
+            assert_eq!(found.map(|u| description(&u)), link.map(|l| l.url.clone()), "at {at}");
+            let found = attribute(&styled, unsafe { NSForegroundColorAttributeName }, at).unwrap();
+            assert_eq!(description(&found), description(&color), "at {at}");
+        }
     }
 
     #[test]

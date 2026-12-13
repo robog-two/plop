@@ -42,6 +42,7 @@ format = "Format"
 view = "View"
 window = "Window"
 quit = "Quit {name}"
+about = "About {name}"
 
 [window]
 minimize = "Minimize"
