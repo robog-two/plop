@@ -29,12 +29,42 @@ pub fn hash_text(text: &str) -> String {
 }
 
 pub fn hash_bytes(bytes: &[u8]) -> String {
-    let mut h = 0xcbf29ce484222325u64;
+    format!("{:016x}", fnv(FNV_START, bytes))
+}
+
+/// How much of a file is held while it is hashed or copied.
+const CHUNK: usize = 64 * 1024;
+
+const FNV_START: u64 = 0xcbf29ce484222325;
+
+fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
     for b in bytes {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    format!("{h:016x}")
+    h
+}
+
+/// Copies everything from `from` to `to` a chunk at a time, and returns the
+/// same hash `hash_bytes` gives for it.
+pub fn copy_hashing(mut from: impl std::io::Read, mut to: impl std::io::Write) -> std::io::Result<String> {
+    let mut chunk = vec![0u8; CHUNK];
+    let mut h = FNV_START;
+    loop {
+        let n = match from.read(&mut chunk) {
+            Ok(0) => return Ok(format!("{h:016x}")),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        h = fnv(h, &chunk[..n]);
+        to.write_all(&chunk[..n])?;
+    }
+}
+
+/// `hash_bytes` of a file, without loading it whole.
+pub fn hash_file(path: &std::path::Path) -> std::io::Result<String> {
+    copy_hashing(std::fs::File::open(path)?, std::io::sink())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -58,3 +88,19 @@ pub enum IndexError {
 }
 
 pub type Result<T> = std::result::Result<T, IndexError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_never_change_and_streaming_gives_the_same_ones() {
+        assert_eq!(hash_bytes(b""), "cbf29ce484222325");
+        assert_eq!(hash_text("a"), "af63dc4c8601ec8c");
+        assert_eq!(hash_bytes(b"foobar"), "85944171f73967e8");
+        let long: Vec<u8> = (0..3 * CHUNK + 7).map(|i| (i % 251) as u8).collect();
+        let mut copy = Vec::new();
+        assert_eq!(copy_hashing(long.as_slice(), &mut copy).unwrap(), hash_bytes(&long));
+        assert_eq!(copy, long);
+    }
+}

@@ -5,7 +5,7 @@
 use crate::db::{self, ErrorKind, NewParagraph, NewSource, Source};
 use crate::import::importer_for;
 use crate::watch::{self, Action, Entry, FolderWatch, Known, Record};
-use crate::{hash_bytes, resources, split, IndexError, Result};
+use crate::{copy_hashing, hash_file, resources, split, IndexError, Result};
 use plop_embed::Embedder;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -357,8 +357,7 @@ impl Worker {
 
     fn add(&mut self, path: &Path) {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let Ok(bytes) = std::fs::read(path) else { return self.fail_copy(name) };
-        let hash = hash_bytes(&bytes);
+        let Ok(hash) = hash_file(path) else { return self.fail_copy(name) };
         match db::source_id_by_hash(&self.conn, &hash) {
             Ok(Some(id)) => {
                 // Dropping a file that failed before, and is readable now, tries it again.
@@ -371,7 +370,8 @@ impl Worker {
             Ok(None) => {}
             Err(_) => return self.fail_copy(name),
         }
-        let Ok(rel) = self.copy_into_package(&name, &bytes) else { return self.fail_copy(name) };
+        // The record takes the hash of what was copied, in case the file changed meanwhile.
+        let Ok((rel, hash)) = self.copy_into_package(path, &name, &hash) else { return self.fail_copy(name) };
         let ext = Path::new(&name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         // The copy is recorded with its own size and time, so the next folder comparison finds nothing to do.
         let (size, mtime) = std::fs::metadata(self.package.join(&rel)).map(|m| watch::stat_of(&m)).map(|(a, b)| (Some(a), Some(b))).unwrap_or((None, None));
@@ -388,9 +388,10 @@ impl Worker {
         }
     }
 
-    /// Writes the bytes to sources/<name>, choosing "name 2.ext" and so on
-    /// when a different file already has that name. Returns the relative path.
-    fn copy_into_package(&self, name: &str, bytes: &[u8]) -> std::io::Result<String> {
+    /// Copies the file at `from` to sources/<name>, choosing "name 2.ext" and so
+    /// on when a different file already has that name. `hash` is the file's.
+    /// Returns the relative path and the hash of the copy.
+    fn copy_into_package(&self, from: &Path, name: &str, hash: &str) -> std::io::Result<(String, String)> {
         let dir = self.package.join("sources");
         std::fs::create_dir_all(&dir)?;
         let p = Path::new(name);
@@ -401,15 +402,17 @@ impl Worker {
             let candidate = if n == 1 { name.to_string() } else { format!("{stem} {n}{ext}") };
             let target = dir.join(&candidate);
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    f.write_all(bytes)?;
-                    return Ok(format!("sources/{candidate}"));
+                Ok(f) => {
+                    let copied = std::fs::File::open(from).and_then(|source| copy_hashing(source, f));
+                    if copied.is_err() {
+                        let _ = std::fs::remove_file(&target);
+                    }
+                    return Ok((format!("sources/{candidate}"), copied?));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     // A leftover from a stopped copy with the same bytes can be reused.
-                    if std::fs::read(&target).map(|b| b == bytes).unwrap_or(false) {
-                        return Ok(format!("sources/{candidate}"));
+                    if hash_file(&target).is_ok_and(|h| h == hash) {
+                        return Ok((format!("sources/{candidate}"), hash.to_string()));
                     }
                     n += 1;
                 }
@@ -518,12 +521,10 @@ impl Worker {
             }
             let Some(entry) = listing.iter().find(|e| &e.path == path) else { continue };
             let known_entry = Known { path: path.clone(), size: entry.size, mtime: entry.mtime };
-            let Ok(bytes) = std::fs::read(self.package.join(path)) else {
+            let Ok(hash) = hash_file(&self.package.join(path)) else {
                 self.extras.push((known_entry, String::new()));
                 continue;
             };
-            let hash = hash_bytes(&bytes);
-            drop(bytes);
             let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let same_path = sources.iter().find(|s| &s.path == path).map(|s| s.id).and_then(|id| db::get_source(&self.conn, id).ok().flatten());
             let by_hash = db::source_id_by_hash(&self.conn, &hash).ok().flatten().and_then(|id| db::get_source(&self.conn, id).ok().flatten());
