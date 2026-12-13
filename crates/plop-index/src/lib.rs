@@ -12,6 +12,7 @@ pub mod markup;
 #[cfg(target_os = "macos")]
 pub mod pdf;
 pub mod pdftext;
+pub mod pool;
 pub mod resources;
 pub mod search;
 pub mod split;
