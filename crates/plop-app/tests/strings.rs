@@ -161,6 +161,17 @@ fn banned(c: char) -> bool {
         | '\u{FE0F}' | '\u{200D}')
 }
 
+/// The text without its web addresses, whose slashes are not decoration.
+fn without_web_addresses(value: &str) -> String {
+    value.split_whitespace().filter(|word| !word.starts_with("https://")).collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn only_web_addresses_may_hold_slashes() {
+    assert_eq!(without_web_addresses("See https://example.org/a/ now"), "See now");
+    assert_eq!(without_web_addresses("this/that"), "this/that");
+}
+
 #[test]
 fn banned_separators_are_detected() {
     for c in ['\u{2014}', '\u{2013}', '\u{2022}', '\u{00B7}', '|', '/', '\u{2192}', '\u{1F600}'] {
@@ -178,7 +189,7 @@ fn no_language_file_uses_separator_characters() {
         if path.extension().is_some_and(|e| e == "toml") {
             let strings = flatten(&fs::read_to_string(&path).unwrap());
             for (key, value) in strings {
-                if let Some(c) = value.chars().find(|c| banned(*c)) {
+                if let Some(c) = without_web_addresses(&value).chars().find(|c| banned(*c)) {
                     panic!("{} {key} contains {c:?}", path.display());
                 }
             }
