@@ -541,7 +541,10 @@ impl Worker {
                     // A second copy of an indexed file: nothing to index.
                     self.extras.push((known_entry, hash));
                 } else if db::set_path(&self.conn, rec.id, path, entry.size, entry.mtime).is_ok() {
-                    // Moved or renamed: same content, so only the path changes.
+                    // Moved or renamed: same content, so the path changes, and so does a title that was only the file name.
+                    if self.retitle(&rec, path) {
+                        changed = true;
+                    }
                 }
             } else {
                 let ext = Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -578,7 +581,9 @@ impl Worker {
             // Another copy with the same content takes over the passages.
             if let Some(pos) = self.extras.iter().position(|(k, h)| *h == rec.content_hash && in_folder(&k.path)) {
                 let (k, _) = self.extras.remove(pos);
-                let _ = db::set_path(&self.conn, rec.id, &k.path, k.size, k.mtime);
+                if db::set_path(&self.conn, rec.id, &k.path, k.size, k.mtime).is_ok() && self.retitle(&rec, &k.path) {
+                    changed = true;
+                }
                 continue;
             }
             if db::remove_source(&mut self.conn, rec.id).is_ok() {
@@ -589,6 +594,28 @@ impl Worker {
         if changed {
             self.announced_idle = false;
         }
+    }
+
+    /// After a rename, a title that was only the old file name follows the new one.
+    /// A title from the book's own metadata stays. True when the title changed.
+    fn retitle(&mut self, rec: &db::Source, new_path: &str) -> bool {
+        let file = |p: &str| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (old_name, new_name) = (file(&rec.path), file(new_path));
+        if old_name == new_name {
+            return false;
+        }
+        let new_title = if rec.title == old_name {
+            new_name
+        } else if rec.title == crate::import::stem(&old_name) {
+            crate::import::stem(&new_name)
+        } else {
+            return false;
+        };
+        if db::set_title(&self.conn, rec.id, &new_title).is_err() {
+            return false;
+        }
+        self.report(Progress::Removed { source_id: rec.id, name: rec.title.clone() });
+        true
     }
 
     /// Embeds and commits one batch. False when nothing was pending.

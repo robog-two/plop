@@ -334,6 +334,12 @@ pub fn set_path(conn: &Connection, source_id: i64, path: &str, size: i64, mtime:
     Ok(())
 }
 
+/// Gives a source a new title.
+pub fn set_title(conn: &Connection, source_id: i64, title: &str) -> Result<()> {
+    conn.execute("UPDATE source SET title = ?2 WHERE id = ?1", params![source_id, title])?;
+    Ok(())
+}
+
 /// A source whose file was edited: new hash and stat, old passages and their
 /// unused vectors removed, back in the queue to be read again.
 pub fn reset_for_reindex(conn: &mut Connection, source_id: i64, hash: &str, size: i64, mtime: i64) -> Result<()> {
