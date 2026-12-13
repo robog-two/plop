@@ -173,6 +173,43 @@ pub fn menus(state: State) -> Vec<Menu> {
     ]
 }
 
+/// What the right-click menu needs to know beyond the menu bar state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContextState {
+    pub state: State,
+    pub has_selection: bool,
+    pub clipboard_has_text: bool,
+}
+
+/// The right-click menu: Bold and Italic, then the heading choices, then
+/// Cut, Copy and Paste. It reuses the menu bar rules, with a few more.
+pub fn context_menu(c: ContextState) -> Vec<Entry> {
+    let state = c.state;
+    let mut entries = vec![
+        item("menu.bold", Command::Bold, None, state),
+        item("menu.italic", Command::Italic, None, state),
+        Entry::Separator,
+        item("menu.heading_1", Command::Heading(1), None, state),
+        item("menu.heading_2", Command::Heading(2), None, state),
+        item("menu.heading_3", Command::Heading(3), None, state),
+        item("menu.text", Command::BodyText, None, state),
+        Entry::Separator,
+        item("edit.cut", Command::Cut, None, state),
+        item("edit.copy", Command::Copy, None, state),
+        item("edit.paste", Command::Paste, None, state),
+    ];
+    for e in &mut entries {
+        if let Entry::Item(i) = e {
+            match i.command {
+                Command::Cut | Command::Copy => i.enabled &= c.has_selection,
+                Command::Paste => i.enabled &= c.clipboard_has_text,
+                _ => {}
+            }
+        }
+    }
+    entries
+}
+
 /// Every item in a menu, submenus included.
 pub fn items(menu: &Menu) -> Vec<&Item> {
     menu.entries
@@ -404,6 +441,62 @@ mod tests {
     fn format_items_are_disabled_without_a_document() {
         for i in format_items(NONE) {
             assert!(!i.enabled && !i.checked, "{:?}", i.command);
+        }
+    }
+
+    fn context(has_selection: bool, clipboard_has_text: bool, state: State) -> Vec<Item> {
+        context_menu(ContextState { state, has_selection, clipboard_has_text })
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Item(i) => Some(i),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_context_menu_has_the_expected_order() {
+        let entries = context_menu(ContextState { state: OPEN, has_selection: true, clipboard_has_text: true });
+        let labels: Vec<_> = entries
+            .iter()
+            .map(|e| match e {
+                Entry::Item(i) => i.label,
+                _ => "",
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "menu.bold", "menu.italic", "", "menu.heading_1", "menu.heading_2", "menu.heading_3", "menu.text", "",
+                "edit.cut", "edit.copy", "edit.paste"
+            ]
+        );
+    }
+
+    #[test]
+    fn cut_and_copy_need_a_selection_and_paste_needs_text() {
+        let enabled = |sel, clip| -> Vec<bool> {
+            context(sel, clip, OPEN).iter().filter(|i| matches!(i.command, Command::Cut | Command::Copy | Command::Paste)).map(|i| i.enabled).collect()
+        };
+        assert_eq!(enabled(false, false), vec![false, false, false]);
+        assert_eq!(enabled(true, false), vec![true, true, false]);
+        assert_eq!(enabled(false, true), vec![false, false, true]);
+    }
+
+    #[test]
+    fn the_context_menu_checks_the_current_style() {
+        let state = State { document_open: true, format: Format { enabled: true, bold: true, italic: false, heading: Some(2) } };
+        let checked: Vec<_> = context(true, true, state).iter().filter(|i| i.checked).map(|i| i.command).collect();
+        assert_eq!(checked, vec![Command::Bold, Command::Heading(2)]);
+    }
+
+    #[test]
+    fn style_items_are_disabled_while_codes_are_revealed_but_clipboard_items_stay() {
+        let state = State { document_open: true, format: Format { enabled: false, bold: true, italic: true, heading: Some(1) } };
+        for i in context(true, true, state) {
+            let style = matches!(i.command, Command::Bold | Command::Italic | Command::Heading(_) | Command::BodyText);
+            assert_eq!(i.enabled, !style, "{:?}", i.command);
+            assert!(!i.checked || !style);
         }
     }
 }

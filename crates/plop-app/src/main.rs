@@ -1048,8 +1048,53 @@ fn install_menus(cx: &mut App, document_open: bool, format: menu::Format) {
         return;
     }
     cx.set_global(ShownMenu(state));
-    let menus = menu::menus(state);
-    cx.set_menus(menus.iter().map(to_gpui).collect::<Vec<_>>());
+    // This can run inside a menu item's own action, while AppKit still uses the
+    // old menu. Replacing it waits for a later turn, and uses the latest state.
+    cx.spawn(async move |cx| {
+        cx.update(|cx| {
+            let latest = cx.try_global::<ShownMenu>().map_or(state, |shown| shown.0);
+            let menus = menu::menus(latest);
+            cx.set_menus(menus.iter().map(to_gpui).collect::<Vec<_>>());
+        });
+    })
+    .detach();
+}
+
+/// Shows the right-click menu for a window, after the current update is over,
+/// then runs the chosen command on that window with the same actions as the menu bar.
+fn show_context_menu(window: gpui::AnyWindowHandle, context: menu::ContextState, cx: &mut App) {
+    let mut commands = Vec::new();
+    let mut entries = Vec::new();
+    for entry in menu::context_menu(context) {
+        match entry {
+            Entry::Item(i) => {
+                let symbol = match i.command {
+                    Command::Bold => Some("bold"),
+                    Command::Italic => Some("italic"),
+                    _ => None,
+                };
+                entries.push(platform::PopEntry::Item(platform::PopItem {
+                    title: label(i.label),
+                    tag: commands.len() as isize,
+                    enabled: i.enabled,
+                    checked: i.checked,
+                    symbol,
+                }));
+                commands.push(i.command);
+            }
+            _ => entries.push(platform::PopEntry::Separator),
+        }
+    }
+    cx.spawn(async move |cx| {
+        // No App borrow is held here, so the menu's own event loop is safe.
+        let Some(tag) = platform::pop_up(&entries) else { return };
+        let Some(command) = usize::try_from(tag).ok().and_then(|i| commands.get(i).copied()) else { return };
+        cx.update(|cx| {
+            // A window closed during tracking just fails to update.
+            window.update(cx, |_, window, cx| window.dispatch_action(action_for(command), cx)).ok();
+        });
+    })
+    .detach();
 }
 
 /// What the Format menu should show for the front document, when it can be read.

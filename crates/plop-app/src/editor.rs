@@ -12,7 +12,7 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use plop_app::menu::Format;
+use plop_app::menu::{ContextState, Format, State};
 use plop_app::pending::{self, Event as PendingEvent};
 use plop_app::styling::{self, Inline, Pending};
 use plop_app::tags::{self, Doc};
@@ -72,6 +72,17 @@ pub struct Anchor {
     pub bottom: Option<f32>,
     pub heading: bool,
     pub empty: bool,
+}
+
+/// What a right-click at `at` should select: the current selection when the
+/// click is inside it, otherwise the word there, otherwise just a caret.
+fn click_target(text: &str, sel: &Range<usize>, at: usize) -> Range<usize> {
+    if !sel.is_empty() && sel.start <= at && at <= sel.end {
+        return sel.clone();
+    }
+    text.split_word_bound_indices()
+        .find(|(i, seg)| *i <= at && at < i + seg.len() && seg.chars().any(char::is_alphanumeric))
+        .map_or(at..at, |(i, seg)| i..i + seg.len())
 }
 
 const PARAGRAPH_GAP: f32 = 12.0;
@@ -541,6 +552,9 @@ impl Editor {
     // Mouse.
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.modifiers.control {
+            return self.on_context_click(event, window, cx);
+        }
         window.focus(&self.focus, cx);
         self.selecting = true;
         let at = self.index_at_window(event.position);
@@ -549,6 +563,25 @@ impl Editor {
         } else {
             self.move_to(at, false, window, cx);
         }
+    }
+
+    /// Right-click or control-click. The selection stays when the click is inside it,
+    /// otherwise the word under the pointer or a caret is chosen. No drag starts.
+    fn on_context_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.selecting = false;
+        let at = self.index_at_window(event.position);
+        let target = click_target(&self.doc.vis, &self.sel, at);
+        if target != self.sel {
+            self.move_to(target.start, false, window, cx);
+            if !target.is_empty() {
+                self.select_to(target.end, false, window, cx);
+            }
+        }
+        let state = State { document_open: true, format: self.format() };
+        let clipboard_has_text = cx.read_from_clipboard().and_then(|item| item.text()).is_some();
+        let context = ContextState { state, has_selection: !self.sel.is_empty(), clipboard_has_text };
+        crate::show_context_menu(window.window_handle(), context, cx);
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -1029,10 +1062,41 @@ impl Render for Editor {
             .on_action(cx.listener(Self::heading_3))
             .on_action(cx.listener(Self::body_text))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_context_click))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(EditorElement { editor: cx.entity() })
+    }
+}
+
+#[cfg(test)]
+mod click_tests {
+    use super::click_target;
+
+    #[test]
+    fn a_click_inside_the_selection_keeps_it() {
+        assert_eq!(click_target("one two three", &(2..9), 5), 2..9);
+        assert_eq!(click_target("one two three", &(2..9), 9), 2..9);
+    }
+
+    #[test]
+    fn a_click_on_a_word_outside_the_selection_selects_the_word() {
+        assert_eq!(click_target("one two three", &(0..0), 5), 4..7);
+        assert_eq!(click_target("one two three", &(0..3), 9), 8..13);
+    }
+
+    #[test]
+    fn whitespace_and_empty_lines_put_the_caret_there() {
+        assert_eq!(click_target("one two", &(0..0), 3), 3..3);
+        assert_eq!(click_target("one\n\ntwo", &(0..0), 4), 4..4);
+        assert_eq!(click_target("one", &(0..0), 3), 3..3);
+    }
+
+    #[test]
+    fn words_with_multibyte_letters_and_apostrophes_stay_whole() {
+        assert_eq!(click_target("a caf\u{e9} b", &(0..0), 4), 2..7);
+        assert_eq!(click_target("don't go", &(0..0), 2), 0..5);
     }
 }
