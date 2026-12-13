@@ -4,6 +4,10 @@
 //! carries an estimate of the memory it needs, so several huge files are not
 //! loaded at once. The threads never touch a database: a job sends what it
 //! found back to the document it came from.
+//!
+//! Very long work, such as reading a scan, has one thread of its own, so it
+//! never holds up the others. It is done a turn at a time, and several such
+//! jobs take turns.
 
 use crate::resources;
 use std::collections::VecDeque;
@@ -19,6 +23,8 @@ const MAX_PASSES: u32 = 4;
 pub struct JobId(u64);
 
 type Work = Box<dyn FnOnce(Permit) + Send>;
+/// One turn of a long job. True when it wants another.
+type Turns = Box<dyn FnMut() -> bool + Send>;
 
 struct Job {
     id: JobId,
@@ -27,9 +33,18 @@ struct Job {
     work: Work,
 }
 
+struct Long {
+    cost: u64,
+    work: Turns,
+}
+
 #[derive(Default)]
 struct State {
     queue: VecDeque<Job>,
+    /// Long jobs waiting for their turn.
+    long: VecDeque<Long>,
+    /// Memory of the long job whose turn it is.
+    long_in_use: u64,
     in_use: u64,
     next_id: u64,
     closed: bool,
@@ -81,6 +96,14 @@ impl Pool {
                 })
                 .expect("can't start an extraction thread");
         }
+        let long = shared.clone();
+        std::thread::Builder::new()
+            .name("plop-scan".into())
+            .spawn(move || {
+                resources::lower_thread_priority();
+                take_turns(long)
+            })
+            .expect("can't start the scan thread");
         Pool { shared, slots }
     }
 
@@ -107,6 +130,16 @@ impl Pool {
         id
     }
 
+    /// Queues a long job that needs about `cost` bytes while it works. `turn`
+    /// is called again and again, after the other long jobs have had theirs,
+    /// until it says it is done. Only one turn runs at a time, on a thread of
+    /// its own, so it takes no slot. It cannot be taken back: a cancelled one
+    /// is expected to say it is done at its next turn.
+    pub fn submit_turns(&self, cost: u64, turn: impl FnMut() -> bool + Send + 'static) {
+        self.shared.lock().long.push_back(Long { cost, work: Box::new(turn) });
+        self.shared.changed.notify_all();
+    }
+
     /// Takes a job back. False when it has already started.
     pub fn withdraw(&self, id: JobId) -> bool {
         let mut state = self.shared.lock();
@@ -128,9 +161,11 @@ impl Drop for Pool {
     }
 }
 
-/// The place in the queue of the job to start now, if any.
-fn next_job(queue: &mut VecDeque<Job>, in_use: u64, budget: u64) -> Option<usize> {
-    let fits = |cost: u64| in_use == 0 || in_use.saturating_add(cost) <= budget;
+/// The place in the queue of the job to start now, if any. `long` is the
+/// memory a long job holds meanwhile. It is not waited for, since that could
+/// take hours: a job too large to run beside it runs once no other one is.
+fn next_job(queue: &mut VecDeque<Job>, in_use: u64, long: u64, budget: u64) -> Option<usize> {
+    let fits = |cost: u64| in_use == 0 || in_use.saturating_add(long).saturating_add(cost) <= budget;
     let first = queue.front()?;
     if fits(first.cost) {
         return Some(0);
@@ -146,8 +181,8 @@ fn next_job(queue: &mut VecDeque<Job>, in_use: u64, budget: u64) -> Option<usize
 fn work(shared: Arc<Shared>) {
     let mut state = shared.lock();
     loop {
-        let in_use = state.in_use;
-        if let Some(job) = next_job(&mut state.queue, in_use, shared.budget).and_then(|at| state.queue.remove(at)) {
+        let (in_use, long) = (state.in_use, state.long_in_use);
+        if let Some(job) = next_job(&mut state.queue, in_use, long, shared.budget).and_then(|at| state.queue.remove(at)) {
             state.in_use += job.cost;
             drop(state);
             let permit = Permit { shared: shared.clone(), cost: job.cost };
@@ -155,6 +190,34 @@ fn work(shared: Arc<Shared>) {
             let _ = catch_unwind(AssertUnwindSafe(|| (job.work)(permit)));
             state = shared.lock();
         } else if state.closed && state.queue.is_empty() {
+            return;
+        } else {
+            state = shared.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn take_turns(shared: Arc<Shared>) {
+    let mut state = shared.lock();
+    loop {
+        let fits = |cost: u64| state.in_use == 0 || state.in_use.saturating_add(cost) <= shared.budget;
+        if state.long.front().is_some_and(|j| fits(j.cost)) {
+            let Some(mut job) = state.long.pop_front() else { continue };
+            state.long_in_use = job.cost;
+            drop(state);
+            // A job that panics gets no more turns.
+            let again = catch_unwind(AssertUnwindSafe(|| (job.work)())).unwrap_or(false);
+            if !again {
+                // Dropped before the lock is taken, since it may own anything.
+                drop(job);
+                state = shared.lock();
+            } else {
+                state = shared.lock();
+                state.long.push_back(job);
+            }
+            state.long_in_use = 0;
+            shared.changed.notify_all();
+        } else if state.closed && state.long.is_empty() {
             return;
         } else {
             state = shared.changed.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -237,10 +300,54 @@ mod tests {
             .map(|&cost| Job { id: JobId(cost), cost, passed: 0, work: Box::new(|_| {}) })
             .collect();
         for _ in 0..MAX_PASSES {
-            assert_eq!(next_job(&mut queue, 50, 100), Some(1));
+            assert_eq!(next_job(&mut queue, 50, 0, 100), Some(1));
         }
-        assert_eq!(next_job(&mut queue, 50, 100), None);
-        assert_eq!(next_job(&mut queue, 0, 100), Some(0));
+        assert_eq!(next_job(&mut queue, 50, 0, 100), None);
+        assert_eq!(next_job(&mut queue, 0, 0, 100), Some(0));
+    }
+
+    #[test]
+    fn long_jobs_take_turns_and_hold_up_nothing() {
+        let pool = Pool::new(1, 100);
+        let (tx, turns) = channel();
+        let (go, wait) = channel::<()>();
+        let mut left = 3;
+        let first = tx.clone();
+        pool.submit_turns(30, move || {
+            first.send("a").unwrap();
+            wait.recv_timeout(SOON).unwrap();
+            left -= 1;
+            left > 0
+        });
+        assert_eq!(turns.recv_timeout(SOON).unwrap(), "a");
+        // Another job runs while the long one is in its turn.
+        let (started_tx, started) = channel();
+        let _other = held(&pool, 70, 1, &started_tx);
+        assert_eq!(next(&started), 1);
+        // The memory of both is counted.
+        let waiting = held(&pool, 80, 2, &started_tx);
+        let second = tx.clone();
+        let mut again = true;
+        pool.submit_turns(10, move || {
+            second.send("b").unwrap();
+            std::mem::replace(&mut again, false)
+        });
+        assert!(turns.recv_timeout(A_WHILE).is_err());
+        drop(_other);
+        assert_eq!(next(&started), 2);
+        drop(waiting);
+        for _ in 0..3 {
+            go.send(()).unwrap();
+        }
+        let order: Vec<&str> = (0..4).map(|_| turns.recv_timeout(SOON).unwrap()).collect();
+        assert_eq!(order, ["b", "a", "b", "a"]);
+    }
+
+    #[test]
+    fn a_huge_job_does_not_wait_for_a_long_one_to_end() {
+        let mut queue: VecDeque<Job> = VecDeque::from([Job { id: JobId(1), cost: 90, passed: 0, work: Box::new(|_| {}) }]);
+        assert_eq!(next_job(&mut queue, 0, 30, 100), Some(0));
+        assert_eq!(next_job(&mut queue, 5, 30, 100), None);
     }
 
     #[test]
