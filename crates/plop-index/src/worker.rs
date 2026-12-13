@@ -132,6 +132,17 @@ impl Indexer {
         let _ = self.tx.send(Msg::Scan);
     }
 
+    /// Tells the indexer to give up what it is doing, without waiting for it.
+    /// Dropping it waits.
+    pub fn stop(&self) {
+        // Tells a long extraction to give up; the Stop message covers the rest.
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(c) = self.current.lock().ok().and_then(|g| g.as_ref().map(|c| c.cancel.clone())) {
+            c.store(true, Ordering::Relaxed);
+        }
+        let _ = self.tx.send(Msg::Stop);
+    }
+
     /// Blocks until everything queued so far is done or has failed.
     pub fn wait_idle(&self) {
         let (tx, rx) = channel();
@@ -143,12 +154,7 @@ impl Indexer {
 
 impl Drop for Indexer {
     fn drop(&mut self) {
-        // Tells a long extraction to give up; the Stop message covers the rest.
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(c) = self.current.lock().ok().and_then(|g| g.as_ref().map(|c| c.cancel.clone())) {
-            c.store(true, Ordering::Relaxed);
-        }
-        let _ = self.tx.send(Msg::Stop);
+        self.stop();
         // Ending the watch closes the wake channel, which ends the watch thread.
         self.watch.take();
         self.wake.take();

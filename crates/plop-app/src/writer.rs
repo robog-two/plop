@@ -12,6 +12,7 @@ use crate::strings::tf;
 enum Job {
     Save(String, Sender<Result<i64, StoreError>>),
     Move(PathBuf, bool, Sender<Result<(), StoreError>>),
+    Run(Box<dyn FnOnce() + Send>),
 }
 
 pub struct Writer {
@@ -31,6 +32,7 @@ impl Writer {
                     Job::Move(target, replace, reply) => {
                         reply.send(store.move_to(&target, replace)).ok();
                     }
+                    Job::Run(work) => work(),
                 }
             }
         });
@@ -44,6 +46,13 @@ impl Writer {
             jobs.send(Job::Save(text, tx)).ok();
         }
         rx
+    }
+
+    /// Runs `work` after the jobs queued so far and before those queued later.
+    pub fn run(&self, work: impl FnOnce() + Send + 'static) {
+        if let Some(jobs) = &self.jobs {
+            jobs.send(Job::Run(Box::new(work))).ok();
+        }
     }
 
     pub fn move_to(&self, target: &Path, replace: bool) -> Receiver<Result<(), StoreError>> {
@@ -116,6 +125,27 @@ mod tests {
         writer.close();
         assert!(!from.exists());
         assert_eq!(Store::open(&to).unwrap().load_text().unwrap(), "after");
+    }
+
+    #[test]
+    fn a_move_waits_for_work_queued_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("A.plop");
+        let to = dir.path().join("B.plop");
+        let writer = Writer::start(Store::create(&from).unwrap());
+        let (let_go, release) = channel::<()>();
+        let (seen, saw) = channel();
+        let old = from.clone();
+        writer.run(move || {
+            release.recv().unwrap();
+            seen.send(old.exists()).unwrap();
+        });
+        let moved = writer.move_to(&to, false);
+        assert!(moved.try_recv().is_err());
+        let_go.send(()).unwrap();
+        assert!(saw.recv().unwrap());
+        assert!(moved.recv().unwrap().is_ok());
+        writer.close();
     }
 
     #[test]
