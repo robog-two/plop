@@ -435,8 +435,10 @@ impl Worker {
             return self.fail_source(src.id, &src.title, ErrorKind::Unsupported(ext));
         };
         let abs = self.package.join(&src.path);
-        let Ok(bytes) = std::fs::read(&abs) else {
-            return self.fail_source(src.id, &src.title, ErrorKind::Unreadable);
+        let bytes = match resources::read_up_to(&abs, resources::max_source_bytes(&ext)) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return self.fail_source(src.id, &src.title, ErrorKind::TooLarge),
+            Err(_) => return self.fail_source(src.id, &src.title, ErrorKind::Unreadable),
         };
         // Tell the watcher what is being read, so it can cancel if the file goes.
         let cancel = Arc::new(AtomicBool::new(self.stop.load(Ordering::Relaxed)));

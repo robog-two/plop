@@ -181,6 +181,7 @@ fn failure_text(error: &ErrorKind, name: &str) -> String {
         ErrorKind::Embed => tf("source.index_file_failed", &[("name", name)]),
         ErrorKind::Protected => tf("source.protected", &[("name", name)]),
         ErrorKind::Locked => tf("source.locked", &[("name", name)]),
+        ErrorKind::TooLarge => tf("source.too_large", &[("name", name)]),
     }
 }
 

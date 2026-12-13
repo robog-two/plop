@@ -128,6 +128,8 @@ pub enum ErrorKind {
     Protected,
     /// The file needs a password.
     Locked,
+    /// The file is over `resources::max_source_bytes`.
+    TooLarge,
 }
 
 impl ErrorKind {
@@ -140,6 +142,7 @@ impl ErrorKind {
             ErrorKind::Embed => "embed".into(),
             ErrorKind::Protected => "protected".into(),
             ErrorKind::Locked => "locked".into(),
+            ErrorKind::TooLarge => "too_large".into(),
         }
     }
     pub fn from_code(code: &str) -> ErrorKind {
@@ -148,6 +151,7 @@ impl ErrorKind {
             "embed" => ErrorKind::Embed,
             "protected" => ErrorKind::Protected,
             "locked" => ErrorKind::Locked,
+            "too_large" => ErrorKind::TooLarge,
             c if c.starts_with("unsupported:") => ErrorKind::Unsupported(c["unsupported:".len()..].to_string()),
             _ => ErrorKind::Unreadable,
         }
@@ -435,7 +439,7 @@ mod tests {
 
     #[test]
     fn error_codes_round_trip() {
-        for e in [ErrorKind::Unsupported("pdf".into()), ErrorKind::NoText, ErrorKind::Unreadable, ErrorKind::Embed, ErrorKind::Protected, ErrorKind::Locked] {
+        for e in [ErrorKind::Unsupported("pdf".into()), ErrorKind::NoText, ErrorKind::Unreadable, ErrorKind::Embed, ErrorKind::Protected, ErrorKind::Locked, ErrorKind::TooLarge] {
             assert_eq!(ErrorKind::from_code(&e.code()), e);
         }
     }
