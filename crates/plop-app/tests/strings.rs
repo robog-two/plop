@@ -9,12 +9,6 @@ use std::path::{Path, PathBuf};
 /// A key on this list that the code starts using fails the test, so the
 /// list shrinks as the app grows.
 const NOT_YET_USED: &[&str] = &[
-    "menu.bold",
-    "menu.italic",
-    "menu.heading_1",
-    "menu.heading_2",
-    "menu.heading_3",
-    "menu.text",
     "menu.extract",
     "menu.restore",
     "menu.dictionary",
@@ -125,7 +119,7 @@ fn every_key_used_in_code_exists() {
 fn every_menu_label_exists() {
     let strings = english();
     for state in [true, false] {
-        let menus = plop_app::menu::menus(plop_app::menu::State { document_open: state });
+        let menus = plop_app::menu::menus(plop_app::menu::State::with_document(state));
         for key in plop_app::menu::label_keys(&menus) {
             assert!(strings.contains_key(key), "menu uses missing key {key}");
         }

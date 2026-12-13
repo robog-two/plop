@@ -19,6 +19,12 @@ pub enum Command {
     Paste,
     SelectAll,
     RevealCodes,
+    Bold,
+    Italic,
+    /// Heading 1 to 3.
+    Heading(u8),
+    /// Body text, which is heading level 0.
+    BodyText,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +35,8 @@ pub struct Item {
     /// Keystroke in GPUI's notation, such as "cmd-s".
     pub shortcut: Option<&'static str>,
     pub enabled: bool,
+    /// Shown with a checkmark.
+    pub checked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,9 +53,29 @@ pub struct Menu {
     pub entries: Vec<Entry>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the front document's text looks like at the caret or selection, and
+/// whether styling works there at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Format {
+    /// False while codes are revealed, because then there is nothing to style.
+    pub enabled: bool,
+    pub bold: bool,
+    pub italic: bool,
+    /// 0 for body text, 1 to 3 for headings, None when the lines differ.
+    pub heading: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct State {
     pub document_open: bool,
+    pub format: Format,
+}
+
+impl State {
+    /// A state with no styling information, for tests and for before a document is known.
+    pub fn with_document(document_open: bool) -> State {
+        State { document_open, format: Format::default() }
+    }
 }
 
 /// Commands that do not work yet. They are shown disabled.
@@ -60,9 +88,25 @@ fn needs_document(command: Command) -> bool {
     !matches!(command, Command::Quit)
 }
 
+fn is_format(command: Command) -> bool {
+    matches!(command, Command::Bold | Command::Italic | Command::Heading(_) | Command::BodyText)
+}
+
 fn item(label: &'static str, command: Command, shortcut: Option<&'static str>, state: State) -> Entry {
-    let enabled = implemented(command) && (state.document_open || !needs_document(command));
-    Entry::Item(Item { label, command, shortcut, enabled })
+    let mut enabled = implemented(command) && (state.document_open || !needs_document(command));
+    if is_format(command) {
+        enabled &= state.format.enabled;
+    }
+    let f = state.format;
+    let checked = enabled
+        && match command {
+            Command::Bold => f.bold,
+            Command::Italic => f.italic,
+            Command::Heading(level) => f.heading == Some(level),
+            Command::BodyText => f.heading == Some(0),
+            _ => false,
+        };
+    Entry::Item(Item { label, command, shortcut, enabled, checked })
 }
 
 pub fn menus(state: State) -> Vec<Menu> {
@@ -98,6 +142,19 @@ pub fn menus(state: State) -> Vec<Menu> {
                 item("edit.copy", Command::Copy, Some("cmd-c"), state),
                 item("edit.paste", Command::Paste, Some("cmd-v"), state),
                 item("edit.select_all", Command::SelectAll, Some("cmd-a"), state),
+            ],
+        },
+        Menu {
+            label: "menu.format",
+            enabled: true,
+            entries: vec![
+                item("menu.bold", Command::Bold, Some("cmd-b"), state),
+                item("menu.italic", Command::Italic, Some("cmd-i"), state),
+                Entry::Separator,
+                item("menu.heading_1", Command::Heading(1), Some("cmd-alt-1"), state),
+                item("menu.heading_2", Command::Heading(2), Some("cmd-alt-2"), state),
+                item("menu.heading_3", Command::Heading(3), Some("cmd-alt-3"), state),
+                item("menu.text", Command::BodyText, Some("cmd-alt-0"), state),
             ],
         },
         Menu {
@@ -152,17 +209,17 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    const OPEN: State = State { document_open: true };
-    const NONE: State = State { document_open: false };
+    const OPEN: State = State { document_open: true, format: Format { enabled: true, bold: false, italic: false, heading: Some(0) } };
+    const NONE: State = State { document_open: false, format: Format { enabled: false, bold: false, italic: false, heading: None } };
 
     fn find(menus: &[Menu], command: Command) -> Item {
         menus.iter().flat_map(items).find(|i| i.command == command).cloned().unwrap()
     }
 
     #[test]
-    fn the_top_level_order_is_app_file_edit_view_window() {
+    fn the_top_level_order_is_app_file_edit_format_view_window() {
         let labels: Vec<_> = menus(OPEN).iter().map(|m| m.label).collect();
-        assert_eq!(labels, vec!["app.name", "menu.file", "menu.edit", "menu.view", "menu.window"]);
+        assert_eq!(labels, vec!["app.name", "menu.file", "menu.edit", "menu.format", "menu.view", "menu.window"]);
     }
 
     #[test]
@@ -220,7 +277,7 @@ mod tests {
         let commands: Vec<_> = m.iter().flat_map(items).map(|i| i.command).collect();
         let unique: HashSet<_> = commands.iter().collect();
         assert_eq!(commands.len(), unique.len());
-        assert_eq!(commands.len(), 15);
+        assert_eq!(commands.len(), 21);
     }
 
     #[test]
@@ -273,7 +330,7 @@ mod tests {
     #[test]
     fn the_window_menu_has_minimize_and_zoom_and_file_has_close() {
         let m = menus(OPEN);
-        let window: Vec<_> = items(&m[4]).iter().map(|i| i.label).collect();
+        let window: Vec<_> = items(&m[5]).iter().map(|i| i.label).collect();
         assert_eq!(window, vec!["window.minimize", "window.zoom"]);
         assert!(items(&m[1]).iter().any(|i| i.command == Command::Close));
     }
@@ -283,5 +340,70 @@ mod tests {
         let keys = label_keys(&menus(OPEN));
         assert!(keys.contains(&"file.open_recent"));
         assert!(keys.contains(&"menu.reveal_codes"));
+    }
+
+    fn format_items(state: State) -> Vec<Item> {
+        items(&menus(state)[3]).into_iter().cloned().collect()
+    }
+
+    #[test]
+    fn the_format_menu_has_the_seven_entries_in_order() {
+        let m = menus(OPEN);
+        assert_eq!(m[3].label, "menu.format");
+        let entries: Vec<_> = m[3]
+            .entries
+            .iter()
+            .map(|e| match e {
+                Entry::Item(i) => (i.label, i.shortcut),
+                Entry::Separator => ("", None),
+                Entry::Submenu(_) => panic!("no submenu"),
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                ("menu.bold", Some("cmd-b")),
+                ("menu.italic", Some("cmd-i")),
+                ("", None),
+                ("menu.heading_1", Some("cmd-alt-1")),
+                ("menu.heading_2", Some("cmd-alt-2")),
+                ("menu.heading_3", Some("cmd-alt-3")),
+                ("menu.text", Some("cmd-alt-0")),
+            ]
+        );
+    }
+
+    #[test]
+    fn format_items_follow_the_format_state() {
+        let state = State { document_open: true, format: Format { enabled: true, bold: true, italic: false, heading: Some(2) } };
+        let checked: Vec<_> = format_items(state).iter().filter(|i| i.checked).map(|i| i.command).collect();
+        assert_eq!(checked, vec![Command::Bold, Command::Heading(2)]);
+        assert!(format_items(state).iter().all(|i| i.enabled));
+    }
+
+    #[test]
+    fn body_text_is_checked_for_level_zero_and_nothing_for_mixed_lines() {
+        let mut state = OPEN;
+        let checked = |s: State| format_items(s).iter().filter(|i| i.checked).map(|i| i.command).collect::<Vec<_>>();
+        assert_eq!(checked(state), vec![Command::BodyText]);
+        state.format.heading = None;
+        assert!(checked(state).is_empty());
+    }
+
+    #[test]
+    fn format_items_are_disabled_and_unchecked_while_codes_are_revealed() {
+        let state = State { document_open: true, format: Format { enabled: false, bold: true, italic: true, heading: Some(1) } };
+        for i in format_items(state) {
+            assert!(!i.enabled && !i.checked, "{:?}", i.command);
+        }
+        // Other document items stay on.
+        assert!(menus(state).iter().flat_map(items).any(|i| i.command == Command::Paste && i.enabled));
+    }
+
+    #[test]
+    fn format_items_are_disabled_without_a_document() {
+        for i in format_items(NONE) {
+            assert!(!i.enabled && !i.checked, "{:?}", i.command);
+        }
     }
 }

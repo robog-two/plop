@@ -11,6 +11,7 @@ pub mod open_one;
 pub mod opening;
 pub mod motion;
 pub mod paths;
+pub mod pending;
 pub mod popover;
 pub mod related;
 pub mod reopen;
