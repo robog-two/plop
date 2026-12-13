@@ -183,11 +183,6 @@ impl Editor {
         self.announce_format(cx);
     }
 
-    #[cfg(all(test, feature = "snapshot"))]
-    pub fn pending_for_test(&self) -> Pending {
-        self.pending
-    }
-
     pub fn visible_text(&self) -> &str {
         &self.doc.vis
     }

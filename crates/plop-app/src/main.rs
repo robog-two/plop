@@ -2,6 +2,8 @@ mod bubbles;
 mod card;
 mod decor_window;
 mod editor;
+#[cfg(all(test, feature = "snapshot"))]
+mod format_check;
 mod glass;
 #[cfg(all(test, feature = "snapshot"))]
 mod key_events_check;
