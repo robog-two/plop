@@ -263,3 +263,56 @@ fn styled_text_survives_a_save_and_reopen() {
     assert_eq!(after.atoms.iter().map(|a| a.style.clone()).collect::<Vec<_>>(), before.atoms.iter().map(|a| a.style.clone()).collect::<Vec<_>>());
     assert!(raw.contains("<Bold>two</Bold>") && raw.contains("<Italic>three</Italic>") && raw.contains("<H1>four</H1>"), "{raw}");
 }
+
+#[test]
+fn copy_then_paste_keeps_styles_and_other_apps_get_plain_text() {
+    let mut s = setup("one <Bold>two</Bold> three\n<H1>Head</H1>", 4..7);
+    s.vcx.dispatch_action(editor::Copy);
+    let item = s.vcx.read_from_clipboard().unwrap();
+    assert_eq!(item.text().as_deref(), Some("two"));
+    assert!(!item.text().unwrap().contains('<'), "plain text has no tags");
+    s.editor.update(&mut s.vcx, |e, _| e.select_for_test(0..0));
+    let keys = s.keys();
+    s.vcx.dispatch_action(editor::Paste);
+    assert_eq!(s.raw(), "<Bold>two</Bold>one <Bold>two</Bold> three\n<H1>Head</H1>");
+    assert_eq!(s.keys(), keys + 1);
+    assert_eq!(s.editor.update(&mut s.vcx, |e, _| e.selection()), 3..3);
+
+    // Cut keeps styles too, and a whole heading line pasted on an empty line stays a heading.
+    s.editor.update(&mut s.vcx, |e, _| e.select_for_test(17..21));
+    s.vcx.dispatch_action(editor::Cut);
+    assert_eq!(s.vcx.read_from_clipboard().unwrap().text().as_deref(), Some("Head"));
+    assert_eq!(s.raw(), "<Bold>two</Bold>one <Bold>two</Bold> three\n");
+    s.vcx.dispatch_action(editor::Paste);
+    assert_eq!(s.raw(), "<Bold>two</Bold>one <Bold>two</Bold> three\n<H1>Head</H1>");
+}
+
+#[test]
+fn metadata_from_another_app_or_for_other_text_is_ignored() {
+    let mut s = setup("ab", 1..1);
+    let zed = gpui::ClipboardItem::new_string_with_metadata("<Bold>x</Bold>".into(), "{\"selections\":[]}".into());
+    s.vcx.write_to_clipboard(zed);
+    s.vcx.dispatch_action(editor::Paste);
+    // Plain text from elsewhere stays literal text.
+    assert_eq!(s.raw(), "a&lt;Bold>x&lt;/Bold>b");
+
+    // Plop's metadata for text other than the clipboard text is ignored too.
+    let mut s = setup("ab", 1..1);
+    s.vcx.write_to_clipboard(gpui::ClipboardItem::new_string_with_metadata(
+        "x".into(),
+        plop_app::styling::clip_metadata("<Bold>y</Bold>"),
+    ));
+    s.vcx.dispatch_action(editor::Paste);
+    assert_eq!(s.raw(), "axb");
+}
+
+#[test]
+fn reveal_codes_copies_and_pastes_plain_text() {
+    let mut s = setup("<Bold>ab</Bold>", 0..6);
+    s.editor.update_in(&mut s.vcx, |e, window, cx| e.toggle_reveal(window, cx));
+    s.editor.update(&mut s.vcx, |e, _| e.select_for_test(0..6));
+    s.vcx.dispatch_action(editor::Copy);
+    let item = s.vcx.read_from_clipboard().unwrap();
+    assert_eq!(item.text().as_deref(), Some("<Bold>"));
+    assert!(item.metadata().is_none());
+}

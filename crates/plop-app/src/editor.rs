@@ -287,11 +287,26 @@ impl Editor {
             PendingEvent::Typed { .. } => styling::insert_styled(&self.doc, &range, text, self.pending),
             _ => self.doc.replace(range.clone(), text),
         };
+        let caret = range.start + text.len();
+        self.finish_edit(raw, caret, (mark && !text.is_empty()).then_some(range.start), event, window, cx);
+    }
+
+    /// Takes a new raw text after an edit, puts the caret at `caret` and
+    /// sends the edit event. `mark_from` starts the composing mark.
+    fn finish_edit(
+        &mut self,
+        raw: String,
+        caret: usize,
+        mark_from: Option<usize>,
+        event: PendingEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         self.doc = Doc::new(&raw, self.doc.reveal);
-        let caret = (range.start + text.len()).min(self.doc.vis.len());
+        let caret = caret.min(self.doc.vis.len());
         self.sel = caret..caret;
         self.reversed = false;
-        self.marked = (mark && !text.is_empty()).then_some(range.start..caret);
+        self.marked = mark_from.map(|from| from..caret);
         self.goal_x = None;
         self.keep_cursor_visible = true;
         self.pending = pending::after(self.pending, event);
@@ -400,20 +415,39 @@ impl Editor {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace(self.sel.clone(), &text, false, PendingEvent::Pasted, window, cx);
+        let Some(item) = cx.read_from_clipboard() else { return };
+        let Some(text) = item.text() else { return };
+        // Styled text copied in Plop keeps its styles. Anything else is plain.
+        let fragment = if self.doc.reveal { None } else { styling::fragment_from_clip(item.metadata().map(|m| m.as_str()), &text) };
+        match fragment {
+            Some(fragment) => {
+                let pasted = styling::insert_fragment(&self.doc, &self.sel, &fragment);
+                self.finish_edit(pasted.raw, pasted.caret, None, PendingEvent::Pasted, window, cx);
+            }
+            None => self.replace(self.sel.clone(), &text, false, PendingEvent::Pasted, window, cx),
         }
+    }
+
+    /// The plain visible text goes on the clipboard so other apps get clean
+    /// text. With it goes the styled fragment, for pasting back into Plop.
+    fn clipboard_item(&self) -> ClipboardItem {
+        let text = self.doc.vis[self.sel.clone()].to_string();
+        if self.doc.reveal {
+            return ClipboardItem::new_string(text);
+        }
+        let fragment = styling::copy_fragment(&self.doc, &self.sel);
+        ClipboardItem::new_string_with_metadata(text, styling::clip_metadata(&fragment))
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if !self.sel.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.doc.vis[self.sel.clone()].to_string()));
+            cx.write_to_clipboard(self.clipboard_item());
         }
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         if !self.sel.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.doc.vis[self.sel.clone()].to_string()));
+            cx.write_to_clipboard(self.clipboard_item());
             self.replace(self.sel.clone(), "", false, PendingEvent::Deleted, window, cx);
         }
     }
