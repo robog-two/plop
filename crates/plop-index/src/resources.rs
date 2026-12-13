@@ -20,11 +20,19 @@ pub const MEMORY_BUDGET: u64 = 1536 * 1024 * 1024;
 
 /// About how much memory extracting a file of this size takes: the file
 /// itself, the copy and caches an importer keeps, and the text that comes out.
-/// Anything heavier added to extraction, such as reading pictures of pages,
-/// is counted here.
+/// Reading pictures of pages comes after it and is counted apart, as
+/// `RECOGNITION_MEMORY`.
 pub fn extraction_cost(file_bytes: u64) -> u64 {
     64 * 1024 * 1024 + file_bytes.saturating_mul(3)
 }
+
+/// Memory that reading a pictured page takes, however long the scan: one
+/// picture of at most 9 MB, Vision's models and what PDFKit keeps of a page.
+/// About 200 MB was measured. Held only while a turn of a scan runs.
+pub const RECOGNITION_MEMORY: u64 = 384 * 1024 * 1024;
+/// Pages of a scan read before other scans get a turn, and before the file is
+/// opened afresh.
+pub const SCAN_PAGES_PER_TURN: usize = 10;
 
 /// Extractions that run at once, across all open documents. A third of the
 /// cores the model leaves, 1 to 3. That is 3 on an 11 core Mac, which with the

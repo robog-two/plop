@@ -47,6 +47,8 @@ dismiss = "Dismiss"
 [source]
 indexing = "Indexing {name}"
 indexing_many = "Indexing {count} files"
+scanning = "{done} of {total} scanned pages read in {name}"
+scanning_one = "Reading a scanned page in {name}"
 no_text = "No text found in {name}"
 download_failed = "Couldn't download {url}"
 unsupported = "Can't read {extension} files"

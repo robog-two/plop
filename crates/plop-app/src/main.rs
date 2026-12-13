@@ -522,7 +522,17 @@ impl Root {
                     self.index_status = self.indexing.status();
                 }
                 Progress::Duplicate { name } => self.fail_source(tf("source.duplicate", &[("name", &name)])),
-                Progress::Extracted { .. } | Progress::Embedded { .. } => self.refresh_wanted = true,
+                Progress::Scanning { source_id, name, done, total } => {
+                    self.indexing.scanning(source_id, name, done, total);
+                    self.index_status = self.indexing.status();
+                }
+                Progress::Extracted { source_id, .. } => {
+                    if self.indexing.scanned(source_id) {
+                        self.index_status = self.indexing.status();
+                    }
+                    self.refresh_wanted = true;
+                }
+                Progress::Embedded { .. } => self.refresh_wanted = true,
                 // A source left the index: refresh now so its bubbles go.
                 Progress::Removed { source_id, .. } => {
                     if self.indexing.gone(source_id) {

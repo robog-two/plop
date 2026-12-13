@@ -75,6 +75,54 @@ fn typical_width(lines: &[&str]) -> usize {
     lens[(lens.len() * 4 / 5).min(lens.len() - 1)]
 }
 
+/// A page with fewer letters of its own than this is read from its picture.
+/// Real text of any length has far more, and a page number, a stamp or a
+/// document code has far less.
+pub const MIN_PAGE_LETTERS: usize = 50;
+/// A line on this many pages is something stamped on them, such as a download
+/// notice, and says nothing about whether the page has text.
+const STAMP_PAGES: usize = 3;
+
+fn letters(s: &str) -> usize {
+    s.chars().filter(|c| c.is_alphabetic()).count()
+}
+
+/// Text from a font that does not say which characters its shapes are.
+fn is_garbled(page: &str) -> bool {
+    let unknown = |c: char| matches!(c, '\u{fffd}' | '\u{e000}'..='\u{f8ff}') || (c.is_control() && !c.is_whitespace());
+    let all = page.chars().filter(|c| !c.is_whitespace()).count();
+    page.chars().filter(|&c| unknown(c)).count() * 4 > all
+}
+
+/// The pages, counted from 0, whose own text is missing or unusable, so they
+/// should be read as pictures. Page numbers and lines stamped on several
+/// pages do not count as text. A short page that is really text is picked
+/// too, which costs a moment, and `prefer_recognised` then keeps its text.
+pub fn pages_to_recognise(pages: &[String]) -> Vec<usize> {
+    let lines: Vec<Vec<String>> =
+        pages.iter().map(|p| p.replace('\r', "\n").split('\n').map(normalize_line).filter(|l| !l.is_empty()).collect()).collect();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for page in &lines {
+        for k in page.iter().map(|l| key(l)).collect::<HashSet<_>>() {
+            *seen.entry(k).or_default() += 1;
+        }
+    }
+    let own = |l: &&String| !is_page_number(l) && seen[&key(l)] < STAMP_PAGES;
+    (0..pages.len())
+        .filter(|&i| is_garbled(&pages[i]) || lines[i].iter().filter(own).map(|l| letters(l)).sum::<usize>() < MIN_PAGE_LETTERS)
+        .collect()
+}
+
+/// Whether what was read from a page's picture should stand in for the page's
+/// own text: it has clearly more to say, or the page's own text is unusable.
+pub fn prefer_recognised(own: &str, recognised: &str) -> bool {
+    if is_garbled(own) {
+        return true;
+    }
+    let (own, recognised) = (letters(own), letters(recognised));
+    recognised > own + own / 5
+}
+
 /// `pages` holds the text of each page in order. Locators are page numbers
 /// counted from 1. Lines are separated by newlines; a blank line is a break.
 pub fn rebuild(pages: &[String]) -> Vec<ExtractedParagraph> {
@@ -194,6 +242,41 @@ mod tests {
         assert_eq!(p[3].locator, "2");
         assert!(!t.iter().any(|s| s.contains("Running Title")));
         assert_eq!(p.last().unwrap().locator, "3");
+    }
+
+    fn owned(pages: &[&str]) -> Vec<String> {
+        pages.iter().map(|p| p.to_string()).collect()
+    }
+
+    const PROSE: &str = "Moss grows on the north side of old stones in damp forests,\nwhere the shade keeps the rock wet for most of the year.";
+
+    #[test]
+    fn pages_with_only_stray_characters_are_picked() {
+        let pages = owned(&["", PROSE, "12", "Page 3 of 9", "ACME-000417\n- 4 -", "  \n ", PROSE]);
+        assert_eq!(pages_to_recognise(&pages), [0, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_stamp_on_every_page_is_not_text() {
+        let stamp = |n: usize, body: &str| format!("{body}\nThis content was downloaded on day {n} from an archive under its terms of use\n{n}");
+        let pages = vec![stamp(1, ""), stamp(2, PROSE), stamp(3, ""), stamp(4, "")];
+        assert_eq!(pages_to_recognise(&pages), [0, 2, 3]);
+    }
+
+    #[test]
+    fn unreadable_characters_are_not_text() {
+        let garbled = "\u{e012}\u{e044}\u{fffd}\u{e101} \u{e012}\u{e044}\u{fffd}\u{e101} ".repeat(20);
+        assert_eq!(pages_to_recognise(&[garbled.clone(), PROSE.to_string()]), [0]);
+        assert!(prefer_recognised(&garbled, "Moss"));
+    }
+
+    #[test]
+    fn recognised_text_replaces_only_when_it_says_more() {
+        assert!(prefer_recognised("", PROSE));
+        assert!(prefer_recognised("12", PROSE));
+        assert!(!prefer_recognised("Part Two", "PART TWO"));
+        assert!(!prefer_recognised("Part Two", ""));
+        assert!(!prefer_recognised("", "12"));
     }
 
     #[test]
