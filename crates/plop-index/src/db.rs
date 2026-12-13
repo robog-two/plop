@@ -71,6 +71,15 @@ fn migrate(conn: &Connection) -> Result<()> {
         .prepare("SELECT name FROM pragma_table_info('source')")?
         .query_map([], |r| r.get(0))?
         .collect::<std::result::Result<_, _>>()?;
+    // Writing waits for any other writer, such as the indexer storing a large
+    // source, and this runs on the interface thread. So an up to date file is
+    // only read.
+    let stored: Option<String> =
+        conn.query_row("SELECT value FROM index_meta WHERE key = 'schema_version'", [], |r| r.get(0)).optional()?;
+    let current = stored.and_then(|v| v.parse::<i64>().ok()).is_some_and(|v| v >= SCHEMA_VERSION);
+    if current && ["size", "mtime"].iter().all(|col| have.iter().any(|c| c == col)) {
+        return Ok(());
+    }
     let tx = conn.unchecked_transaction()?;
     for col in ["size", "mtime"] {
         if !have.iter().any(|c| c == col) {
@@ -434,6 +443,17 @@ mod tests {
         assert_eq!(v, "2");
         let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(uv, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn opening_an_up_to_date_file_does_not_wait_for_a_writer() {
+        let (dir, conn) = temp_db("busy");
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = std::time::Instant::now();
+        open(&dir.join("plop.db")).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        conn.execute_batch("ROLLBACK").unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
