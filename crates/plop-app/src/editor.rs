@@ -843,14 +843,9 @@ impl Element for EditorElement {
                 Some((at, level)) if p.vis.is_empty() && p.vis.start == at => level,
                 _ => p.heading,
             };
-            let (scale, weight) = match level {
-                1 => (1.7, true),
-                2 => (1.35, true),
-                3 => (1.15, true),
-                _ => (1.0, false),
-            };
-            let font_size = base_size * scale;
-            let line_height = font_size * 1.45;
+            let weight = level > 0;
+            let font_size = base_size * plop_app::fonts::heading_scale(level);
+            let line_height = font_size * plop_app::fonts::LINE_HEIGHT;
             let text = SharedString::from(doc.vis[p.vis.clone()].to_string());
             let runs: Vec<TextRun> = doc
                 .runs_with_mark(p.vis.clone(), marked.as_ref())

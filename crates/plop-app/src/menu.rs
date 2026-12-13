@@ -10,7 +10,8 @@ pub enum Command {
     Zoom,
     Save,
     Open,
-    Export,
+    ExportMarkdown,
+    ExportPdf,
     Sources,
     Undo,
     Redo,
@@ -80,7 +81,7 @@ impl State {
 
 /// Commands that do not work yet. They are shown disabled.
 fn implemented(command: Command) -> bool {
-    !matches!(command, Command::Export | Command::Undo | Command::Redo)
+    !matches!(command, Command::Undo | Command::Redo)
 }
 
 /// Commands that act on the front document.
@@ -122,7 +123,14 @@ pub fn menus(state: State) -> Vec<Menu> {
             entries: vec![
                 item("file.save", Command::Save, Some("cmd-s"), state),
                 item("file.open", Command::Open, Some("cmd-o"), state),
-                item("file.export", Command::Export, None, state),
+                Entry::Submenu(Menu {
+                    label: "file.export",
+                    enabled: state.document_open,
+                    entries: vec![
+                        item("file.export_markdown", Command::ExportMarkdown, None, state),
+                        item("file.export_pdf", Command::ExportPdf, None, state),
+                    ],
+                }),
                 Entry::Separator,
                 // Open Recent has no entries yet, so the submenu is shown disabled.
                 Entry::Submenu(Menu { label: "file.open_recent", enabled: false, entries: vec![] }),
@@ -314,21 +322,39 @@ mod tests {
         let commands: Vec<_> = m.iter().flat_map(items).map(|i| i.command).collect();
         let unique: HashSet<_> = commands.iter().collect();
         assert_eq!(commands.len(), unique.len());
-        assert_eq!(commands.len(), 21);
+        assert_eq!(commands.len(), 22);
     }
 
     #[test]
-    fn save_open_and_sources_work_and_export_waits() {
+    fn save_open_and_sources_work() {
         let m = menus(OPEN);
         for c in [Command::Save, Command::Open, Command::Sources] {
             assert!(find(&m, c).enabled, "{c:?}");
         }
-        assert!(!find(&m, Command::Export).enabled);
         let open_recent = match &m[1].entries[4] {
             Entry::Submenu(menu) => menu.clone(),
             other => panic!("{other:?}"),
         };
         assert!(!open_recent.enabled);
+    }
+
+    #[test]
+    fn export_offers_markdown_and_pdf_with_a_document() {
+        for (state, on) in [(OPEN, true), (NONE, false)] {
+            let export = match &menus(state)[1].entries[2] {
+                Entry::Submenu(menu) => menu.clone(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!((export.label, export.enabled), ("file.export", on));
+            let inside: Vec<_> = items(&export).iter().map(|i| (i.label, i.command, i.enabled)).collect();
+            assert_eq!(
+                inside,
+                vec![
+                    ("file.export_markdown", Command::ExportMarkdown, on),
+                    ("file.export_pdf", Command::ExportPdf, on),
+                ]
+            );
+        }
     }
 
     #[test]
