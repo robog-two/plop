@@ -7,3 +7,6 @@ edition = "2021"
 ort = "=2.0.0-rc.15"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 thiserror = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

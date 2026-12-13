@@ -5,7 +5,7 @@
 use crate::db::{self, ErrorKind, NewParagraph, NewSource, Source};
 use crate::import::importer_for;
 use crate::watch::{self, Action, Entry, FolderWatch, Known, Record};
-use crate::{hash_bytes, split, IndexError, Result};
+use crate::{hash_bytes, resources, split, IndexError, Result};
 use plop_embed::Embedder;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -105,13 +105,19 @@ impl Indexer {
         };
         // Compare the folder with the database as soon as the thread starts.
         let _ = tx.send(Msg::Scan);
-        let handle = std::thread::Builder::new().name("plop-index".into()).spawn(move || w.run())?;
+        let handle = std::thread::Builder::new().name("plop-index".into()).spawn(move || {
+            resources::lower_thread_priority();
+            w.run()
+        })?;
         // The watch is a convenience: without it the periodic comparison still runs.
         let (wake, wake_rx) = channel();
         let watch = FolderWatch::start(&package, wake.clone()).ok();
         let watch_handle = {
             let (tx, stop, current) = (tx.clone(), stop.clone(), current.clone());
-            std::thread::Builder::new().name("plop-watch".into()).spawn(move || watch_loop(wake_rx, tx, stop, current))?
+            std::thread::Builder::new().name("plop-watch".into()).spawn(move || {
+                resources::lower_thread_priority();
+                watch_loop(wake_rx, tx, stop, current)
+            })?
         };
         Ok((Indexer { tx, stop, current, handle: Some(handle), watch, wake: Some(wake), watch_handle: Some(watch_handle) }, prx))
     }

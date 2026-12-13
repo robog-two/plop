@@ -4187,6 +4187,7 @@ dependencies = [
 name = "plop-embed"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "ort",
  "thiserror 2.0.21",
  "tokenizers",
