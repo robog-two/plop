@@ -9,6 +9,7 @@ pub mod db;
 pub mod epub;
 pub mod import;
 pub mod markup;
+pub mod ocr_layout;
 #[cfg(target_os = "macos")]
 pub mod pdf;
 pub mod pdftext;
