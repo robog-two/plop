@@ -51,20 +51,10 @@ for icon in Plop PlopDocument; do
   fi
 done
 
-# On this machine cargo can fail to start because Homebrew's libgit2 wants an
-# older libllhttp. Point it at the installed one through a folder under target,
-# without changing anything else.
-if ! cargo --version >/dev/null 2>&1; then
-  shim="$root/target/dyld-shim"
-  mkdir -p "$shim"
-  for lib in /opt/homebrew/Cellar/llhttp/*/lib/libllhttp.*.dylib; do
-    [ -e "$lib" ] && ln -sf "$lib" "$shim/libllhttp.9.4.dylib"
-  done
-  export DYLD_FALLBACK_LIBRARY_PATH="$shim"
-fi
+. "$root/scripts/cargo-env.sh"
 
 cd "$root"
-cargo build --release -p plop-app
+"$cargo_bin" build --release -p plop-app
 
 rm -rf "$app" "$sample"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$sample/sources"
@@ -82,6 +72,9 @@ if [ -f "$model/model_quantized.onnx" ] && [ -f "$model/tokenizer.json" ]; then
 else
   echo "No model in $model, so the app will not find related passages. Run scripts/fetch-model.sh" >&2
 fi
+
+# The licenses of everything built into the app, and of the model.
+"$root/scripts/make-notices.sh" "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
 
 # The sample document package: a folder with a sources folder inside.
 : > "$sample/plop.db"
