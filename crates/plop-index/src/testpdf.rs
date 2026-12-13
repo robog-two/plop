@@ -27,6 +27,9 @@ impl<'a> Page<'a> {
     pub fn turned_scan(lines: &'a [&'a str], turn: u32) -> Self {
         Page { turn, ..Page::scan(lines) }
     }
+    pub fn stamped(self, stamp: &'a str) -> Self {
+        Page { stamp, ..self }
+    }
 }
 
 pub fn open(bytes: &[u8]) -> Retained<PDFDocument> {

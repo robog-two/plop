@@ -2,6 +2,8 @@
 //! same trait.
 
 use crate::Result;
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +19,36 @@ pub struct Extracted {
     pub paragraphs: Vec<ExtractedParagraph>,
 }
 
+/// What a first look at a source gave.
+pub enum Pass {
+    Done(Extracted),
+    /// Some pages are only pictures and still have to be read, which is slow.
+    Scan(Box<dyn Scan>),
+}
+
+/// The pages of a source that have to be read from their pictures, a few at a
+/// time. Pages are numbered from 0.
+pub trait Scan: Send {
+    /// How many pages need reading.
+    fn total(&self) -> usize;
+    /// How many of those are done.
+    fn done(&self) -> usize;
+    /// Takes pages read earlier, as `turn` reported them, so they are not read again.
+    fn restore(&mut self, pages: HashMap<usize, String>);
+    /// Reads up to `max` more pages of the file at `path`, reporting each with
+    /// its number, its text and how many are done by then. True when none are
+    /// left. Fails with `IndexError::Stopped` between pages once `stop` is set.
+    fn turn(
+        &mut self,
+        path: &Path,
+        max: usize,
+        stop: &AtomicBool,
+        on_page: &mut dyn FnMut(usize, &str, usize),
+    ) -> Result<bool>;
+    /// Everything in the source, once `turn` has said that no page is left.
+    fn finish(self: Box<Self>) -> Result<Extracted>;
+}
+
 pub trait Importer: Send + Sync {
     /// Lowercase file extensions this importer reads.
     fn extensions(&self) -> &[&str];
@@ -28,6 +60,11 @@ pub trait Importer: Send + Sync {
     /// `stop` is set. Large formats override this to check it as they go.
     fn extract_stoppable(&self, bytes: &[u8], file_name: &str, _stop: &AtomicBool) -> Result<Extracted> {
         self.extract(bytes, file_name)
+    }
+    /// Like `extract_stoppable`, but leaves slow reading of pictured pages to
+    /// the caller, to be done later.
+    fn first_pass(&self, bytes: &[u8], file_name: &str, stop: &AtomicBool) -> Result<Pass> {
+        self.extract_stoppable(bytes, file_name, stop).map(Pass::Done)
     }
 }
 
