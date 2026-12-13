@@ -1,6 +1,12 @@
 [app]
 name = "Plop"
 
+[about]
+author = "By Sam Knight, Public Domain (CC0 1.0 Universal)."
+website = "https://robog.net/"
+email = "sam@robog.net"
+contact = "Contact: {email}"
+
 [file]
 save = "Save"
 open = "Open"
@@ -36,6 +42,7 @@ format = "Format"
 view = "View"
 window = "Window"
 quit = "Quit {name}"
+about = "About {name}"
 
 [window]
 minimize = "Minimize"

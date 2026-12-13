@@ -41,7 +41,7 @@ use plop_store::{Store, StoreError};
 use plop_app::strings::{t, tf};
 use theme::Theme;
 
-actions!(plop, [Quit, Close, Minimize, Zoom, Save, Open, ExportMarkdown, ExportPdf, Sources, Undo, Redo]);
+actions!(plop, [About, Quit, Close, Minimize, Zoom, Save, Open, ExportMarkdown, ExportPdf, Sources, Undo, Redo]);
 
 pub struct Root {
     id: gpui::EntityId,
@@ -1027,6 +1027,7 @@ pub const TITLE_BAR_HEIGHT: f32 = 38.0;
 
 fn action_for(command: Command) -> Box<dyn Action> {
     match command {
+        Command::About => Box::new(About),
         Command::Quit => Box::new(Quit),
         Command::Close => Box::new(Close),
         Command::Minimize => Box::new(Minimize),
@@ -1060,7 +1061,7 @@ fn on_front_window(cx: &mut App, f: impl FnOnce(&mut Window)) {
 }
 
 fn label(key: &str) -> String {
-    if key == "menu.quit" {
+    if key == "menu.quit" || key == "menu.about" {
         tf(key, &[("name", &t("app.name"))])
     } else {
         t(key)
@@ -1399,8 +1400,16 @@ fn main() {
     app.run(|cx: &mut App| {
         cx.bind_keys(editor::key_bindings());
         bind_menu_shortcuts(cx);
+        // The panel opens after this update, when GPUI holds no borrow.
+        cx.on_action(|_: &About, cx| {
+            cx.spawn(async move |_| platform::show_about(&plop_app::about::credits())).detach();
+        });
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_action(|_: &Close, cx| on_front_window(cx, |w| w.remove_window()));
+        cx.on_action(|_: &Close, cx| {
+            if !platform::close_about_if_key() {
+                on_front_window(cx, |w| w.remove_window());
+            }
+        });
         cx.on_action(|_: &Minimize, cx| on_front_window(cx, |w| w.minimize_window()));
         cx.on_action(|_: &Zoom, cx| on_front_window(cx, |w| w.zoom_window()));
         let mut files = files;
