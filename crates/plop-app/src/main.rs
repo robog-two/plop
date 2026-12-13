@@ -1405,7 +1405,11 @@ fn main() {
             cx.spawn(async move |_| platform::show_about(&plop_app::about::credits())).detach();
         });
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_action(|_: &Close, cx| on_front_window(cx, |w| w.remove_window()));
+        cx.on_action(|_: &Close, cx| {
+            if !platform::close_about_if_key() {
+                on_front_window(cx, |w| w.remove_window());
+            }
+        });
         cx.on_action(|_: &Minimize, cx| on_front_window(cx, |w| w.minimize_window()));
         cx.on_action(|_: &Zoom, cx| on_front_window(cx, |w| w.zoom_window()));
         let mut files = files;

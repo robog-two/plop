@@ -6,6 +6,7 @@
 //! document window as a child, and made unable to become the key window.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use gpui::Window;
@@ -605,6 +606,30 @@ fn styled_credits(credits: &Credits) -> Retained<AnyObject> {
     }
 }
 
+/// The About panel once it has been shown, only ever compared with.
+static ABOUT_PANEL: AtomicUsize = AtomicUsize::new(0);
+
+/// The panel is the key window right after opening and is never the main one.
+/// Anything else is not taken to be the panel.
+fn about_panel_among(key: usize, main: usize) -> Option<usize> {
+    (key != 0 && key != main).then_some(key)
+}
+
+/// Closes the About panel if it is what the keyboard is going to, and says
+/// whether it did. A document window stays the main window behind the panel,
+/// so without this, Close would close the document.
+pub fn close_about_if_key() -> bool {
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let key: *mut AnyObject = msg_send![app, keyWindow];
+        if key.is_null() || key as usize != ABOUT_PANEL.load(Ordering::Relaxed) {
+            return false;
+        }
+        let _: () = msg_send![key, close];
+        true
+    }
+}
+
 /// Opens the About panel, or brings it forward. Must be called on the main
 /// thread.
 pub fn show_about(credits: &Credits) {
@@ -614,6 +639,11 @@ pub fn show_about(credits: &Credits) {
             msg_send![class!(NSDictionary), dictionaryWithObject: &*styled, forKey: NSAboutPanelOptionCredits];
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         let _: () = msg_send![app, orderFrontStandardAboutPanelWithOptions: &*options];
+        let key: *mut AnyObject = msg_send![app, keyWindow];
+        let main: *mut AnyObject = msg_send![app, mainWindow];
+        if let Some(panel) = about_panel_among(key as usize, main as usize) {
+            ABOUT_PANEL.store(panel, Ordering::Relaxed);
+        }
     }
 }
 
@@ -994,6 +1024,14 @@ mod tests {
             let found = attribute(&styled, unsafe { NSForegroundColorAttributeName }, at).unwrap();
             assert_eq!(description(&found), description(&color), "at {at}");
         }
+    }
+
+    #[test]
+    fn only_a_key_window_that_is_not_main_is_taken_for_the_about_panel() {
+        assert_eq!(about_panel_among(2, 1), Some(2));
+        assert_eq!(about_panel_among(2, 0), Some(2));
+        assert_eq!(about_panel_among(1, 1), None);
+        assert_eq!(about_panel_among(0, 1), None);
     }
 
     #[test]
