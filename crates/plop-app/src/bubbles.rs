@@ -634,6 +634,7 @@ impl BubbleHub {
         // A bubble held open whose text has gone is let go.
         for i in self.motion.should_close() {
             self.bubbles[i].hover = HoverGate::default();
+            self.one.release(i);
         }
 
         let mut changed = false;

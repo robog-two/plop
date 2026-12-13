@@ -39,6 +39,14 @@ impl OpenOne {
         }
     }
 
+    /// Lets go of bubble `i` if it is the open one, for example when its text
+    /// has scrolled away. It stays in front until it is a droplet again.
+    pub fn release(&mut self, i: usize) {
+        if self.open == Some(i) {
+            self.open = None;
+        }
+    }
+
     /// Works out which bubble is open. A bubble the pointer is over, and that
     /// nothing covers, takes over from the open one at once, and the one it
     /// replaces loses its grace. Without such a bubble the open one stays
@@ -156,6 +164,19 @@ mod tests {
         b[1].present = true;
         one.decide(&mut gates, &b, 2.0);
         assert_eq!(one.open(), None);
+    }
+
+    #[test]
+    fn a_released_bubble_closes_but_stays_in_front() {
+        let mut one = OpenOne::default();
+        let mut gates = over(2, &[1]);
+        let b = all_present(2);
+        one.decide(&mut gates, &b, 0.0);
+        one.release(0);
+        assert_eq!(one.open(), Some(1));
+        one.release(1);
+        assert_eq!(one.open(), None);
+        assert_eq!(one.front(), Some(1));
     }
 
     #[test]
