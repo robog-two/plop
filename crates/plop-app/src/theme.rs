@@ -54,7 +54,7 @@ impl Theme {
                 bar: h(rgb(0x786df0)),
                 comment: h(rgb(0x5c4c0e)),
                 comment_text: h(rgb(0xfff4cc)),
-                comment_top: h(rgb(0x75611a)),
+                comment_top: h(rgb(0x624f12)),
                 comment_bottom: h(rgb(0x4a3b0c)),
             }
         } else {
@@ -112,6 +112,26 @@ mod tests {
             for end in [theme.comment_top, theme.comment_bottom] {
                 let ratio = contrast(theme.comment_text, end);
                 assert!(ratio >= 4.5, "{appearance:?}: comment text contrast {ratio:.2} on the gradient is below 4.5");
+            }
+        }
+    }
+
+    /// `over` laid over `under` with the given alpha, as the gloss band is.
+    fn composite(over: Hsla, alpha: f32, under: Hsla) -> Hsla {
+        let (o, u) = (over.to_rgb(), under.to_rgb());
+        let mix = |a: f32, b: f32| a * alpha + b * (1.0 - alpha);
+        Rgba { r: mix(o.r, u.r), g: mix(o.g, u.g), b: mix(o.b, u.b), a: 1.0 }.into()
+    }
+
+    #[test]
+    fn comment_text_is_readable_under_the_gloss_band_in_both_themes() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let theme = Theme::for_appearance(appearance);
+            let alpha = plop_app::bubble_shape::max_gloss_alpha(theme.dark);
+            let white: Hsla = rgb(0xffffff).into();
+            for stop in [theme.comment_top, theme.comment_bottom, theme.comment] {
+                let ratio = contrast(theme.comment_text, composite(white, alpha, stop));
+                assert!(ratio >= 4.5, "{appearance:?}: comment text contrast {ratio:.2} under the gloss is below 4.5");
             }
         }
     }

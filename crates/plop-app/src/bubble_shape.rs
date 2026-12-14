@@ -13,8 +13,24 @@ pub const PAD: f32 = 12.0;
 pub const LINE: f32 = 16.0;
 pub const TEXT_PT: f32 = 12.0;
 pub const GAP: f32 = 8.0;
-/// The tallest an open comment may be. Longer text scrolls inside it.
+/// The tallest an open comment may be. Longer text does not make it taller:
+/// the text area scrolls and the buttons stay in the bubble.
 pub const MAX_HEIGHT: f32 = 260.0;
+/// The white gloss band along the top of the bubble: its alpha at the top and
+/// at the bottom of the band, and how much of that it keeps in dark mode.
+pub const GLOSS_TOP_ALPHA: f32 = 0.7;
+pub const GLOSS_BOTTOM_ALPHA: f32 = 0.08;
+pub const DARK_SHEEN: f32 = 0.25;
+
+/// The alpha of white sheen `alpha` in light or dark mode.
+pub fn sheen_alpha(alpha: f32, dark: bool) -> f32 {
+    if dark { alpha * DARK_SHEEN } else { alpha }
+}
+
+/// The most white the gloss band lays over the bubble face.
+pub fn max_gloss_alpha(dark: bool) -> f32 {
+    sheen_alpha(GLOSS_TOP_ALPHA.max(GLOSS_BOTTOM_ALPHA), dark)
+}
 /// Space kept free at the right of each line, so text a little wider than
 /// measured still stays inside the bubble.
 pub const SLACK: f32 = 4.0;

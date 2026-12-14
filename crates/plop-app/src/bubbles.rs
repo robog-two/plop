@@ -1355,7 +1355,7 @@ impl BubbleView {
         // Glossy glass in yellow: a soft gradient, a bright band along the top
         // and a light rim. With Reduce Transparency it is one solid color.
         let solid = platform::reduce_transparency();
-        let sheen = |a: f32| gpui::hsla(0.0, 0.0, 1.0, if theme.dark { a * 0.45 } else { a });
+        let sheen = |a: f32| gpui::hsla(0.0, 0.0, 1.0, bubble_shape::sheen_alpha(a, theme.dark));
         let face_fill: gpui::Background = if solid {
             theme.comment.into()
         } else {
@@ -1371,7 +1371,7 @@ impl BubbleView {
                 .h(px(((fh - 2.0) * 0.45).max(0.0)))
                 .rounded_tl(px((r.top_left - 1.0).max(0.0)))
                 .rounded_tr(px((r.top_right - 1.0).max(0.0)))
-                .bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(sheen(0.7), 0.0), gpui::linear_color_stop(sheen(0.08), 1.0)))
+                .bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(sheen(bubble_shape::GLOSS_TOP_ALPHA), 0.0), gpui::linear_color_stop(sheen(bubble_shape::GLOSS_BOTTOM_ALPHA), 1.0)))
         });
         let card = div()
             .absolute()
