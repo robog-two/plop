@@ -27,7 +27,7 @@ use editor::{Editor, EditorEvent};
 use gpui::{
     actions, div, point, prelude::*, px, size, Action, App, Bounds, Context, Entity, ExternalPaths,
     FocusHandle, Focusable, KeyBinding, Role, TitlebarOptions, Window, WindowBounds, WindowControlArea,
-    PathPromptOptions, WindowHandle, WindowOptions,
+    PathPromptOptions, WindowHandle, WindowOptions, CursorStyle, MouseButton,
 };
 use gpui_platform::application;
 use plop_app::export::file::Kind;
@@ -1057,7 +1057,15 @@ impl Render for Root {
                     .min_h_0()
                     .px(px(72.))
                     .when(self.history.is_some(), |doc| doc.pr(px(history_popup::PANEL_WIDTH + 24.)))
-                    // Here and not on the editor, so the side margins scroll too.
+                    // Presses and scrolling are handled here and not on the editor,
+                    // so the side margins select and scroll too.
+                    .cursor(CursorStyle::IBeam)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, event, window, cx| {
+                        this.editor.update(cx, |editor, cx| editor.on_mouse_down(event, window, cx));
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(|this, event, window, cx| {
+                        this.editor.update(cx, |editor, cx| editor.on_context_click(event, window, cx));
+                    }))
                     .on_scroll(cx.listener(|this, event, window, cx| {
                         this.editor.update(cx, |editor, cx| editor.on_scroll(event, window, cx));
                     }))

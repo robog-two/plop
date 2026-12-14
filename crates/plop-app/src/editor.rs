@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use gpui::{
     actions, div, fill, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context,
-    CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
+    DispatchPhase, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, FontStyle, FontWeight, GlobalElementId, Hsla, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
     ScrollEvent, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
@@ -105,6 +105,11 @@ fn rows_between(rows: &[Anchor], top: f32, bottom: f32) -> Range<usize> {
 /// title bar until it has left the window.
 fn drawn_rows(rows: &[Anchor], scroll: f32, height: f32, above: f32) -> Range<usize> {
     rows_between(rows, scroll - above, scroll + height)
+}
+
+/// Whether a pointer move is part of a selection drag.
+fn still_dragging(pressed: Option<MouseButton>) -> bool {
+    pressed == Some(MouseButton::Left)
 }
 
 /// What a right-click at `at` should select: the current selection when the
@@ -673,9 +678,10 @@ impl Editor {
         self.caret_below = below;
     }
 
-    // Mouse.
+    // Mouse. The window sends presses from anywhere in the document area, its
+    // side margins included.
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.modifiers.control {
             return self.on_context_click(event, window, cx);
         }
@@ -692,7 +698,7 @@ impl Editor {
 
     /// Right-click or control-click. The selection stays when the click is inside it,
     /// otherwise the word under the pointer or a caret is chosen. No drag starts.
-    fn on_context_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_context_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         self.selecting = false;
         let (at, below) = self.index_at_window(event.position);
@@ -717,6 +723,11 @@ impl Editor {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.selecting {
+            // A release that never arrived must not leave the selection following the pointer.
+            if !still_dragging(event.pressed_button) {
+                self.selecting = false;
+                return;
+            }
             let (at, below) = self.index_at_window(event.position);
             self.select_to(at, false, window, cx);
             self.caret_below = below;
@@ -1165,6 +1176,14 @@ impl Element for EditorElement {
     ) {
         let focus = self.editor.read(cx).focus.clone();
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.editor.clone()), cx);
+        // Every move in the window, not just those over the text, so a drag
+        // goes on in the margins, over the title bar and outside the window.
+        let editor = self.editor.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble {
+                editor.update(cx, |e, cx| e.on_mouse_move(event, window, cx));
+            }
+        });
         for quad in prepaint.selection.drain(..) {
             window.paint_quad(quad);
         }
@@ -1191,7 +1210,6 @@ impl Render for Editor {
             .id("editor")
             .key_context("Editor")
             .track_focus(&self.focus)
-            .cursor(CursorStyle::IBeam)
             .size_full()
             .font(plop_app::fonts::default_font())
             .text_size(px(17.))
@@ -1220,11 +1238,8 @@ impl Render for Editor {
             .on_action(cx.listener(Self::heading_2))
             .on_action(cx.listener(Self::heading_3))
             .on_action(cx.listener(Self::body_text))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_context_click))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
             .child(EditorElement { editor: cx.entity() })
     }
 }
@@ -1237,7 +1252,14 @@ fn scrolled(scroll_y: Pixels, delta_y: Pixels) -> Pixels {
 
 #[cfg(test)]
 mod tests {
-    use super::{click_target, drawn_rows, px, scrolled, Anchor, Anchors, Arc};
+    use super::{click_target, drawn_rows, px, scrolled, still_dragging, Anchor, Anchors, Arc, MouseButton};
+
+    #[test]
+    fn a_drag_lasts_only_while_the_left_button_is_held() {
+        assert!(still_dragging(Some(MouseButton::Left)));
+        assert!(!still_dragging(Some(MouseButton::Right)));
+        assert!(!still_dragging(None));
+    }
 
     #[test]
     fn a_paragraph_is_drawn_until_it_has_left_the_window() {
