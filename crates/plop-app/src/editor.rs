@@ -621,6 +621,12 @@ impl Editor {
                 self.typing_span = None;
                 self.finish_edit(pasted.raw, pasted.caret, None, PendingEvent::Pasted, window, cx);
             }
+            // Several lines of plain text inside a list item do not all become items.
+            None if !self.doc.reveal && text.contains('\n') && self.list_kind_at(self.sel.start) != ListKind::None => {
+                let pasted = styling::insert_plain(&self.doc, &self.sel, &text);
+                self.typing_span = None;
+                self.finish_edit(pasted.raw, pasted.caret, None, PendingEvent::Pasted, window, cx);
+            }
             None => self.replace(self.sel.clone(), &text, false, PendingEvent::Pasted, window, cx),
         }
     }

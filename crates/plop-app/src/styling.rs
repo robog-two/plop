@@ -444,11 +444,8 @@ pub fn fragment_from_clip(metadata: Option<&str>, clip_text: &str) -> Option<Str
 
 /// Keeps known tags and text, drops everything else, and tidies the result.
 fn clean_fragment(fragment: &str) -> String {
-    // List tags describe a whole line of this document, so a fragment never brings them.
-    let toks: Vec<Tok> = tokenize(fragment)
-        .into_iter()
-        .filter(|t| !matches!(t, Tok::Hidden(_)) && !matches!(t, Tok::Open(n, _) | Tok::Close(n) if is_list_tag(n)))
-        .collect();
+    // List tags stay: a copy brings them only for lines it holds whole.
+    let toks: Vec<Tok> = tokenize(fragment).into_iter().filter(|t| !matches!(t, Tok::Hidden(_))).collect();
     normalize(&render(&toks))
 }
 
@@ -488,6 +485,8 @@ pub fn copy_fragment(doc: &Doc, range: &Range<usize>) -> String {
         }
     }
     let count = lines.len();
+    let first_line = doc.vis[..range.start].matches('\n').count();
+    let raw_lines: Vec<&str> = doc.raw.split('\n').collect();
     let out: Vec<String> = lines
         .iter()
         .enumerate()
@@ -510,8 +509,14 @@ pub fn copy_fragment(doc: &Doc, range: &Range<usize>) -> String {
                 text.push_str(&close);
                 at = end + 1;
             }
-            match first.style.heading {
+            let text = match first.style.heading {
                 level @ 1..=3 if whole => format!("<H{level}>{text}</H{level}>"),
+                _ => text,
+            };
+            // A line held whole stays a list item. A part of a line does not.
+            let kind = raw_lines.get(first_line + n).map_or(ListKind::None, |l| line_list(l));
+            match kind.tag() {
+                Some(tag) if whole => format!("<{tag}>{text}</{tag}>"),
                 _ => text,
             }
         })
@@ -531,11 +536,13 @@ pub struct Pasted {
     pub caret: usize,
 }
 
-/// One line of a fragment: its heading and its inline tags without the heading.
-fn fragment_lines(fragment: &str) -> Vec<(u8, String)> {
+/// One line of a fragment: its heading, its list kind and its inline tags
+/// without either.
+fn fragment_lines(fragment: &str) -> Vec<(u8, ListKind, String)> {
     clean_fragment(fragment)
         .split('\n')
         .map(|line| {
+            let kind = line_list(line);
             let toks = tokenize(line);
             let mut stack = Vec::new();
             let mut level = 0;
@@ -545,17 +552,29 @@ fn fragment_lines(fragment: &str) -> Vec<(u8, String)> {
                 if level == 0 && matches!(tok, Tok::Char(..)) {
                     level = heading_in(&stack);
                 }
-                if !matches!(&tok, Tok::Open(n, _) | Tok::Close(n) if matches!(n.as_str(), "H1" | "H2" | "H3")) {
+                if !matches!(&tok, Tok::Open(n, _) | Tok::Close(n) if matches!(n.as_str(), "H1" | "H2" | "H3") || is_list_tag(n)) {
                     kept.push(tok);
                 }
             }
-            (level, normalize(&render(&kept)))
+            (level, kind, normalize(&render(&kept)))
         })
         .collect()
 }
 
 fn is_heading_open(tag: &str) -> bool {
     matches!(tag_name(tag), "H1" | "H2" | "H3")
+}
+
+/// A tag that covers a whole line: a heading or a list.
+fn is_block_open(tag: &str) -> bool {
+    is_heading_open(tag) || is_list_tag(tag_name(tag))
+}
+
+fn wrap_list(kind: ListKind, inner: &str) -> String {
+    match kind.tag() {
+        Some(tag) => format!("<{tag}>{inner}</{tag}>"),
+        None => inner.to_string(),
+    }
 }
 
 fn wrap_heading(level: u8, inline: &str) -> String {
@@ -589,47 +608,53 @@ pub fn insert_fragment(doc: &Doc, range: &Range<usize>, fragment: &str) -> Paste
     let prefix_empty = vis_line == range.start;
     let suffix_empty = doc0.vis[range.start..].starts_with('\n') || range.start == doc0.vis.len();
     let ctx = open_tags(&raw0[..at]);
-    let lead = ctx.iter().take_while(|t| is_heading_open(t)).count();
+    let lead = ctx.iter().take_while(|t| is_block_open(t)).count();
     let inline_ctx = &ctx[lead..];
     let wrap_inline = |inline: &str| format!("{}{}{}", closers(inline_ctx, 0), inline, openers(inline_ctx, 0));
     let multi = lines.len() > 1;
-    let (level0, inline0) = &lines[0];
-    let fill_first = prefix_empty && *level0 > 0 && (multi || suffix_empty);
+    let (level0, kind0, inline0) = &lines[0];
+    let fill_first = prefix_empty && (*level0 > 0 || *kind0 != ListKind::None) && (multi || suffix_empty);
 
     let mut out;
     let first_ctx: Vec<String> = if fill_first {
         out = raw0[..line_raw].to_string();
-        let head = format!("<H{level0}>");
-        out.push_str(&head);
-        vec![head]
+        let mut head = Vec::new();
+        if let Some(tag) = kind0.tag() {
+            head.push(format!("<{tag}>"));
+        }
+        if *level0 > 0 {
+            head.push(format!("<H{level0}>"));
+        }
+        out.push_str(&head.concat());
+        head
     } else {
         out = raw0[..at].to_string();
         ctx.clone()
     };
-    let first_inline_ctx: Vec<String> = first_ctx.iter().filter(|t| !is_heading_open(t)).cloned().collect();
+    let first_inline_ctx: Vec<String> = first_ctx.iter().filter(|t| !is_block_open(t)).cloned().collect();
     out.push_str(&closers(&first_inline_ctx, 0));
     out.push_str(inline0);
     out.push_str(&openers(&first_inline_ctx, 0));
     if !multi {
         if fill_first {
-            out.push_str(&format!("</H{level0}>"));
+            out.push_str(&close_all(&first_ctx));
         }
         out.push_str(&raw0[at..]);
         return Pasted { raw: normalize(&out), caret };
     }
     out.push_str(&close_all(&first_ctx));
     out.push('\n');
-    for (level, inline) in &lines[1..lines.len() - 1] {
-        out.push_str(&wrap_heading(*level, inline));
+    for (level, kind, inline) in &lines[1..lines.len() - 1] {
+        out.push_str(&wrap_list(*kind, &wrap_heading(*level, inline)));
         out.push('\n');
     }
-    let (level_last, inline_last) = lines.last().unwrap();
+    let (level_last, kind_last, inline_last) = lines.last().unwrap();
     let rest = &raw0[at..];
     let (rest_line, after) = rest.split_at(rest.find('\n').unwrap_or(rest.len()));
-    if suffix_empty && *level_last > 0 {
-        // The line holds only the pasted text, so it takes the heading. What
-        // is left of the old line is only closing tags.
-        out.push_str(&wrap_heading(*level_last, inline_last));
+    if suffix_empty && (*level_last > 0 || *kind_last != ListKind::None) {
+        // The line holds only the pasted text, so it takes the heading and the
+        // list. What is left of the old line is only closing tags.
+        out.push_str(&wrap_list(*kind_last, &wrap_heading(*level_last, inline_last)));
         out.push_str(after);
     } else {
         out.push_str(&openers(&ctx, 0));
@@ -638,6 +663,12 @@ pub fn insert_fragment(doc: &Doc, range: &Range<usize>, fragment: &str) -> Paste
         out.push_str(after);
     }
     Pasted { raw: normalize(&out), caret }
+}
+
+/// Puts plain text, which may have several lines, into a document as a
+/// fragment of its own, so that lines after the first are not made list items.
+pub fn insert_plain(doc: &Doc, range: &Range<usize>, text: &str) -> Pasted {
+    insert_fragment(doc, range, &crate::tags::escape(text))
 }
 
 #[cfg(test)]
@@ -1036,5 +1067,73 @@ mod tests {
         // Tags we do not know are dropped from the fragment.
         let odd = clip_metadata("<Bubble>a</Bubble>");
         assert_eq!(fragment_from_clip(Some(&odd), "a").as_deref(), Some("a"));
+    }
+
+    // Lists in copy and paste.
+
+    #[test]
+    fn copying_whole_list_lines_keeps_their_list_tags() {
+        let raw = "intro\n<Bullet>one</Bullet>\n<Number>two</Number>\nend";
+        let d = doc(raw);
+        // From the start of "one" to the end of "two".
+        let start = d.vis.find("one").unwrap();
+        let end = d.vis.find("two").unwrap() + 3;
+        assert_eq!(copy(raw, start..end), "<Bullet>one</Bullet>\n<Number>two</Number>");
+        // A single whole item.
+        assert_eq!(copy(raw, start..start + 3), "<Bullet>one</Bullet>");
+    }
+
+    #[test]
+    fn copying_part_of_a_list_line_drops_the_list_tags() {
+        let raw = "<Bullet>one</Bullet>\n<Bullet>two</Bullet>";
+        assert_eq!(copy(raw, 1..3), "ne");
+        // The first line is held in part, the last whole.
+        assert_eq!(copy(raw, 1..7), "ne\n<Bullet>two</Bullet>");
+        // The first line is whole, the last in part.
+        assert_eq!(copy(raw, 0..5), "<Bullet>one</Bullet>\nt");
+    }
+
+    #[test]
+    fn a_list_fragment_pasted_on_an_empty_line_makes_items() {
+        let p = paste("a\n", 2..2, "<Bullet>one</Bullet>\n<Number>two</Number>");
+        assert_eq!(p, "a\n<Bullet>one</Bullet>\n<Number>two</Number>");
+        let p = paste("a\n", 2..2, "<Number>two</Number>");
+        assert_eq!(p, "a\n<Number>two</Number>");
+    }
+
+    #[test]
+    fn a_list_fragment_pasted_between_lines_keeps_the_text_around() {
+        let p = paste("a\nb", 2..2, "<Bullet>one</Bullet>\n<Bullet>two</Bullet>\n");
+        assert_eq!(p, "a\n<Bullet>one</Bullet>\n<Bullet>two</Bullet>\nb");
+    }
+
+    #[test]
+    fn a_fragment_without_list_tags_does_not_start_items_in_a_list() {
+        let raw = "<Bullet>abcd</Bullet>";
+        let p = paste(raw, 2..2, "x\ny\nz");
+        assert_eq!(p, "<Bullet>abx</Bullet>\ny\n<Bullet>zcd</Bullet>");
+        // Inside one line the item stays one item.
+        assert_eq!(paste(raw, 2..2, "x"), "<Bullet>abxcd</Bullet>");
+    }
+
+    #[test]
+    fn plain_multi_line_text_inside_an_item_makes_one_item_before_and_after() {
+        let d = doc("<Number>abcd</Number>");
+        let p = insert_plain(&d, &(2..2), "x\ny\nz");
+        assert_eq!(p.raw, "<Number>abx</Number>\ny\n<Number>zcd</Number>");
+        assert_eq!(p.caret, 2 + "x\ny\nz".len());
+        let p = insert_plain(&d, &(2..2), "a<b&c");
+        assert_eq!(parse(&p.raw).vis, "aba<b&ccd");
+    }
+
+    #[test]
+    fn list_tags_in_a_fragment_from_outside_are_balanced_and_checked_like_the_rest() {
+        let d = doc("xy");
+        let p = insert_fragment(&d, &(1..1), "<Bullet>a");
+        assert_eq!(normalize(&p.raw), p.raw);
+        assert_eq!(parse(&p.raw).vis, "xay");
+        // A fragment that matches the clipboard text keeps its list tags.
+        let f = fragment_from_clip(Some(&clip_metadata("<Bullet>a</Bullet>")), "a");
+        assert_eq!(f.as_deref(), Some("<Bullet>a</Bullet>"));
     }
 }
