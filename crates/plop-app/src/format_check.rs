@@ -316,3 +316,92 @@ fn reveal_codes_copies_and_pastes_plain_text() {
     assert_eq!(item.text().as_deref(), Some("<Bold>"));
     assert!(item.metadata().is_none());
 }
+
+fn format_of(s: &mut Setup) -> plop_app::menu::Format {
+    s.editor.update(&mut s.vcx, |e, _| e.format())
+}
+
+#[test]
+fn the_list_commands_toggle_and_switch_the_lines_touched() {
+    use plop_app::lists::ListKind;
+    let mut s = setup("one\ntwo\nthree", 0..7);
+    s.vcx.dispatch_action(editor::BulletedList);
+    assert_eq!(s.raw(), "<Bullet>one</Bullet>\n<Bullet>two</Bullet>\nthree");
+    assert_eq!(format_of(&mut s).list, Some(ListKind::Bullet));
+    assert_eq!(s.keys(), 1);
+    // The other kind switches the type.
+    s.vcx.dispatch_action(editor::NumberedList);
+    assert_eq!(s.raw(), "<Number>one</Number>\n<Number>two</Number>\nthree");
+    assert_eq!(format_of(&mut s).list, Some(ListKind::Number));
+    // The same kind again takes the lines out.
+    s.vcx.dispatch_action(editor::NumberedList);
+    assert_eq!(s.raw(), "one\ntwo\nthree");
+    assert_eq!(format_of(&mut s).list, Some(ListKind::None));
+    assert_eq!(s.editor.update(&mut s.vcx, |e, _| e.visible_text().to_string()), "one\ntwo\nthree");
+}
+
+#[test]
+fn a_list_item_can_be_made_on_an_empty_line_and_typed_into() {
+    let mut s = setup("one\n", 4..4);
+    s.vcx.dispatch_action(editor::BulletedList);
+    assert_eq!(s.raw(), "one\n<Bullet></Bullet>");
+    s.type_text("two");
+    assert_eq!(s.raw(), "one\n<Bullet>two</Bullet>");
+}
+
+#[test]
+fn return_continues_the_list_and_return_on_an_empty_item_ends_it() {
+    let mut s = setup("<Number>one</Number>", 3..3);
+    s.vcx.simulate_keystrokes("enter");
+    assert_eq!(s.raw(), "<Number>one</Number>\n<Number></Number>");
+    s.type_text("two");
+    assert_eq!(s.raw(), "<Number>one</Number>\n<Number>two</Number>");
+    s.vcx.simulate_keystrokes("enter");
+    assert_eq!(s.raw(), "<Number>one</Number>\n<Number>two</Number>\n<Number></Number>");
+    // The empty item ends the list and leaves an empty line.
+    s.vcx.simulate_keystrokes("enter");
+    assert_eq!(s.raw(), "<Number>one</Number>\n<Number>two</Number>\n");
+    s.type_text("after");
+    assert_eq!(s.raw(), "<Number>one</Number>\n<Number>two</Number>\nafter");
+}
+
+#[test]
+fn backspace_at_the_start_of_an_item_removes_the_list_and_keeps_the_text() {
+    let mut s = setup("a\n<Bullet>one</Bullet>", 2..2);
+    s.vcx.simulate_keystrokes("backspace");
+    assert_eq!(s.raw(), "a\none");
+    // In the middle of an item it deletes a character as usual.
+    let mut s = setup("<Bullet>one</Bullet>", 2..2);
+    s.vcx.simulate_keystrokes("backspace");
+    assert_eq!(s.raw(), "<Bullet>oe</Bullet>");
+    // On an empty item it removes the list too.
+    let mut s = setup("a\n<Bullet></Bullet>", 2..2);
+    s.vcx.simulate_keystrokes("backspace");
+    assert_eq!(s.raw(), "a\n");
+}
+
+#[test]
+fn lists_do_nothing_while_codes_are_revealed_and_survive_save_and_reopen() {
+    let mut s = setup("one", 0..3);
+    s.editor.update_in(&mut s.vcx, |e, window, cx| e.toggle_reveal(window, cx));
+    s.vcx.dispatch_action(editor::BulletedList);
+    assert_eq!(s.raw(), "one");
+    assert_eq!(s.keys(), 0);
+
+    let mut s = setup("one\ntwo\nthree", 0..13);
+    s.vcx.dispatch_action(editor::NumberedList);
+    s.vcx.simulate_keystrokes("right");
+    s.vcx.simulate_keystrokes("enter");
+    let raw = s.raw();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lists.plop");
+    {
+        let mut store = Store::create(&path).unwrap();
+        store.save_text(&raw).unwrap();
+    }
+    let reopened = Store::open(&path).unwrap().load_text().unwrap();
+    assert_eq!(reopened, raw);
+    let kinds: Vec<_> = parse(&normalize(&reopened)).paragraphs().iter().map(|p| p.list).collect();
+    assert_eq!(kinds.len(), 4);
+    assert!(kinds.iter().all(|k| *k == plop_app::lists::ListKind::Number), "{kinds:?}");
+}
