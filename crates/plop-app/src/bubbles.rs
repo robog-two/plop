@@ -1360,7 +1360,7 @@ impl BubbleView {
             theme.comment.into()
         } else {
             let (top, bottom) = (theme.comment_top, theme.comment_bottom);
-            gpui::linear_gradient(180.0, gpui::linear_color_stop(top.opacity(0.94), 0.0), gpui::linear_color_stop(bottom.opacity(0.9), 1.0))
+            gpui::linear_gradient(180.0, gpui::linear_color_stop(top, 0.0), gpui::linear_color_stop(bottom, 1.0))
         };
         let gloss = (!solid).then(|| {
             div()
