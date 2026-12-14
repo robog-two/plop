@@ -1,10 +1,10 @@
 name: Test
 
-# Branches are tested through their pull request, so pushes only run on main.
+# Pushes to main and claude branches run the tests. Other branches are tested through their pull request.
 # Doc-only changes cannot affect the tests.
 on:
   push:
-    branches: [main]
+    branches: [main, 'claude/**']
     paths-ignore: ['docs/**', '**.md']
   pull_request:
     paths-ignore: ['docs/**', '**.md']
