@@ -1,3 +1,7 @@
+## 0.3.5
+
+Comments are here. Select text and choose Edit > Add Comment to leave a yellow note beside it, then reply to it or resolve it, and find resolved ones again in View > Resolved Comments. The Beginning and End bars now match the height of the title bar and sit at an even distance from the text.
+
 ## 0.3.4
 
 The Beginning and End bars now have no label and run edge to edge at the very top and bottom of the window. Document History is now in the View menu as well as the Edit menu.
