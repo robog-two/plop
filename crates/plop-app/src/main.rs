@@ -31,6 +31,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use plop_app::export::file::Kind;
+use plop_app::comments::{self, CommentSet};
 use plop_app::links::file_name;
 use plop_app::menu::{self, Command, Entry};
 use plop_app::paths::sources_folder;
@@ -100,6 +101,12 @@ pub struct Root {
     index_status: Option<String>,
     indexing: related::InProgress,
     index_failures: Vec<String>,
+    /// The document's comments, with the visible text their anchors were last
+    /// adjusted against. Comments are only drawn here; adding them comes later.
+    comments: CommentSet,
+    comment_text: String,
+    /// The comments changed and are not yet in the package.
+    comments_dirty: bool,
 }
 
 /// Which document a new window opens.
@@ -252,6 +259,7 @@ impl Root {
                 EditorEvent::Key => hub.update(cx, |h, cx| h.key_pressed(cx)),
                 EditorEvent::Anchors(anchors) => {
                     this.anchors = anchors.clone();
+                    this.push_comments(cx);
                     hub.update(cx, |h, cx| h.set_anchors(anchors.clone(), cx));
                     this.scrolled(cx);
                 }
@@ -295,6 +303,7 @@ impl Root {
             this.update(cx, |this, cx| {
                 this.collect_saves(cx);
                 this.collect_index(cx);
+                this.save_comments(cx);
             })
             .ok();
         })
@@ -349,6 +358,8 @@ impl Root {
         })
         .detach();
         let writer = start.store.map(Writer::start);
+        let comments = if writer.is_some() && !sample_mode() { comments::load(&start.package) } else { CommentSet::new() };
+        let comment_text = editor.read(cx).visible_text().to_string();
         let save_failed = false;
         // The model loads on its own thread, so the window opens at once.
         let model_dir = if sample_mode() {
@@ -410,6 +421,9 @@ impl Root {
             index_status: None,
             indexing: Default::default(),
             index_failures: Vec::new(),
+            comments,
+            comment_text,
+            comments_dirty: false,
         };
         root.register(window.window_handle(), cx);
         root
@@ -707,11 +721,64 @@ impl Root {
         let now = Instant::now();
         let extend = extend_typing(&mut self.burst, self.editor.read(cx).typing_span, now);
         self.send_text(extend, cx);
+        self.sync_comments(cx);
         // Bubbles return one second after the last edit, with passages found
         // for the new text.
         self.last_key = Some(Instant::now());
         self.last_search = None;
         self.schedule_search(RETURN_DELAY + Duration::from_millis(50), cx);
+    }
+
+    /// Keeps the comments on their text after an edit, and shows them again
+    /// beside the paragraphs they are now on.
+    fn sync_comments(&mut self, cx: &mut Context<Self>) {
+        if self.editor.read(cx).visible_text() != self.comment_text {
+            let now = self.editor.read(cx).visible_text().to_string();
+            let (start, removed, inserted) = comments::edit_between(&self.comment_text, &now);
+            let before = self.comments.clone();
+            self.comments.apply_edit(start, removed, inserted);
+            if self.comments != before {
+                self.comments_dirty = true;
+            }
+            self.comment_text = now;
+        }
+        self.push_comments(cx);
+    }
+
+    /// Hands the open comments to the bubbles, each with its paragraph.
+    fn push_comments(&self, cx: &mut Context<Self>) {
+        let Some(hub) = self.hub.clone() else { return };
+        let text = self.editor.read(cx).visible_text();
+        let cards: Vec<bubbles::CommentCard> = self
+            .comments
+            .active()
+            .into_iter()
+            .map(|c| bubbles::CommentCard {
+                id: c.id,
+                row: comments::row_of(text, c.anchor.start),
+                body: c.body.clone(),
+                replies: c.replies.iter().map(|r| r.body.clone()).collect(),
+            })
+            .collect();
+        hub.update(cx, |h, cx| h.set_comments(cards, cx));
+    }
+
+    /// Writes the comments when they changed. A failure is shown like a failed
+    /// save of the text and tried again. True when nothing is left unsaved.
+    fn save_comments(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.comments_dirty || self.writer.is_none() || self.moving {
+            return !self.comments_dirty;
+        }
+        match comments::save(&self.package, &self.comments) {
+            Ok(()) => {
+                self.comments_dirty = false;
+                true
+            }
+            Err(error) => {
+                self.show_failure(&StoreError::from(error), cx);
+                false
+            }
+        }
     }
 
     fn schedule_retry(&self, cx: &mut Context<Self>) {
@@ -781,7 +848,7 @@ impl Root {
             }
         }
         self.send_text(false, cx);
-        let mut ok = true;
+        let mut ok = self.save_comments(cx);
         for answer in std::mem::take(&mut self.pending) {
             match answer.recv().unwrap_or_else(|_| Err(plop_app::writer::disconnected())) {
                 Ok(_) => {}
@@ -991,6 +1058,10 @@ impl Root {
             e.set_raw(&text, cx);
             e.resend_anchors(cx);
         });
+        self.comments = if self.writer.is_some() { comments::load(&self.package) } else { CommentSet::new() };
+        self.comments_dirty = false;
+        self.comment_text = self.editor.read(cx).visible_text().to_string();
+        self.push_comments(cx);
         self.start_index(cx);
         cx.notify();
     }

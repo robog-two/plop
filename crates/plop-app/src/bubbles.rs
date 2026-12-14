@@ -13,6 +13,7 @@ use gpui::{
 };
 use plop_app::decor;
 use plop_app::motion::{Motion, Shift, State, Vec2};
+use plop_app::bubble_shape;
 use plop_app::bubble_layout::{expanded, place, Metrics, Mode, Rect, Side, max_popover_height, POPOVER_MAX_HEIGHT, POPOVER_WIDTH};
 use plop_app::droplet;
 use plop_app::open_one::{Candidate, OpenOne};
@@ -54,6 +55,25 @@ pub fn epoch_ms() -> f64 {
 }
 
 pub const BUBBLE_COUNT: usize = 8;
+/// Bubbles for open comments, after the eight for related passages. They are
+/// only opened for a real document, not for the sample bubbles.
+pub const COMMENT_SLOTS: usize = 4;
+
+/// What a comment bubble shows, as the document hands it over: the paragraph
+/// the comment is anchored in, its text and its replies in order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommentCard {
+    pub id: u64,
+    pub row: usize,
+    pub body: String,
+    pub replies: Vec<String>,
+}
+
+/// A comment card with its text wrapped and its size worked out.
+pub struct CommentFace {
+    pub card: CommentCard,
+    pub layout: bubble_shape::CommentLayout,
+}
 
 /// The sample passages are only for the self check and snapshots. A normal run
 /// starts with empty bubbles that show nothing until real passages are found.
@@ -84,6 +104,8 @@ pub struct Bubble {
     pub query: String,
     /// Counts changes of the passage, so pictures made for an older one are dropped.
     pub revision: u64,
+    /// Set when the bubble shows a comment and not a related passage.
+    pub comment: Option<Arc<CommentFace>>,
     pub dismissed: bool,
     /// Whether the popover is wanted open.
     pub expanded: bool,
@@ -155,6 +177,8 @@ pub struct BubbleHub {
     /// search that was already running cannot bring one back.
     dismissed_here: HashSet<(String, i64)>,
     pub motion: Motion,
+    /// Every open comment of the document, in order, with the paragraph it is on.
+    comment_cards: Vec<CommentCard>,
     /// The tallest a popover may be on the screen the document is on.
     card_max_height: f32,
     glue: Glue,
@@ -198,7 +222,8 @@ impl BubbleHub {
     fn new() -> Self {
         let sample = sample_mode();
         let mut samples = if sample { passages() } else { Vec::new() }.into_iter();
-        let bubbles = (0..BUBBLE_COUNT)
+        let total = if sample { BUBBLE_COUNT } else { BUBBLE_COUNT + COMMENT_SLOTS };
+        let bubbles = (0..total)
             .map(|i| {
                 let passage = samples.next();
                 let active = passage.is_some();
@@ -212,6 +237,7 @@ impl BubbleHub {
                     passage_id: 0,
                     query: String::new(),
                     revision: 0,
+                    comment: None,
                     dismissed: false,
                     expanded: false,
                     shown: false,
@@ -235,7 +261,7 @@ impl BubbleHub {
                 }
             })
             .collect();
-        BubbleHub { bubbles, parent: None, anchors: Anchors::default(), driver: None, tick_pending: false, gate: TypingGate::default(), started: Instant::now(), sample, searcher: None, dismissed_here: HashSet::new(), motion: Motion::new(BUBBLE_COUNT), card_max_height: POPOVER_MAX_HEIGHT, glue: Glue::default(), one: OpenOne::default(), raised: None }
+        BubbleHub { bubbles, parent: None, anchors: Anchors::default(), driver: None, tick_pending: false, gate: TypingGate::default(), started: Instant::now(), sample, searcher: None, dismissed_here: HashSet::new(), motion: Motion::new(total), comment_cards: Vec::new(), card_max_height: POPOVER_MAX_HEIGHT, glue: Glue::default(), one: OpenOne::default(), raised: None }
     }
 
     /// Opens the eight bubble windows and attaches them to the document window.
@@ -392,7 +418,7 @@ impl BubbleHub {
             b.hover = HoverGate::default();
             // The paragraphs may have moved or changed. What comes back is
             // found again from the new text.
-            if !self.sample && b.active {
+            if !self.sample && b.active && b.comment.is_none() {
                 b.active = false;
                 b.revision += 1;
             }
@@ -422,10 +448,11 @@ impl BubbleHub {
         if self.sample {
             // The sample bubbles go on the first body paragraphs, left and right in turn.
             let mut body = self.anchors.body_rows(0..self.anchors.rows.len());
-            for b in &mut self.bubbles {
+            for b in self.bubbles.iter_mut().take(BUBBLE_COUNT) {
                 b.paragraph = body.next();
             }
         }
+        self.assign_comments();
         self.apply(cx);
     }
 
@@ -482,7 +509,8 @@ impl BubbleHub {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.dismissed_here.clear();
         for b in &mut self.bubbles {
-            if b.active {
+            // Comments belong to the document, which hands over its own.
+            if b.active && b.comment.is_none() {
                 b.active = false;
                 b.revision += 1;
             }
@@ -502,12 +530,12 @@ impl BubbleHub {
         let mut found: Vec<(Related, Layout)> =
             found.into_iter().filter(|(r, _)| !self.dismissed_here.contains(&(r.query.clone(), r.hit.passage_id))).collect();
         let held: Vec<usize> =
-            (0..self.bubbles.len()).filter(|&i| self.bubbles[i].active && (self.bubbles[i].expanded || self.one.open() == Some(i))).collect();
+            (0..BUBBLE_COUNT).filter(|&i| self.bubbles[i].active && (self.bubbles[i].expanded || self.one.open() == Some(i))).collect();
         found.retain(|(r, _)| !held.iter().any(|&i| self.bubbles[i].passage_id == r.hit.passage_id));
         // Retain each surviving passage's window, raster and motion state
         // when another paragraph enters or leaves above it.
-        let mut slots: Vec<_> = (0..self.bubbles.len()).map(|_| None).collect();
-        for (i, b) in self.bubbles.iter().enumerate() {
+        let mut slots: Vec<_> = (0..BUBBLE_COUNT).map(|_| None).collect();
+        for (i, b) in self.bubbles.iter().enumerate().take(BUBBLE_COUNT) {
             if b.active && !held.contains(&i) {
                 if let Some(j) = found.iter().position(|(r, _)| r.hit.passage_id == b.passage_id) {
                     slots[i] = Some(found.remove(j));
@@ -515,7 +543,7 @@ impl BubbleHub {
             }
         }
         let mut incoming = found.into_iter();
-        for i in 0..self.bubbles.len() {
+        for i in 0..BUBBLE_COUNT {
             if held.contains(&i) {
                 continue;
             }
@@ -544,6 +572,73 @@ impl BubbleHub {
             b.revision += 1;
         }
         self.apply(cx);
+    }
+
+    /// Takes the open comments of the document, each with the paragraph it is
+    /// on. The ones on paragraphs that are on screen get the comment bubbles.
+    pub fn set_comments(&mut self, cards: Vec<CommentCard>, cx: &mut Context<Self>) {
+        if self.comment_cards == cards {
+            return;
+        }
+        self.comment_cards = cards;
+        if self.assign_comments() {
+            self.apply(cx);
+        }
+    }
+
+    /// Gives the comment bubbles to the comments on the paragraphs that are
+    /// on screen, in order. A bubble keeps its comment, window and motion
+    /// while the comment stays on screen. True when a bubble changed.
+    fn assign_comments(&mut self) -> bool {
+        if self.sample || self.bubbles.len() <= BUBBLE_COUNT {
+            return false;
+        }
+        let visible = self.anchors.visible.clone();
+        let mut wanted: Vec<CommentCard> =
+            self.comment_cards.iter().filter(|c| visible.contains(&c.row)).take(COMMENT_SLOTS).cloned().collect();
+        let mut keep: Vec<Option<CommentCard>> = vec![None; self.bubbles.len()];
+        for i in BUBBLE_COUNT..self.bubbles.len() {
+            let held = self.bubbles[i].comment.as_ref().map(|f| f.card.id);
+            if let Some(j) = held.and_then(|id| wanted.iter().position(|c| c.id == id)) {
+                keep[i] = Some(wanted.remove(j));
+            }
+        }
+        let mut incoming = wanted.into_iter();
+        let mut changed = false;
+        for i in BUBBLE_COUNT..self.bubbles.len() {
+            let b = &mut self.bubbles[i];
+            let Some(card) = keep[i].take().or_else(|| incoming.next()) else {
+                if b.active || b.comment.is_some() {
+                    b.active = false;
+                    b.comment = None;
+                    b.hover = HoverGate::default();
+                    b.anim = Transition::default();
+                    b.revision += 1;
+                    changed = true;
+                }
+                continue;
+            };
+            if b.paragraph != Some(card.row) {
+                b.paragraph = Some(card.row);
+                changed = true;
+            }
+            let same = b.active
+                && b.comment.as_ref().is_some_and(|f| f.card.id == card.id && f.card.body == card.body && f.card.replies == card.replies);
+            if same {
+                continue;
+            }
+            let layout = card::comment_layout(&card.body, &card.replies);
+            b.comment = Some(Arc::new(CommentFace { card, layout }));
+            b.active = true;
+            b.dismissed = false;
+            b.hover = HoverGate::default();
+            b.anim = Transition::default();
+            b.revision += 1;
+            // Nothing is drawn from pictures, so the bubble is ready at once.
+            b.ready_revision = Some(b.revision);
+            changed = true;
+        }
+        changed
     }
 
     /// Scrolls the document by a scroll that reached a bubble's window.
@@ -629,7 +724,10 @@ impl BubbleHub {
             self.card_max_height = max_h;
             for b in self.bubbles.iter_mut() {
                 b.layout = Arc::new(b.layout.refit(max_h));
-                b.revision += 1;
+                // A comment has no pictures to make again.
+                if b.comment.is_none() {
+                    b.revision += 1;
+                }
             }
         }
         let document = Rect::new(window.x, window.y + TITLE_BAR_HEIGHT, window.w, window.h - TITLE_BAR_HEIGHT);
@@ -722,7 +820,11 @@ impl BubbleHub {
                 b.anim.retarget(now, want, reduce_motion);
                 changed = true;
             }
-            b.open_rect = expanded(b.side, b.mode, &b.rect, b.layout.width, b.layout.height, &screen);
+            let (card_w, card_h) = match &b.comment {
+                Some(face) => (face.layout.width, face.layout.height.min(self.card_max_height)),
+                None => (b.layout.width, b.layout.height),
+            };
+            b.open_rect = expanded(b.side, b.mode, &b.rect, card_w, card_h, &screen);
             // The window gets its open size before the change starts and keeps
             // it until the change is over, so it is never resized in between.
             let moving = b.expanded || b.frozen.map_or(b.anim.active(now), |p| p > 0.0);
@@ -901,7 +1003,7 @@ impl BubbleView {
         let hub = self.hub.clone();
         let index = self.index;
         let m = margin();
-        let (p, active, populated, passage, layout, rect, open_rect, frame, native, scale, opacity) = {
+        let (p, active, populated, passage, layout, rect, open_rect, frame, native, scale, opacity, comment) = {
             let h = hub.read(cx);
             let b = &h.bubbles[index];
             if self.revision != b.revision {
@@ -911,11 +1013,14 @@ impl BubbleView {
                 self.pictures_task = None;
             }
             let active = b.frozen.is_none() && b.anim.active(h.now_ms());
-            (h.progress(index), active, b.active, b.passage.clone(), b.layout.clone(), b.rect, b.open_rect, b.frame, b.window, b.scale, b.opacity)
+            (h.progress(index), active, b.active, b.passage.clone(), b.layout.clone(), b.rect, b.open_rect, b.frame, b.window, b.scale, b.opacity, b.comment.clone())
         };
         // The change is driven by the display's own frames, not by a timer.
         if active {
             window.request_animation_frame();
+        }
+        if let Some(face) = comment {
+            return self.build_comment(window, theme, &face, p, (rect, open_rect, frame, native), (scale, opacity), hub);
         }
         if populated {
             let key = GlassKey::new(theme.dark, reduce_transparency, window.scale_factor());
@@ -1022,6 +1127,104 @@ impl BubbleView {
                             let at = event.position;
                             let passage = live && scroll_layout.passage_takes_scroll(at.x.into(), at.y.into());
                             if phase == DispatchPhase::Bubble && !passage {
+                                scroll_hub.update(cx, |h, cx| h.scroll_document(event, cx));
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
+            .into_any_element()
+    }
+
+    /// A comment bubble: a yellow droplet that grows into a card with the
+    /// comment and its replies as live text. Its bottom left corner is cinched.
+    #[allow(clippy::too_many_arguments)]
+    fn build_comment(
+        &self,
+        window: &mut gpui::Window,
+        theme: Theme,
+        face: &CommentFace,
+        p: f32,
+        (rect, open_rect, frame, native): (Rect, Rect, Rect, Option<NsWindow>),
+        (scale, opacity): (f32, f32),
+        hub: Entity<BubbleHub>,
+    ) -> gpui::AnyElement {
+        let index = self.index;
+        let m = margin();
+        let reduce_motion = platform::reduce_motion();
+        // As for the other bubbles, the window may still have the old size for a frame.
+        let viewport = window.viewport_size();
+        let resizing = (viewport.width - px(frame.w)).abs() > px(1.) || (viewport.height - px(frame.h)).abs() > px(1.);
+        let frame = native.filter(|_| resizing).map_or(frame, platform::frame);
+        let p = if viewport.width <= px(rect.w + 2.0 * m + 1.0) { 0.0 } else { p };
+        let look = transition::look(p, reduce_motion);
+        let visible = lerp_rect(&rect, &open_rect, look.shape);
+        let (vx, vy) = (visible.x - frame.x, visible.y - frame.y);
+        // Scrolling in or out shrinks the droplet about its centre. An open
+        // card is never scaled.
+        let (scale, opacity) = if look.shape > 0.0 { (1.0, 1.0) } else { (scale, opacity) };
+        let (fw, fh) = (visible.w * scale, visible.h * scale);
+        let (fx, fy) = (vx + (visible.w - fw) / 2.0, vy + (visible.h - fh) / 2.0);
+        let usual = transition::lerp(rect.w / 2.0, popover::RADIUS, look.shape);
+        let r = bubble_shape::comment_radii(fw, fh, usual);
+        let hover_hub = hub.clone();
+        let scroll_hub = hub;
+        let line = |text: &String| {
+            div().h(px(bubble_shape::LINE)).text_size(px(bubble_shape::TEXT_PT)).line_height(px(bubble_shape::LINE)).whitespace_nowrap().child(text.clone())
+        };
+        // The comment is heavier than its replies, and they are set apart by space alone.
+        let text = div()
+            .absolute()
+            .left(px(bubble_shape::PAD))
+            .top(px(bubble_shape::PAD))
+            .w(px(bubble_shape::text_width()))
+            .flex()
+            .flex_col()
+            .gap(px(bubble_shape::GAP))
+            .opacity(look.text)
+            .child(div().font_weight(FontWeight::MEDIUM).children(face.layout.body.iter().map(line)))
+            .children(face.layout.replies.iter().map(|reply| div().children(reply.iter().map(line))));
+        let card = div()
+            .absolute()
+            .left(px(fx))
+            .top(px(fy))
+            .w(px(fw))
+            .h(px(fh))
+            .bg(theme.comment)
+            .rounded_tl(px(r.top_left))
+            .rounded_tr(px(r.top_right))
+            .rounded_br(px(r.bottom_right))
+            .rounded_bl(px(r.bottom_left))
+            .shadow_md()
+            .overflow_hidden()
+            .opacity(opacity)
+            .children((look.text > 0.0).then_some(text));
+        div()
+            .id(("bubble", index))
+            .role(Role::Group)
+            .aria_label(t("comments.bubble"))
+            .w(px(frame.w))
+            .h(px(frame.h))
+            .font(plop_app::fonts::default_font())
+            .text_color(theme.comment_text)
+            .child(
+                // Only this shape counts as the bubble for the pointer.
+                div().id(("visible", index)).absolute().left(px(vx)).top(px(vy)).w(px(visible.w)).h(px(visible.h)).on_hover(
+                    move |hovered, _, cx| {
+                        hover_hub.update(cx, |h, cx| h.set_hover(index, *hovered, cx));
+                    },
+                ),
+            )
+            .child(card)
+            // Scrolling over the bubble's window scrolls the document.
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble {
                                 scroll_hub.update(cx, |h, cx| h.scroll_document(event, cx));
                             }
                         });

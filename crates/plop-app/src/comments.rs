@@ -293,6 +293,29 @@ pub fn save(package: &Path, set: &CommentSet) -> io::Result<()> {
     fs::rename(temp, target)
 }
 
+/// The paragraph (line) of `text` that holds byte `offset`.
+pub fn row_of(text: &str, offset: usize) -> usize {
+    let end = offset.min(text.len());
+    text.as_bytes()[..end].iter().filter(|b| **b == b'\n').count()
+}
+
+/// The one edit that turns `old` into `new`, as (start, removed bytes,
+/// inserted bytes), found from the text both share at the front and the back.
+/// Equal texts give no change.
+pub fn edit_between(old: &str, new: &str) -> (usize, usize, usize) {
+    let front: usize = old.chars().zip(new.chars()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum();
+    let room = old.len().min(new.len()) - front;
+    let back: usize = old[front..]
+        .chars()
+        .rev()
+        .zip(new[front..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum::<usize>()
+        .min(room);
+    (front, old.len() - front - back, new.len() - front - back)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,5 +483,40 @@ mod tests {
         assert_eq!(back, s);
         assert_eq!(back.resolved().len(), 1);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_position_belongs_to_the_line_it_is_on() {
+        let text = "ab\ncd\n\nef";
+        assert_eq!(row_of(text, 0), 0);
+        assert_eq!(row_of(text, 2), 0);
+        assert_eq!(row_of(text, 3), 1);
+        assert_eq!(row_of(text, 7), 3);
+        assert_eq!(row_of(text, 999), 3);
+    }
+
+    #[test]
+    fn the_edit_between_two_texts_is_found_from_what_they_share() {
+        assert_eq!(edit_between("abc", "abc"), (3, 0, 0));
+        assert_eq!(edit_between("abcdef", "abXXdef"), (2, 1, 2));
+        assert_eq!(edit_between("abc", "abcd"), (3, 0, 1));
+        assert_eq!(edit_between("abcd", "ad"), (1, 2, 0));
+        assert_eq!(edit_between("", "xy"), (0, 0, 2));
+        // Repeated letters do not make the front and back overlap.
+        assert_eq!(edit_between("aa", "aaa"), (2, 0, 1));
+        assert_eq!(edit_between("aaa", "aa"), (2, 1, 0));
+        // Multi-byte characters stay whole.
+        assert_eq!(edit_between("a\u{e9}b", "a\u{e8}b"), (1, 2, 2));
+    }
+
+    #[test]
+    fn an_edit_found_between_texts_keeps_an_anchor_on_its_words() {
+        let (old, new) = ("one two three", "one big two three");
+        let mut s = CommentSet::new();
+        s.add(4..7, "x", 0);
+        let (start, removed, inserted) = edit_between(old, new);
+        s.apply_edit(start, removed, inserted);
+        let c = &s.active()[0].anchor;
+        assert_eq!(&new[c.clone()], "two");
     }
 }

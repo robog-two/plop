@@ -69,6 +69,7 @@ impl Root {
             editor.restore(&revision.text, window, cx);
             editor.resend_anchors(cx);
         });
+        self.sync_comments(cx);
         self.last_search = None;
         self.schedule_search(Duration::ZERO, cx);
         cx.notify();

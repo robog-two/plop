@@ -64,6 +64,19 @@ pub fn layout(title: &str, passage: &str, max_height: f32) -> Layout {
     Layout::new(title_lines, passage_lines, widths, max_height)
 }
 
+/// Wraps a comment and its replies, measuring with AppKit. The comment is set
+/// in a heavier weight than the replies.
+pub fn comment_layout(body: &str, replies: &[String]) -> plop_app::bubble_shape::CommentLayout {
+    use plop_app::bubble_shape::{text_width, TEXT_PT};
+    let width = text_width();
+    let body = plop_app::popover::wrap_lines(body, width, &|s| glass::text_width(s, TEXT_PT, Weight::Semibold));
+    let replies = replies
+        .iter()
+        .map(|r| plop_app::popover::wrap_lines(r, width, &|s| glass::text_width(s, TEXT_PT, Weight::Regular)))
+        .collect();
+    plop_app::bubble_shape::CommentLayout::new(body, replies)
+}
+
 pub fn build(layout: &Layout, theme: &Theme, scale: f32) -> Option<CardPictures> {
     let (w_pt, h_pt) = layout.picture();
     let (w, h) = ((w_pt * scale).round() as usize, (h_pt * scale).round() as usize);

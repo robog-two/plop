@@ -16,6 +16,9 @@ pub struct Theme {
     pub button: Hsla,
     /// The Beginning and End bars.
     pub bar: Hsla,
+    /// The face of a comment bubble, and the text on it.
+    pub comment: Hsla,
+    pub comment_text: Hsla,
 }
 
 impl Theme {
@@ -46,6 +49,8 @@ impl Theme {
                 card: h(rgb(0x2c2c2e)),
                 button: h(rgb(0x4a4a4d)),
                 bar: h(rgb(0x786df0)),
+                comment: h(rgb(0x5c4c0e)),
+                comment_text: h(rgb(0xfff4cc)),
             }
         } else {
             Theme {
@@ -58,6 +63,8 @@ impl Theme {
                 card: h(rgb(0xffffff)),
                 button: h(rgb(0xe9e9ec)),
                 bar: h(rgb(0x2e22e8)),
+                comment: h(rgb(0xffe680)),
+                comment_text: h(rgb(0x1d1d1f)),
             }
         }
     }
@@ -86,6 +93,15 @@ mod tests {
             let theme = Theme::for_appearance(appearance);
             let ratio = contrast(theme.bar, theme.background);
             assert!(ratio >= 3.0, "{appearance:?}: bar contrast {ratio:.2} is below 3.0");
+        }
+    }
+
+    #[test]
+    fn comment_text_is_readable_on_the_comment_face_in_both_themes() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let theme = Theme::for_appearance(appearance);
+            let ratio = contrast(theme.comment_text, theme.comment);
+            assert!(ratio >= 4.5, "{appearance:?}: comment text contrast {ratio:.2} is below 4.5");
         }
     }
 }

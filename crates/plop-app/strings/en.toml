@@ -90,6 +90,9 @@ document = "Document"
 bubble = "Related passage"
 resize_window = "Resize window"
 
+[comments]
+bubble = "Comment"
+
 [save]
 failed = "Couldn't save {name}. {problem} Your text is still in the window"
 move_failed = "Couldn't move to {name}. {problem}"
