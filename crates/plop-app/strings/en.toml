@@ -92,6 +92,15 @@ resize_window = "Resize window"
 
 [comments]
 bubble = "Comment"
+add = "Add Comment"
+placeholder = "Add a comment"
+reply_placeholder = "Reply"
+reply = "Reply"
+resolve = "Resolve"
+reply_label = "Reply to this comment"
+resolve_label = "Resolve this comment"
+field_label = "Comment text"
+reply_field_label = "Reply text"
 
 [save]
 failed = "Couldn't save {name}. {problem} Your text is still in the window"

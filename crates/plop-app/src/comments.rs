@@ -71,6 +71,18 @@ impl CommentSet {
         self.comments.iter_mut().find(|c| c.id == id)
     }
 
+    /// Sets the text of a comment, for one that was added empty while its
+    /// text was still being typed. Returns false when there is no such comment.
+    pub fn set_body(&mut self, id: u64, body: &str) -> bool {
+        match self.get_mut(id) {
+            Some(c) => {
+                c.body = body.to_string();
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Returns false when there is no such comment.
     pub fn reply(&mut self, id: u64, body: &str, now: i64) -> bool {
         match self.get_mut(id) {
@@ -339,6 +351,15 @@ mod tests {
         assert!(s.reply(a, "answer", 2));
         assert!(!s.reply(77, "lost", 3));
         assert_eq!(s.get(a).unwrap().replies, vec![Reply { body: "answer".into(), created: 2 }]);
+    }
+
+    #[test]
+    fn the_text_of_a_comment_can_be_set_after_it_was_added() {
+        let mut s = CommentSet::new();
+        let a = s.add(0..3, "", 1);
+        assert!(s.set_body(a, "typed"));
+        assert_eq!(s.get(a).unwrap().body, "typed");
+        assert!(!s.set_body(9, "lost"));
     }
 
     #[test]

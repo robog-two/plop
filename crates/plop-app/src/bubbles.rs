@@ -67,6 +67,26 @@ pub struct CommentCard {
     pub row: usize,
     pub body: String,
     pub replies: Vec<String>,
+    /// Set while a comment or a reply is being typed.
+    pub draft: Option<DraftView>,
+}
+
+impl CommentCard {
+    /// Whether the two would be drawn the same, wherever they are.
+    fn same_content(&self, other: &CommentCard) -> bool {
+        self.id == other.id && self.body == other.body && self.replies == other.replies && self.draft == other.draft
+    }
+}
+
+/// The text being typed into a comment bubble. The document window takes the
+/// keys, since a bubble never has the keyboard, and hands the text over here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DraftView {
+    /// A reply, and not the text of a new comment.
+    pub reply: bool,
+    pub text: String,
+    /// Where the caret is, as a byte offset into the text.
+    pub caret: usize,
 }
 
 /// A comment card with its text wrapped and its size worked out.
@@ -596,6 +616,15 @@ impl BubbleHub {
         let visible = self.anchors.visible.clone();
         let mut wanted: Vec<CommentCard> =
             self.comment_cards.iter().filter(|c| visible.contains(&c.row)).take(COMMENT_SLOTS).cloned().collect();
+        // A comment being written always has a bubble, or its text could not be seen.
+        if let Some(writing) = self.comment_cards.iter().find(|c| c.draft.is_some() && visible.contains(&c.row)) {
+            if !wanted.iter().any(|c| c.id == writing.id) {
+                if wanted.len() >= COMMENT_SLOTS {
+                    wanted.pop();
+                }
+                wanted.push(writing.clone());
+            }
+        }
         let mut keep: Vec<Option<CommentCard>> = vec![None; self.bubbles.len()];
         for i in BUBBLE_COUNT..self.bubbles.len() {
             let held = self.bubbles[i].comment.as_ref().map(|f| f.card.id);
@@ -622,17 +651,23 @@ impl BubbleHub {
                 b.paragraph = Some(card.row);
                 changed = true;
             }
-            let same = b.active
-                && b.comment.as_ref().is_some_and(|f| f.card.id == card.id && f.card.body == card.body && f.card.replies == card.replies);
-            if same {
+            let held_here = b.active && b.comment.as_ref().is_some_and(|f| f.card.id == card.id);
+            if held_here && b.comment.as_ref().is_some_and(|f| f.card.same_content(&card)) {
                 continue;
             }
-            let layout = card::comment_layout(&card.body, &card.replies);
+            // Typing changes the comment on every key. It stays open while that
+            // goes on, and lets go of the pointer once the writing is over.
+            let finished = b.comment.as_ref().is_some_and(|f| f.card.draft.is_some()) && card.draft.is_none();
+            let layout = card::comment_layout(&card);
             b.comment = Some(Arc::new(CommentFace { card, layout }));
             b.active = true;
             b.dismissed = false;
-            b.hover = HoverGate::default();
-            b.anim = Transition::default();
+            if !held_here || finished {
+                b.hover = HoverGate::default();
+            }
+            if !held_here {
+                b.anim = Transition::default();
+            }
             b.revision += 1;
             // Nothing is drawn from pictures, so the bubble is ready at once.
             b.ready_revision = Some(b.revision);
@@ -647,6 +682,38 @@ impl BubbleHub {
         driver
             .update(cx, |root, window, cx| root.editor.update(cx, |editor, cx| editor.on_scroll(event, window, cx)))
             .ok();
+    }
+
+    /// The comment bubble that has text being typed into it.
+    fn writing(&self) -> Option<usize> {
+        (BUBBLE_COUNT..self.bubbles.len())
+            .find(|&i| self.bubbles[i].active && self.bubbles[i].comment.as_ref().is_some_and(|f| f.card.draft.is_some()))
+    }
+
+    /// The Reply button of a comment bubble: the document opens a field below
+    /// the replies and takes the keys.
+    pub fn reply(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(id) = self.bubbles[index].comment.as_ref().map(|f| f.card.id) else { return };
+        let Some(driver) = self.driver else { return };
+        // The document hands its comments back to this hub, so it runs after this update.
+        cx.defer(move |cx| {
+            driver.update(cx, |root, window, cx| root.start_reply(id, window, cx)).ok();
+        });
+    }
+
+    /// The Resolve button of a comment bubble: the bubble goes at once, and the
+    /// document keeps the comment as resolved and saves it.
+    pub fn resolve(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(id) = self.bubbles[index].comment.as_ref().map(|f| f.card.id) else { return };
+        let Some(driver) = self.driver else { return };
+        let b = &mut self.bubbles[index];
+        b.dismissed = true;
+        b.hover = HoverGate::default();
+        b.anim = Transition::default();
+        self.apply(cx);
+        cx.defer(move |cx| {
+            driver.update(cx, |root, window, cx| root.resolve_comment(id, window, cx)).ok();
+        });
     }
 
     pub fn copy(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -698,6 +765,16 @@ impl BubbleHub {
             .map(|i| Candidate { present: member[i] && self.bubbles[i].shown, covered: covering.is_some_and(|f| f != i) })
             .collect();
         let mut gates: Vec<HoverGate> = self.bubbles.iter().map(|b| b.hover).collect();
+        // While a comment is being written its bubble stays open and no other takes over.
+        if let Some(writing) = self.writing() {
+            for (i, gate) in gates.iter_mut().enumerate() {
+                if i == writing {
+                    gate.enter();
+                } else {
+                    *gate = HoverGate::default();
+                }
+            }
+        }
         self.one.decide(&mut gates, &candidates, now);
         for (b, g) in self.bubbles.iter_mut().zip(gates) {
             b.hover = g;
@@ -1169,12 +1246,72 @@ impl BubbleView {
         let (fx, fy) = (vx + (visible.w - fw) / 2.0, vy + (visible.h - fh) / 2.0);
         let usual = transition::lerp(rect.w / 2.0, popover::RADIUS, look.shape);
         let r = bubble_shape::comment_radii(fw, fh, usual);
-        let hover_hub = hub.clone();
+        let (hover_hub, reply_hub, resolve_hub) = (hub.clone(), hub.clone(), hub.clone());
         let scroll_hub = hub;
         let line = |text: &String| {
             div().h(px(bubble_shape::LINE)).text_size(px(bubble_shape::TEXT_PT)).line_height(px(bubble_shape::LINE)).whitespace_nowrap().child(text.clone())
         };
+        let layout = &face.layout;
         // The comment is heavier than its replies, and they are set apart by space alone.
+        // A comment that is still being written has no text of its own yet.
+        let body = (!layout.body.is_empty()).then(|| div().font_weight(FontWeight::MEDIUM).children(layout.body.iter().map(line)));
+        // What is being typed, with its hint while it is empty, and the caret.
+        let field = layout.draft.as_ref().map(|draft| {
+            let reply = face.card.draft.as_ref().is_some_and(|d| d.reply);
+            let (weight, hint, label) = if reply {
+                (FontWeight::NORMAL, t("comments.reply_placeholder"), t("comments.reply_field_label"))
+            } else {
+                (FontWeight::MEDIUM, t("comments.placeholder"), t("comments.field_label"))
+            };
+            let caret = div()
+                .absolute()
+                .left(px(draft.caret_x))
+                .top(px(draft.caret_line as f32 * bubble_shape::LINE + 1.0))
+                .w(px(1.5))
+                .h(px(bubble_shape::LINE - 2.0))
+                .bg(theme.comment_text);
+            let lines = div()
+                .when(draft.placeholder, |s| s.opacity(0.6))
+                .children(draft.lines.iter().map(|text| line(&if draft.placeholder { hint.clone() } else { text.clone() })));
+            div()
+                .id(("draft", index))
+                .role(Role::TextInput)
+                .aria_label(label)
+                .relative()
+                .font_weight(weight)
+                .child(lines)
+                .child(caret)
+        });
+        // Quiet text buttons, like the ones on the other bubbles.
+        let controls = layout.controls.then(|| {
+            let hover = if theme.dark { gpui::hsla(0.0, 0.0, 1.0, 0.12) } else { gpui::hsla(0.0, 0.0, 0.0, 0.07) };
+            let button = |id: &'static str, text: String, name: String| {
+                div()
+                    .id((id, index))
+                    .role(Role::Button)
+                    .aria_label(name)
+                    .h(px(bubble_shape::CONTROL_H))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(popover::BUTTON_RADIUS))
+                    .text_size(px(popover::BUTTON_PT))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(text)
+            };
+            div()
+                .h(px(bubble_shape::CONTROL_H))
+                .flex()
+                .flex_row()
+                .gap(px(4.0))
+                .child(button("reply", t("comments.reply"), t("comments.reply_label")).on_click(move |_, _, cx| {
+                    reply_hub.update(cx, |h, cx| h.reply(index, cx));
+                }))
+                .child(button("resolve", t("comments.resolve"), t("comments.resolve_label")).on_click(move |_, _, cx| {
+                    resolve_hub.update(cx, |h, cx| h.resolve(index, cx));
+                }))
+        });
         let text = div()
             .absolute()
             .left(px(bubble_shape::PAD))
@@ -1184,8 +1321,10 @@ impl BubbleView {
             .flex_col()
             .gap(px(bubble_shape::GAP))
             .opacity(look.text)
-            .child(div().font_weight(FontWeight::MEDIUM).children(face.layout.body.iter().map(line)))
-            .children(face.layout.replies.iter().map(|reply| div().children(reply.iter().map(line))));
+            .children(body)
+            .children(layout.replies.iter().map(|reply| div().children(reply.iter().map(line))))
+            .children(field)
+            .children(controls);
         let card = div()
             .absolute()
             .left(px(fx))

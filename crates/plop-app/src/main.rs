@@ -1,6 +1,7 @@
 mod bubble_cache;
 mod bubbles;
 mod card;
+mod comment_field;
 mod decor_window;
 mod editor;
 mod exporting;
@@ -23,6 +24,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use bubbles::BubbleHub;
+use comment_field::{CommentField, FieldEvent, Kind};
 use editor::{Editor, EditorEvent};
 use gpui::{
     actions, div, point, prelude::*, px, size, Action, App, Bounds, Context, Entity, ExternalPaths,
@@ -46,7 +48,7 @@ use plop_store::{Store, StoreError};
 use plop_app::strings::{t, tf};
 use theme::Theme;
 
-actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, Open, ExportMarkdown, ExportPdf, Sources, Undo, Redo]);
+actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, Open, ExportMarkdown, ExportPdf, Sources, Undo, Redo, AddComment]);
 
 /// A period belongs to this undo step and leaves no step open for the next key.
 fn extend_typing(burst: &mut Option<(Instant, usize)>, span: Option<editor::TypingSpan>, now: Instant) -> bool {
@@ -102,8 +104,11 @@ pub struct Root {
     indexing: related::InProgress,
     index_failures: Vec<String>,
     /// The document's comments, with the visible text their anchors were last
-    /// adjusted against. Comments are only drawn here; adding them comes later.
+    /// adjusted against.
     comments: CommentSet,
+    /// Takes the keys while a comment or a reply is being written. The bubble
+    /// shows the text.
+    field: Entity<CommentField>,
     comment_text: String,
     /// The comments changed and are not yet in the package.
     comments_dirty: bool,
@@ -129,6 +134,11 @@ struct Start {
     package: PathBuf,
     text: String,
     status: Option<String>,
+}
+
+/// Now, in seconds since 1970, as comments are dated.
+fn unix_seconds() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 fn problem_status(key: &str, package: &Path, error: &StoreError) -> String {
@@ -264,6 +274,22 @@ impl Root {
                     this.scrolled(cx);
                 }
                 EditorEvent::Format(_) => {}
+            }
+        })
+        .detach();
+        let field = cx.new(CommentField::new);
+        cx.subscribe_in(&field, window, |this, _, event: &FieldEvent, window, cx| match event {
+            FieldEvent::Changed => this.push_comments(cx),
+            FieldEvent::Submit => this.end_draft(true, window, cx),
+            FieldEvent::Cancel => this.end_draft(false, window, cx),
+        })
+        .detach();
+        // Clicking in the document while writing posts what was typed. Switching
+        // to another app only takes the keyboard for a while, and the field waits.
+        let field_focus = field.read(cx).focus().clone();
+        cx.on_focus_out(&field_focus, window, |this, _, window, cx| {
+            if window.is_window_active() {
+                this.end_draft(true, window, cx);
             }
         })
         .detach();
@@ -422,6 +448,7 @@ impl Root {
             indexing: Default::default(),
             index_failures: Vec::new(),
             comments,
+            field,
             comment_text,
             comments_dirty: false,
         };
@@ -749,6 +776,7 @@ impl Root {
     fn push_comments(&self, cx: &mut Context<Self>) {
         let Some(hub) = self.hub.clone() else { return };
         let text = self.editor.read(cx).visible_text();
+        let writing = self.field.read(cx).draft().map(|d| (d.id, d.kind == Kind::Reply, d.input.text().to_string(), d.input.cursor()));
         let cards: Vec<bubbles::CommentCard> = self
             .comments
             .active()
@@ -758,9 +786,83 @@ impl Root {
                 row: comments::row_of(text, c.anchor.start),
                 body: c.body.clone(),
                 replies: c.replies.iter().map(|r| r.body.clone()).collect(),
+                draft: writing
+                    .as_ref()
+                    .filter(|(id, ..)| *id == c.id)
+                    .map(|(_, reply, text, caret)| bubbles::DraftView { reply: *reply, text: text.clone(), caret: *caret }),
             })
             .collect();
         hub.update(cx, |h, cx| h.set_comments(cards, cx));
+    }
+
+    /// Add Comment: a comment on the selected text, with its bubble open and
+    /// the keys going to its text field.
+    fn add_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Anything being written is posted first, and may change the selection's offsets.
+        self.end_draft(true, window, cx);
+        if self.editor.read(cx).is_revealed() {
+            return;
+        }
+        let selection = self.editor.read(cx).selection();
+        if selection.is_empty() {
+            return;
+        }
+        self.sync_comments(cx);
+        // The field would take the keys with no bubble to show them.
+        let row = comments::row_of(self.editor.read(cx).visible_text(), selection.start);
+        if !self.anchors.visible.contains(&row) {
+            return;
+        }
+        let id = self.comments.add(selection, "", unix_seconds());
+        self.field.update(cx, |field, cx| field.begin(id, Kind::New, window, cx));
+        self.push_comments(cx);
+    }
+
+    /// The Reply button of a comment bubble: a field for the reply opens below the replies.
+    fn start_reply(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_draft(true, window, cx);
+        if self.comments.get(id).map_or(true, |c| c.resolved) {
+            return;
+        }
+        self.field.update(cx, |field, cx| field.begin(id, Kind::Reply, window, cx));
+        self.push_comments(cx);
+    }
+
+    /// The Resolve button of a comment bubble. The comment stays in the set.
+    fn resolve_comment(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_draft(true, window, cx);
+        if self.comments.resolve(id) {
+            self.comments_dirty = true;
+            self.save_comments(cx);
+        }
+        self.push_comments(cx);
+    }
+
+    /// Ends what is being written. With `post` and some text it becomes the
+    /// comment or the reply, and every change is saved. A new comment with no
+    /// text is taken away again. The keys go back to the document unless the
+    /// user already moved to something else.
+    fn end_draft(&mut self, post: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let had_keys = self.field.read(cx).focus().is_focused(window);
+        let Some(draft) = self.field.update(cx, |field, cx| field.finish(cx)) else { return };
+        let text = draft.input.text().trim().to_string();
+        let post = post && !text.is_empty();
+        let changed = match (draft.kind, post) {
+            (Kind::New, true) => self.comments.set_body(draft.id, &text),
+            (Kind::Reply, true) => self.comments.reply(draft.id, &text, unix_seconds()),
+            // The empty comment was never written to the package, unless something else saved it.
+            (Kind::New, false) => self.comments.delete(draft.id) && comments::comments_file(&self.package).exists(),
+            (Kind::Reply, false) => false,
+        };
+        if had_keys {
+            window.focus(&self.editor.focus_handle(cx), cx);
+        }
+        if changed {
+            self.comments_dirty = true;
+            self.save_comments(cx);
+        }
+        self.push_comments(cx);
+        cx.notify();
     }
 
     /// Writes the comments when they changed. A failure is shown like a failed
@@ -1058,6 +1160,8 @@ impl Root {
             e.set_raw(&text, cx);
             e.resend_anchors(cx);
         });
+        // Anything being written belonged to the old document.
+        self.field.update(cx, |field, cx| field.finish(cx));
         self.comments = if self.writer.is_some() { comments::load(&self.package) } else { CommentSet::new() };
         self.comments_dirty = false;
         self.comment_text = self.editor.read(cx).visible_text().to_string();
@@ -1105,6 +1209,7 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &MoveTo, _, cx| {
                 if !sample_mode() && !this.moving { this.prompt_move(cx); }
             }))
+            .on_action(cx.listener(|this, _: &AddComment, window, cx| this.add_comment(window, cx)))
             .on_action(cx.listener(|this, _: &Checkpoint, window, cx| this.checkpoint(window, cx)))
             .on_action(cx.listener(|this, _: &DocumentHistory, window, cx| this.show_history(window, cx)))
             .on_action(cx.listener(|this, _: &Undo, window, cx| this.navigate(Store::undo, window, cx)))
@@ -1146,6 +1251,7 @@ impl Render for Root {
                 div().h(px(28.)).px(px(72.)).flex().items_center().text_size(px(12.)).text_color(theme.muted).child(text)
             }))
             .children(self.history_popup(theme, cx))
+            .child(self.field.clone())
     }
 }
 
@@ -1176,6 +1282,7 @@ fn action_for(command: Command) -> Box<dyn Action> {
         Command::RevealCodes => Box::new(editor::RevealCodes),
         Command::Bold => Box::new(editor::Bold),
         Command::Italic => Box::new(editor::Italic),
+        Command::AddComment => Box::new(AddComment),
         Command::Heading(1) => Box::new(editor::Heading1),
         Command::Heading(2) => Box::new(editor::Heading2),
         Command::Heading(_) => Box::new(editor::Heading3),
@@ -1529,6 +1636,7 @@ fn main() {
     });
     app.run(|cx: &mut App| {
         cx.bind_keys(editor::key_bindings());
+        cx.bind_keys(comment_field::key_bindings());
         bind_menu_shortcuts(cx);
         // The panel opens after this update, when GPUI holds no borrow.
         cx.on_action(|_: &About, cx| {

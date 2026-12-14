@@ -270,7 +270,8 @@ impl Editor {
                 true,
             );
         }
-        pending::format_for(styling::style_state(&self.doc, &self.sel), self.pending, self.sel.is_empty(), false)
+        let shown = pending::format_for(styling::style_state(&self.doc, &self.sel), self.pending, self.sel.is_empty(), false);
+        Format { selection: !self.sel.is_empty(), ..shown }
     }
 
     /// Tells the app when the menu checkmarks would change.

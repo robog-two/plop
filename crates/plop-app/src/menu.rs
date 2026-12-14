@@ -25,6 +25,7 @@ pub enum Command {
     RevealCodes,
     Bold,
     Italic,
+    AddComment,
     /// Heading 1 to 3.
     Heading(u8),
     /// Body text, which is heading level 0.
@@ -67,6 +68,8 @@ pub struct Format {
     pub italic: bool,
     /// 0 for body text, 1 to 3 for headings, None when the lines differ.
     pub heading: Option<u8>,
+    /// Something is selected, which a comment needs to be about.
+    pub selection: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -95,6 +98,9 @@ fn item(label: &'static str, command: Command, shortcut: Option<&'static str>, s
     let mut enabled = state.document_open || !needs_document(command);
     if is_format(command) {
         enabled &= state.format.enabled;
+    }
+    if command == Command::AddComment {
+        enabled &= state.format.selection;
     }
     let f = state.format;
     let checked = enabled
@@ -155,6 +161,8 @@ pub fn menus(state: State) -> Vec<Menu> {
                 item("edit.copy", Command::Copy, Some("cmd-c"), state),
                 item("edit.paste", Command::Paste, Some("cmd-v"), state),
                 item("edit.select_all", Command::SelectAll, Some("cmd-a"), state),
+                Entry::Separator,
+                item("comments.add", Command::AddComment, Some("cmd-alt-m"), state),
             ],
         },
         Menu {
@@ -263,8 +271,8 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    const OPEN: State = State { document_open: true, format: Format { enabled: true, bold: false, italic: false, heading: Some(0) } };
-    const NONE: State = State { document_open: false, format: Format { enabled: false, bold: false, italic: false, heading: None } };
+    const OPEN: State = State { document_open: true, format: Format { enabled: true, bold: false, italic: false, heading: Some(0), selection: false } };
+    const NONE: State = State { document_open: false, format: Format { enabled: false, bold: false, italic: false, heading: None, selection: false } };
 
     fn find(menus: &[Menu], command: Command) -> Item {
         menus.iter().flat_map(items).find(|i| i.command == command).cloned().unwrap()
@@ -302,7 +310,7 @@ mod tests {
     #[test]
     fn the_edit_menu_has_the_standard_items() {
         let labels: Vec<_> = items(&menus(OPEN)[2]).iter().map(|i| i.label).collect();
-        assert_eq!(labels, vec!["edit.undo", "edit.redo", "history.title", "edit.cut", "edit.copy", "edit.paste", "edit.select_all"]);
+        assert_eq!(labels, vec!["edit.undo", "edit.redo", "history.title", "edit.cut", "edit.copy", "edit.paste", "edit.select_all", "comments.add"]);
     }
 
     #[test]
@@ -320,6 +328,7 @@ mod tests {
             (Command::Quit, "cmd-q"),
             (Command::Close, "cmd-w"),
             (Command::Minimize, "cmd-m"),
+            (Command::AddComment, "cmd-alt-m"),
         ] {
             assert_eq!(find(&m, command).shortcut, Some(key), "{command:?}");
         }
@@ -341,7 +350,7 @@ mod tests {
         // Document History is deliberately in both the Edit and View menus.
         assert_eq!(commands.len(), unique.len() + 1);
         assert_eq!(commands.iter().filter(|c| **c == Command::DocumentHistory).count(), 2);
-        assert_eq!(commands.len(), 26);
+        assert_eq!(commands.len(), 27);
     }
 
     #[test]
@@ -394,6 +403,17 @@ mod tests {
         assert!(find(&m, Command::DocumentHistory).enabled);
         assert!(find(&m, Command::Undo).enabled);
         assert!(find(&m, Command::Redo).enabled);
+    }
+
+    #[test]
+    fn add_comment_is_in_the_edit_menu_and_needs_a_selection() {
+        let m = menus(OPEN);
+        assert!(items(&m[2]).iter().any(|i| i.command == Command::AddComment));
+        assert!(!find(&m, Command::AddComment).enabled);
+        let selected = State { document_open: true, format: Format { selection: true, ..OPEN.format } };
+        assert!(find(&menus(selected), Command::AddComment).enabled);
+        let no_document = State { document_open: false, format: Format { selection: true, ..NONE.format } };
+        assert!(!find(&menus(no_document), Command::AddComment).enabled);
     }
 
     #[test]
@@ -470,7 +490,7 @@ mod tests {
 
     #[test]
     fn format_items_follow_the_format_state() {
-        let state = State { document_open: true, format: Format { enabled: true, bold: true, italic: false, heading: Some(2) } };
+        let state = State { document_open: true, format: Format { enabled: true, bold: true, italic: false, heading: Some(2), selection: false } };
         let checked: Vec<_> = format_items(state).iter().filter(|i| i.checked).map(|i| i.command).collect();
         assert_eq!(checked, vec![Command::Bold, Command::Heading(2)]);
         assert!(format_items(state).iter().all(|i| i.enabled));
@@ -487,7 +507,7 @@ mod tests {
 
     #[test]
     fn format_items_are_disabled_and_unchecked_while_codes_are_revealed() {
-        let state = State { document_open: true, format: Format { enabled: false, bold: true, italic: true, heading: Some(1) } };
+        let state = State { document_open: true, format: Format { enabled: false, bold: true, italic: true, heading: Some(1), selection: false } };
         for i in format_items(state) {
             assert!(!i.enabled && !i.checked, "{:?}", i.command);
         }
@@ -543,14 +563,14 @@ mod tests {
 
     #[test]
     fn the_context_menu_checks_the_current_style() {
-        let state = State { document_open: true, format: Format { enabled: true, bold: true, italic: false, heading: Some(2) } };
+        let state = State { document_open: true, format: Format { enabled: true, bold: true, italic: false, heading: Some(2), selection: false } };
         let checked: Vec<_> = context(true, true, state).iter().filter(|i| i.checked).map(|i| i.command).collect();
         assert_eq!(checked, vec![Command::Bold, Command::Heading(2)]);
     }
 
     #[test]
     fn style_items_are_disabled_while_codes_are_revealed_but_clipboard_items_stay() {
-        let state = State { document_open: true, format: Format { enabled: false, bold: true, italic: true, heading: Some(1) } };
+        let state = State { document_open: true, format: Format { enabled: false, bold: true, italic: true, heading: Some(1), selection: false } };
         for i in context(true, true, state) {
             let style = matches!(i.command, Command::Bold | Command::Italic | Command::Heading(_) | Command::BodyText);
             assert_eq!(i.enabled, !style, "{:?}", i.command);

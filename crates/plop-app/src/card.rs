@@ -64,17 +64,25 @@ pub fn layout(title: &str, passage: &str, max_height: f32) -> Layout {
     Layout::new(title_lines, passage_lines, widths, max_height)
 }
 
-/// Wraps a comment and its replies, measuring with AppKit. The comment is set
-/// in a heavier weight than the replies.
-pub fn comment_layout(body: &str, replies: &[String]) -> plop_app::bubble_shape::CommentLayout {
-    use plop_app::bubble_shape::{text_width, TEXT_PT};
+/// Wraps a comment, its replies and the text being written, measuring with
+/// AppKit. The comment is set in a heavier weight than the replies. While
+/// something is being written there is a field below them, and otherwise a
+/// row of buttons.
+pub fn comment_layout(card: &crate::bubbles::CommentCard) -> plop_app::bubble_shape::CommentLayout {
+    use plop_app::bubble_shape::{caret_position, text_width, wrap_draft, CommentLayout, DraftLayout, TEXT_PT};
     let width = text_width();
-    let body = plop_app::popover::wrap_lines(body, width, &|s| glass::text_width(s, TEXT_PT, Weight::Semibold));
-    let replies = replies
-        .iter()
-        .map(|r| plop_app::popover::wrap_lines(r, width, &|s| glass::text_width(s, TEXT_PT, Weight::Regular)))
-        .collect();
-    plop_app::bubble_shape::CommentLayout::new(body, replies)
+    let wrap = |text: &str, weight: Weight| plop_app::popover::wrap_lines(text, width, &|s| glass::text_width(s, TEXT_PT, weight));
+    let body = if card.body.is_empty() { Vec::new() } else { wrap(&card.body, Weight::Semibold) };
+    let replies = card.replies.iter().map(|r| wrap(r, Weight::Regular)).collect();
+    let layout = CommentLayout::new(body, replies);
+    let Some(draft) = &card.draft else { return layout.with_controls() };
+    // A new comment is written in the weight it will have, and a reply in its own.
+    let weight = if draft.reply { Weight::Regular } else { Weight::Semibold };
+    let measure = |s: &str| glass::text_width(s, TEXT_PT, weight);
+    let ranges = wrap_draft(&draft.text, width, &measure);
+    let (caret_line, caret_x) = caret_position(&draft.text, &ranges, draft.caret, &measure);
+    let lines = ranges.into_iter().map(|r| draft.text[r].to_string()).collect();
+    layout.with_draft(DraftLayout { lines, placeholder: draft.text.is_empty(), caret_line, caret_x })
 }
 
 pub fn build(layout: &Layout, theme: &Theme, scale: f32) -> Option<CardPictures> {
