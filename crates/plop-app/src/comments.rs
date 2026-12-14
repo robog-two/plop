@@ -162,7 +162,13 @@ fn adjust(anchor: &Range<usize>, start: usize, removed: usize, inserted: usize) 
             start
         }
     };
-    map_start(anchor.start)..map_end(anchor.end)
+    // An empty anchor stays empty and moves with the edit like a start.
+    if anchor.start == anchor.end {
+        let p = map_start(anchor.start);
+        return p..p;
+    }
+    let (s, e) = (map_start(anchor.start), map_end(anchor.end));
+    s..e.max(s)
 }
 
 fn escape(text: &str) -> String {
@@ -277,8 +283,13 @@ pub fn load(package: &Path) -> CommentSet {
 /// Writes the comments next to the document, replacing the file in one step.
 pub fn save(package: &Path, set: &CommentSet) -> io::Result<()> {
     let target = comments_file(package);
-    let temp = package.join(format!("{FILE}.new"));
-    fs::write(&temp, serialize(set))?;
+    let temp = package.join(format!("{FILE}.{}.new", std::process::id()));
+    {
+        use io::Write;
+        let mut f = fs::File::create(&temp)?;
+        f.write_all(serialize(set).as_bytes())?;
+        f.sync_all()?;
+    }
     fs::rename(temp, target)
 }
 
@@ -376,6 +387,40 @@ mod tests {
         let mut s = one(10..15);
         s.apply_edit(10, 5, 2);
         assert_eq!(anchor(&s), 10..10);
+    }
+
+    #[test]
+    fn an_empty_anchor_stays_empty_and_moves_with_an_insertion() {
+        let mut s = one(8..8);
+        s.apply_edit(8, 0, 3);
+        assert_eq!(anchor(&s), 11..11);
+        s.apply_edit(20, 0, 3);
+        assert_eq!(anchor(&s), 11..11);
+        s.apply_edit(0, 0, 1);
+        assert_eq!(anchor(&s), 12..12);
+    }
+
+    #[test]
+    fn no_edit_ever_inverts_an_anchor() {
+        for len in 0..6usize {
+            for a in 0..=len {
+                for b in a..=len {
+                    for start in 0..=len {
+                        for removed in 0..=(len - start) {
+                            for inserted in 0..4 {
+                                let mut s = one(a..b);
+                                s.apply_edit(start, removed, inserted);
+                                let r = anchor(&s);
+                                assert!(r.start <= r.end, "{a}..{b} edit({start},{removed},{inserted}) -> {r:?}");
+                                if a == b {
+                                    assert!(r.start == r.end);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
