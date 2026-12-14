@@ -771,6 +771,8 @@ impl Root {
                 self.comments_dirty = true;
             }
             self.comment_text = now;
+            // Quotes in the open Resolved Comments panel follow the text.
+            self.refresh_resolved(cx);
         }
         self.push_comments(cx);
     }
@@ -856,6 +858,8 @@ impl Root {
             self.comments_dirty = true;
             self.save_comments(cx);
         }
+        // A panel that is open lists the comment just resolved.
+        self.refresh_resolved(cx);
         self.push_comments(cx);
     }
 

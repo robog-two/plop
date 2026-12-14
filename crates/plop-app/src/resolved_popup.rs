@@ -138,15 +138,27 @@ impl Root {
         cx.notify();
     }
 
+    /// Rebuilds the rows of the open panel, if there is one, from the comments
+    /// and the text as they are now. Anything that changes either calls this.
+    pub(crate) fn refresh_resolved(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.resolved.is_none() {
+            return;
+        }
+        let text = self.editor.read(cx).visible_text().to_string();
+        if let Some(popup) = &mut self.resolved {
+            popup.refresh(&self.comments, &text);
+        }
+        cx.notify();
+    }
+
     /// Returns a comment to the margin as an open comment, and saves.
     fn reopen_comment(&mut self, id: u64, window: &mut Window, cx: &mut gpui::Context<Self>) {
         if self.comments.reopen(id) {
             self.comments_dirty = true;
             self.save_comments(cx);
         }
-        let text = self.editor.read(cx).visible_text().to_string();
-        if let Some(popup) = &mut self.resolved {
-            popup.refresh(&self.comments, &text);
+        self.refresh_resolved(cx);
+        if let Some(popup) = &self.resolved {
             // The button that was pressed is gone, so the panel keeps the keys.
             window.focus(&popup.focus, cx);
         }
