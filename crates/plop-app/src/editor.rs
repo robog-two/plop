@@ -155,6 +155,9 @@ pub struct Editor {
     doc: Arc<Doc>,
     sel: Range<usize>,
     reversed: bool,
+    /// Where a paragraph wraps, one offset is the end of a line and the start
+    /// of the next. This puts the caret at the start of the next.
+    caret_below: bool,
     marked: Option<Range<usize>>,
     goal_x: Option<Pixels>,
     layout: Option<Layout>,
@@ -186,6 +189,7 @@ impl Editor {
             doc: Arc::new(tags::parse(&tags::normalize(raw))),
             sel: 0..0,
             reversed: false,
+            caret_below: false,
             marked: None,
             goal_x: None,
             layout: None,
@@ -221,6 +225,7 @@ impl Editor {
         self.sel = selection;
         self.typing_span = None;
         self.reversed = false;
+        self.caret_below = false;
         self.marked = None;
         self.goal_x = None;
         self.scroll_y = px(0.);
@@ -322,6 +327,7 @@ impl Editor {
     fn move_to(&mut self, at: usize, keep_goal: bool, window: &Window, cx: &mut Context<Self>) {
         self.sel = at..at;
         self.reversed = false;
+        self.caret_below = false;
         if !keep_goal {
             self.goal_x = None;
         }
@@ -333,6 +339,7 @@ impl Editor {
     }
 
     fn select_to(&mut self, at: usize, keep_goal: bool, window: &Window, cx: &mut Context<Self>) {
+        self.caret_below = false;
         if self.reversed {
             self.sel.start = at;
         } else {
@@ -405,6 +412,7 @@ impl Editor {
         let caret = caret.min(self.doc.vis.len());
         self.sel = caret..caret;
         self.reversed = false;
+        self.caret_below = false;
         self.marked = mark_from.map(|from| from..caret);
         self.goal_x = None;
         self.keep_cursor_visible = true;
@@ -561,6 +569,7 @@ impl Editor {
         self.sel = doc.raw_to_vis(raw_start)..doc.raw_to_vis(raw_end);
         self.doc = Arc::new(doc);
         self.reversed = false;
+        self.caret_below = false;
         self.marked = None;
         self.goal_x = None;
         self.keep_cursor_visible = true;
@@ -597,6 +606,7 @@ impl Editor {
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
         self.sel = 0..self.doc.vis.len();
         self.reversed = false;
+        self.caret_below = false;
         self.pending = pending::after(self.pending, PendingEvent::Moved);
         self.announce_format(cx);
         window.notify_text_selection_changed(&self.focus);
@@ -611,12 +621,14 @@ impl Editor {
         self.move_to(self.paragraph_of(self.cursor()).end, false, window, cx);
     }
 
-    fn vertical_target(&mut self, direction: f32) -> usize {
+    /// The offset one line up or down, and whether it starts a wrapped line.
+    fn vertical_target(&mut self, direction: f32) -> (usize, bool) {
         let at = self.cursor();
-        let Some((p, line_height)) = self.point_of(at) else { return at };
+        let stay = (at, self.caret_below);
+        let Some((p, line_height)) = self.point_of(at, self.caret_below) else { return stay };
         let goal = *self.goal_x.get_or_insert(p.x);
-        let Some(layout) = &self.layout else { return at };
-        let Some(i) = layout.paras.iter().position(|p| at >= p.vis.start && at <= p.vis.end) else { return at };
+        let Some(layout) = &self.layout else { return stay };
+        let Some(i) = layout.paras.iter().position(|p| at >= p.vis.start && at <= p.vis.end) else { return stay };
         let para = &layout.paras[i];
         // A height inside the line above or below, which may be in the next paragraph.
         let y = if direction < 0.0 {
@@ -625,36 +637,40 @@ impl Editor {
             } else if i > 0 {
                 layout.paras[i - 1].top + layout.paras[i - 1].height - px(1.)
             } else {
-                return 0;
+                return (0, false);
             }
         } else if p.y + line_height + px(1.) < para.top + para.height {
             p.y + line_height + px(1.)
         } else if let Some(next) = layout.paras.get(i + 1) {
             next.top + px(1.)
         } else {
-            return self.doc.vis.len();
+            return (self.doc.vis.len(), false);
         };
         self.index_at_content(point(goal, y))
     }
 
     fn up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
-        let to = self.vertical_target(-1.0);
+        let (to, below) = self.vertical_target(-1.0);
         self.move_to(to, true, window, cx);
+        self.caret_below = below;
     }
 
     fn down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
-        let to = self.vertical_target(1.0);
+        let (to, below) = self.vertical_target(1.0);
         self.move_to(to, true, window, cx);
+        self.caret_below = below;
     }
 
     fn select_up(&mut self, _: &SelectUp, window: &mut Window, cx: &mut Context<Self>) {
-        let to = self.vertical_target(-1.0);
+        let (to, below) = self.vertical_target(-1.0);
         self.select_to(to, true, window, cx);
+        self.caret_below = below;
     }
 
     fn select_down(&mut self, _: &SelectDown, window: &mut Window, cx: &mut Context<Self>) {
-        let to = self.vertical_target(1.0);
+        let (to, below) = self.vertical_target(1.0);
         self.select_to(to, true, window, cx);
+        self.caret_below = below;
     }
 
     // Mouse.
@@ -665,12 +681,13 @@ impl Editor {
         }
         window.focus(&self.focus, cx);
         self.selecting = true;
-        let at = self.index_at_window(event.position);
+        let (at, below) = self.index_at_window(event.position);
         if event.modifiers.shift {
             self.select_to(at, false, window, cx);
         } else {
             self.move_to(at, false, window, cx);
         }
+        self.caret_below = below;
     }
 
     /// Right-click or control-click. The selection stays when the click is inside it,
@@ -678,12 +695,14 @@ impl Editor {
     fn on_context_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         self.selecting = false;
-        let at = self.index_at_window(event.position);
+        let (at, below) = self.index_at_window(event.position);
         let target = click_target(&self.doc.vis, &self.sel, at);
         if target != self.sel {
             self.move_to(target.start, false, window, cx);
             if !target.is_empty() {
                 self.select_to(target.end, false, window, cx);
+            } else {
+                self.caret_below = below;
             }
         }
         let state = State { document_open: true, format: self.format() };
@@ -698,8 +717,9 @@ impl Editor {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.selecting {
-            let at = self.index_at_window(event.position);
+            let (at, below) = self.index_at_window(event.position);
             self.select_to(at, false, window, cx);
+            self.caret_below = below;
         }
     }
 
@@ -713,37 +733,41 @@ impl Editor {
 
     // Layout lookups.
 
-    fn index_at_window(&self, position: Point<Pixels>) -> usize {
-        let Some(layout) = &self.layout else { return 0 };
+    fn index_at_window(&self, position: Point<Pixels>) -> (usize, bool) {
+        let Some(layout) = &self.layout else { return (0, false) };
         let local = point(position.x - layout.bounds.left(), position.y - layout.bounds.top() + self.scroll_y);
         self.index_at_content(local)
     }
 
     /// Finds the visible offset nearest to a point measured from the top left
     /// of the unscrolled content.
-    fn index_at_content(&self, local: Point<Pixels>) -> usize {
-        let Some(layout) = &self.layout else { return 0 };
+    /// Also says whether the point is on the wrapped line that the offset starts.
+    fn index_at_content(&self, local: Point<Pixels>) -> (usize, bool) {
+        let Some(layout) = &self.layout else { return (0, false) };
         let span = |p: &ParaLayout| (p.top.into(), (p.top + p.height).into());
         let para = match hit::row_at(&layout.paras, local.y.into(), span) {
-            Row::Above => return 0,
-            Row::Below => return self.doc.vis.len(),
+            Row::Above => return (0, false),
+            Row::Below => return (self.doc.vis.len(), false),
             Row::At(i) => &layout.paras[i],
         };
-        let Some(line) = &para.line else { return para.vis.start };
+        let Some(line) = &para.line else { return (para.vis.start, false) };
         let lines = stops_of(line);
         // The height may be just outside the paragraph, in the gap beside it.
         let row = (f32::from(local.y - para.top) / f32::from(para.line_height)).max(0.) as usize;
-        let index = hit::closest_stop(&lines[row.min(lines.len() - 1)], local.x.into());
-        para.vis.start + index.min(para.vis.len())
+        let row = row.min(lines.len() - 1);
+        let index = hit::closest_stop(&lines[row], local.x.into());
+        let starts_line = row > 0 && index == lines[row][0].0;
+        (para.vis.start + index.min(para.vis.len()), starts_line)
     }
 
     /// The position of a visible offset from the top left of the unscrolled
-    /// content, and the line height there.
-    fn point_of(&self, at: usize) -> Option<(Point<Pixels>, Pixels)> {
+    /// content, and the line height there. At a wrap, `below` picks the start
+    /// of the next line over the end of this one.
+    fn point_of(&self, at: usize, below: bool) -> Option<(Point<Pixels>, Pixels)> {
         let layout = self.layout.as_ref()?;
         let para = layout.paras.iter().find(|p| at >= p.vis.start && at <= p.vis.end)?;
         let inside = match &para.line {
-            Some(line) => line.position_for_index(at - para.vis.start, para.line_height)?,
+            Some(line) => place(line, at - para.vis.start, para.line_height, below)?,
             None => point(px(0.), px(0.)),
         };
         Some((point(inside.x, para.top + inside.y), para.line_height))
@@ -876,22 +900,37 @@ impl EntityInputHandler for Editor {
     ) -> Option<Bounds<Pixels>> {
         let layout = self.layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
-        let (start, line_height) = self.point_of(range.start)?;
-        let (end, _) = self.point_of(range.end)?;
+        let (start, line_height) = self.point_of(range.start, !range.is_empty() || self.caret_below)?;
+        let (end, _) = self.point_of(range.end, range.is_empty() && self.caret_below)?;
         let origin = point(layout.bounds.left() + start.x, layout.bounds.top() + start.y - self.scroll_y);
         let width = if end.y == start.y { (end.x - start.x).max(px(2.)) } else { px(2.) };
         Some(Bounds::new(origin, size(width, line_height)))
     }
 
     fn character_index_for_point(&mut self, p: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        Some(self.offset_to_utf16(self.index_at_window(p)))
+        Some(self.offset_to_utf16(self.index_at_window(p).0))
+    }
+}
+
+/// The offsets where the second and later lines of a shaped paragraph begin.
+fn wraps_of(line: &WrappedLine) -> Vec<usize> {
+    let runs = &line.unwrapped_layout.runs;
+    line.wrap_boundaries().iter().map(|w| runs[w.run_ix].glyphs[w.glyph_ix].index).collect()
+}
+
+/// Where the caret goes for an offset in a shaped paragraph. At a wrap it is
+/// the end of the line, or the start of the next one with `below`.
+fn place(line: &WrappedLine, at: usize, line_height: Pixels, below: bool) -> Option<Point<Pixels>> {
+    match below.then(|| hit::wrapped_line_at(&wraps_of(line), at)).flatten() {
+        Some(row) => Some(point(px(0.), line_height * row as f32)),
+        None => line.position_for_index(at, line_height),
     }
 }
 
 /// The character boundaries on each wrapped line of a shaped paragraph.
 fn stops_of(line: &WrappedLine) -> Vec<Vec<hit::Stop>> {
     let layout = &line.unwrapped_layout;
-    let wraps: Vec<usize> = line.wrap_boundaries().iter().map(|w| layout.runs[w.run_ix].glyphs[w.glyph_ix].index).collect();
+    let wraps = wraps_of(line);
     let glyphs = layout.runs.iter().flat_map(|run| run.glyphs.iter()).map(|g| (g.index, f32::from(g.position.x)));
     hit::line_stops(glyphs, &wraps, layout.len, layout.width.into())
 }
@@ -1020,9 +1059,9 @@ impl Element for EditorElement {
         });
 
         // Store the layout, then work out scrolling and what to draw.
-        let (sel, cursor_at) = {
+        let (sel, cursor_at, caret_below) = {
             let e = self.editor.read(cx);
-            (e.sel.clone(), e.cursor())
+            (e.sel.clone(), e.cursor(), e.caret_below)
         };
         let focused = self.editor.read(cx).focus.is_focused(window);
         let above = bounds.top() - window.content_mask().bounds.top();
@@ -1039,7 +1078,7 @@ impl Element for EditorElement {
                 let max = (content_height - bounds.size.height + px(PARAGRAPH_GAP * 3.)).max(px(0.));
                 if e.keep_cursor_visible {
                     e.keep_cursor_visible = false;
-                    if let Some((p, lh)) = e.point_of(cursor_at) {
+                    if let Some((p, lh)) = e.point_of(cursor_at, caret_below) {
                         if p.y < e.scroll_y {
                             e.scroll_y = p.y;
                         } else if p.y + lh > e.scroll_y + bounds.size.height {
@@ -1073,7 +1112,7 @@ impl Element for EditorElement {
             if sel.is_empty() {
                 if cursor_at >= p.vis.start && cursor_at <= p.vis.end {
                     let at = match &p.line {
-                        Some(l) => l.position_for_index(cursor_at - p.vis.start, p.line_height).unwrap_or_default(),
+                        Some(l) => place(l, cursor_at - p.vis.start, p.line_height, caret_below).unwrap_or_default(),
                         None => point(px(0.), px(0.)),
                     };
                     cursor = Some(fill(
@@ -1087,7 +1126,8 @@ impl Element for EditorElement {
                     selection.push(fill(Bounds::new(point(bounds.left(), y0), size(px(6.), p.line_height)), theme.selection));
                     continue;
                 };
-                let a = line.position_for_index(lo - p.vis.start, p.line_height).unwrap_or_default();
+                // A selection that begins at a wrap begins on the next line.
+                let a = place(line, lo - p.vis.start, p.line_height, lo < hi).unwrap_or_default();
                 let b = line.position_for_index(hi - p.vis.start, p.line_height).unwrap_or_default();
                 let right_edge = bounds.size.width;
                 let mut push = |x0: Pixels, y: Pixels, x1: Pixels| {

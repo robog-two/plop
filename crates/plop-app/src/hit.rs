@@ -59,6 +59,11 @@ pub fn line_stops(glyphs: impl IntoIterator<Item = Stop>, wraps: &[usize], len: 
     lines
 }
 
+/// The later line that begins at `at`, if `at` is where a paragraph wraps.
+pub fn wrapped_line_at(wraps: &[usize], at: usize) -> Option<usize> {
+    wraps.iter().position(|&wrap| wrap == at).map(|i| i + 1)
+}
+
 /// The offset whose stop is closest to `x`. Left of a line gives its start and
 /// right of it gives its end.
 pub fn closest_stop(stops: &[Stop], x: f32) -> usize {
@@ -118,6 +123,14 @@ mod tests {
         let lines = wrapped();
         assert_eq!(closest_stop(&lines[1], 12.), 4);
         assert_eq!(closest_stop(&lines[1], 16.), 5);
+    }
+
+    #[test]
+    fn only_a_wrap_begins_a_later_line() {
+        assert_eq!(wrapped_line_at(&[3, 7], 3), Some(1));
+        assert_eq!(wrapped_line_at(&[3, 7], 7), Some(2));
+        assert_eq!(wrapped_line_at(&[3, 7], 0), None);
+        assert_eq!(wrapped_line_at(&[3, 7], 4), None);
     }
 
     #[test]
