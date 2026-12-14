@@ -173,7 +173,11 @@ pub fn menus(state: State) -> Vec<Menu> {
         Menu {
             label: "menu.view",
             enabled: true,
-            entries: vec![item("menu.reveal_codes", Command::RevealCodes, Some("cmd-shift-r"), state)],
+            entries: vec![
+                item("menu.reveal_codes", Command::RevealCodes, Some("cmd-shift-r"), state),
+                Entry::Separator,
+                item("history.title", Command::DocumentHistory, None, state),
+            ],
         },
         Menu {
             label: "menu.window",
@@ -334,8 +338,22 @@ mod tests {
         let m = menus(OPEN);
         let commands: Vec<_> = m.iter().flat_map(items).map(|i| i.command).collect();
         let unique: HashSet<_> = commands.iter().collect();
-        assert_eq!(commands.len(), unique.len());
-        assert_eq!(commands.len(), 25);
+        // Document History is deliberately in both the Edit and View menus.
+        assert_eq!(commands.len(), unique.len() + 1);
+        assert_eq!(commands.iter().filter(|c| **c == Command::DocumentHistory).count(), 2);
+        assert_eq!(commands.len(), 26);
+    }
+
+    #[test]
+    fn document_history_is_in_both_the_edit_and_view_menus() {
+        let m = menus(OPEN);
+        for (index, name) in [(2, "edit"), (4, "view")] {
+            let history: Vec<_> = items(&m[index]).into_iter().filter(|i| i.command == Command::DocumentHistory).collect();
+            assert_eq!(history.len(), 1, "{name}");
+            assert_eq!(history[0].label, "history.title", "{name}");
+            assert_eq!(history[0].shortcut, None, "{name}");
+            assert!(history[0].enabled, "{name}");
+        }
     }
 
     #[test]
