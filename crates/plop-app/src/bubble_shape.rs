@@ -161,6 +161,26 @@ impl CommentLayout {
     }
 }
 
+/// Where the text of a comment is scrolled to (how far down, never negative)
+/// after a redraw. The user's own scrolling is left alone unless the content
+/// just changed (a reply or draft was added, or the draft was edited), and
+/// then the text moves only as far as needed to show the caret line, so the
+/// top line is never pushed out of view when the caret is near the top.
+pub fn scroll_for_caret(current: f32, caret_top: f32, caret_bottom: f32, body_h: f32, content_h: f32, changed: bool) -> f32 {
+    let furthest = (content_h - body_h).max(0.0);
+    let current = current.clamp(0.0, furthest);
+    if !changed {
+        return current;
+    }
+    if caret_top < current {
+        caret_top.clamp(0.0, furthest)
+    } else if caret_bottom > current + body_h {
+        (caret_bottom - body_h).clamp(0.0, furthest)
+    } else {
+        current
+    }
+}
+
 /// Splits what is typed into lines no wider than `max_w`, as byte ranges that
 /// follow each other with nothing left out, so the caret can be found in them.
 /// A line breaks after the spaces that end a word, and a word that is wider
@@ -361,6 +381,33 @@ mod tests {
             assert!(f.height <= chrome + room + 0.001, "{room}: {f:?}");
             assert_eq!(f.body_h, room);
         }
+    }
+
+    #[test]
+    fn scrolling_by_hand_is_kept_unless_the_content_changed() {
+        // The user scrolled up to the top while the caret is at the bottom.
+        assert_eq!(scroll_for_caret(0.0, 300.0, 320.0, 100.0, 330.0, false), 0.0);
+        assert_eq!(scroll_for_caret(75.0, 300.0, 320.0, 100.0, 330.0, false), 75.0);
+        // An offset past the end is brought back.
+        assert_eq!(scroll_for_caret(500.0, 0.0, 20.0, 100.0, 330.0, false), 230.0);
+    }
+
+    #[test]
+    fn a_change_scrolls_only_as_far_as_the_caret_needs() {
+        // Caret in view: nothing moves.
+        assert_eq!(scroll_for_caret(50.0, 100.0, 120.0, 100.0, 330.0, true), 50.0);
+        // Caret below the view: its bottom meets the bottom of the area.
+        assert_eq!(scroll_for_caret(0.0, 300.0, 320.0, 100.0, 330.0, true), 220.0);
+        // Caret above the view: its top meets the top of the area.
+        assert_eq!(scroll_for_caret(200.0, 40.0, 60.0, 100.0, 330.0, true), 40.0);
+    }
+
+    #[test]
+    fn the_top_line_is_never_pushed_out_of_view() {
+        assert_eq!(scroll_for_caret(0.0, 0.0, 20.0, 100.0, 330.0, true), 0.0);
+        assert_eq!(scroll_for_caret(0.0, 0.0, 20.0, 100.0, 330.0, false), 0.0);
+        // Content that fits does not scroll at all.
+        assert_eq!(scroll_for_caret(10.0, 0.0, 20.0, 100.0, 80.0, true), 0.0);
     }
 
     #[test]

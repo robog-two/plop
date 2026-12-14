@@ -105,6 +105,8 @@ const METRICS: Metrics = Metrics { size: 40.0, gap: 8.0, inset: 8.0, spacing: 8.
 const DROPLET_CANVAS: f32 = 96.0;
 /// The height of the fade at the bottom of a comment's text that has more to show.
 const FADE_H: f32 = 10.0;
+/// What a comment bubble remembers when it shows no comment.
+const NO_COMMENT: (u64, usize, (usize, usize, u32)) = (u64::MAX, 0, (0, 0, 0));
 
 /// Transparent room around what is seen, so shadows are not cut off. It is
 /// worked out from the shadow constants. The window is this much larger than
@@ -319,7 +321,7 @@ impl BubbleHub {
                     window_background: WindowBackgroundAppearance::Transparent,
                     ..Default::default()
                 },
-                move |_, cx| cx.new(|_| BubbleView { hub: view_hub, index, revision: 0, key: None, pictures: None, pictures_task: None, comment_scroll: ScrollHandle::new(), comment_seen: std::cell::Cell::new((u64::MAX, 0)) }),
+                move |_, cx| cx.new(|_| BubbleView { hub: view_hub, index, revision: 0, key: None, pictures: None, pictures_task: None, comment_scroll: ScrollHandle::new(), comment_seen: std::cell::Cell::new(NO_COMMENT) }),
             );
             let hub = hub.clone();
             cx.spawn(async move |cx| {
@@ -968,7 +970,7 @@ pub struct BubbleView {
     /// The scroll position of the text of an open comment, and the comment and
     /// number of replies it was last drawn for.
     comment_scroll: ScrollHandle,
-    comment_seen: std::cell::Cell<(u64, usize)>,
+    comment_seen: std::cell::Cell<(u64, usize, (usize, usize, u32))>,
 }
 
 impl Render for BubbleView {
@@ -1101,6 +1103,11 @@ impl BubbleView {
         // The change is driven by the display's own frames, not by a timer.
         if active {
             window.request_animation_frame();
+        }
+        if comment.is_none() {
+            // The next comment starts at the top, whatever card id it has.
+            self.comment_seen.set(NO_COMMENT);
+            self.comment_scroll.set_offset(point(px(0.0), px(0.0)));
         }
         if let Some(face) = comment {
             let max_h = hub.read(cx).card_max_height.min(bubble_shape::MAX_HEIGHT);
@@ -1331,21 +1338,29 @@ impl BubbleView {
         // The text sits in an area of its own that scrolls when it is longer than
         // the area. The buttons are below that area, inside the bubble. A short
         // fade at the bottom shows that there is more.
+        let solid = platform::reduce_transparency();
         let overflows = layout.content_h > fit.body_h + 0.5;
         let (text_scrolls, body_h) = (overflows && look.text > 0.0, fit.body_h);
         let scroll = self.comment_scroll.clone();
         let seen = self.comment_seen.get();
         let replies = layout.replies.len();
-        if seen.0 != face.card.id {
+        let draft_key = layout.draft.as_ref().map_or((0, 0, 0), |d| (d.lines.len(), d.caret_line, d.caret_x.to_bits()));
+        let same = seen.0 == face.card.id;
+        let changed = same && (replies > seen.1 || draft_key != seen.2);
+        self.comment_seen.set((face.card.id, replies, draft_key));
+        if !same {
             scroll.set_offset(point(px(0.0), px(0.0)));
         } else if replies > seen.1 {
             scroll.scroll_to_bottom();
-        }
-        self.comment_seen.set((face.card.id, replies));
-        if layout.draft.is_some() && overflows {
-            // The line being typed stays in view.
-            let furthest = layout.content_h + FADE_H - fit.body_h;
-            scroll.set_offset(point(px(0.0), px(-(fit.offset + FADE_H).min(furthest))));
+        } else if let (Some(d), true) = (layout.draft.as_ref(), overflows) {
+            // The line being typed stays in view; otherwise the user's own
+            // scrolling is left alone.
+            let top = layout.content_h - d.lines.len() as f32 * bubble_shape::LINE + d.caret_line as f32 * bubble_shape::LINE;
+            let now = -f32::from(scroll.offset().y);
+            let to = bubble_shape::scroll_for_caret(now, top, top + bubble_shape::LINE + FADE_H, fit.body_h, layout.content_h + FADE_H, changed);
+            if (to - now).abs() > 0.01 {
+                scroll.set_offset(point(px(0.0), px(-to)));
+            }
         }
         let scrolled = div()
             .w(px(bubble_shape::text_width()))
@@ -1368,17 +1383,25 @@ impl BubbleView {
             .track_scroll(&scroll)
             .child(scrolled);
         let fade = overflows.then(|| {
+            // Start from the face's gradient colour at this height, so no band shows.
+            let at = |y: f32| {
+                let t = (y / fh.max(1.0)).clamp(0.0, 1.0);
+                let (a, c) = (theme.comment_top, theme.comment_bottom);
+                if solid {
+                    theme.comment
+                } else {
+                    gpui::hsla(transition::lerp(a.h, c.h, t), transition::lerp(a.s, c.s, t), transition::lerp(a.l, c.l, t), transition::lerp(a.a, c.a, t))
+                }
+            };
+            let bottom = at(bubble_shape::PAD + fit.body_h);
+            let top = at(bubble_shape::PAD + fit.body_h - FADE_H);
             div()
                 .absolute()
                 .left(px(bubble_shape::PAD))
                 .top(px(bubble_shape::PAD + fit.body_h - FADE_H))
                 .w(px(bubble_shape::text_width()))
                 .h(px(FADE_H))
-                .bg(gpui::linear_gradient(
-                    180.0,
-                    gpui::linear_color_stop(theme.comment.opacity(0.0), 0.0),
-                    gpui::linear_color_stop(theme.comment, 1.0),
-                ))
+                .bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(top.opacity(0.0), 0.0), gpui::linear_color_stop(bottom, 1.0)))
         });
         let controls = controls.map(|c| {
             div()
@@ -1391,7 +1414,6 @@ impl BubbleView {
         let text = div().absolute().size_full().opacity(look.text).child(area).children(fade).children(controls);
         // Glossy glass in yellow: a soft gradient, a bright band along the top
         // and a light rim. With Reduce Transparency it is one solid color.
-        let solid = platform::reduce_transparency();
         let sheen = |a: f32| gpui::hsla(0.0, 0.0, 1.0, bubble_shape::sheen_alpha(a, theme.dark));
         let face_fill: gpui::Background = if solid {
             theme.comment.into()
