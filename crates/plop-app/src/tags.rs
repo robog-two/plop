@@ -11,6 +11,8 @@
 
 use std::ops::Range;
 
+use crate::lists::ListKind;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
@@ -34,6 +36,9 @@ pub struct Atom {
 pub struct Paragraph {
     pub vis: Range<usize>,
     pub heading: u8,
+    /// Whether the line is a list item. This is read from the line itself,
+    /// because an empty item has no character to carry the style.
+    pub list: ListKind,
 }
 
 #[derive(Clone, Debug)]
@@ -181,7 +186,41 @@ pub fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;")
 }
 
-pub(crate) const KNOWN_TAGS: [&str; 6] = ["Bold", "Italic", "Color", "H1", "H2", "H3"];
+pub(crate) const KNOWN_TAGS: [&str; 8] = ["Bold", "Italic", "Color", "H1", "H2", "H3", "Bullet", "Number"];
+
+/// Tags that wrap a whole line and give it a kind. Unlike styles they are
+/// kept when they hold no text, so a new list item can be empty.
+pub(crate) fn is_list_tag(name: &str) -> bool {
+    matches!(name, "Bullet" | "Number")
+}
+
+/// The list kind of one raw line: that of its first character, or for a line
+/// with no characters that of the first list tag on it.
+pub fn line_list(line: &str) -> ListKind {
+    let mut open: Vec<&str> = Vec::new();
+    let mut first_tag = ListKind::None;
+    let mut i = 0;
+    while i < line.len() {
+        let rest = &line[i..];
+        if let Some(tag) = read_tag(rest) {
+            if is_list_tag(tag.name) {
+                if !tag.closing {
+                    if first_tag == ListKind::None {
+                        first_tag = ListKind::from_tag(tag.name);
+                    }
+                    open.push(tag.name);
+                } else if let Some(at) = open.iter().rposition(|n| *n == tag.name) {
+                    open.remove(at);
+                }
+            }
+            i += tag.len;
+            continue;
+        }
+        // The first character decides.
+        return open.iter().rev().map(|n| ListKind::from_tag(n)).next().unwrap_or(ListKind::None);
+    }
+    first_tag
+}
 
 /// True when the text holds anything but tags.
 fn visible_before(text: &str) -> bool {
@@ -270,6 +309,37 @@ fn one_heading(line: &str) -> String {
     normalize(&out)
 }
 
+/// Makes one line a single list kind, that of its first character. Used after
+/// two lines are joined, like `one_heading`.
+fn one_list(line: &str) -> String {
+    if !line.contains("<Bullet") && !line.contains("<Number") {
+        return line.to_string();
+    }
+    let kind = line_list(line);
+    let mut out = String::new();
+    let mut i = 0;
+    while i < line.len() {
+        let rest = &line[i..];
+        match read_tag(rest) {
+            Some(tag) => {
+                if !is_list_tag(tag.name) {
+                    out.push_str(&rest[..tag.len]);
+                }
+                i += tag.len;
+            }
+            None => {
+                let c = rest.chars().next().unwrap();
+                out.push(c);
+                i += c.len_utf8();
+            }
+        }
+    }
+    match kind.tag() {
+        Some(name) => normalize(&format!("<{name}>{out}</{name}>")),
+        None => normalize(&out),
+    }
+}
+
 /// Escapes each `<` and `&` that does not start a tag or an escape. Also maps
 /// two raw offsets, which must sit between tags, escapes and characters.
 fn escape_strays(raw: &str, marks: [usize; 2]) -> (String, [usize; 2]) {
@@ -333,7 +403,7 @@ fn normalize_line(line: &str) -> String {
                 if tag.closing {
                     if let Some(at) = stack.iter().rposition(|(n, _, _)| n == tag.name) {
                         let (_, opener, seen) = stack.remove(at);
-                        if seen == text_count {
+                        if seen == text_count && !is_list_tag(tag.name) {
                             pieces[opener] = Piece::Removed;
                             pieces.push(Piece::Removed);
                         } else {
@@ -368,7 +438,9 @@ fn normalize_line(line: &str) -> String {
         }
     }
     let mut out = String::new();
-    let unclosed: Vec<(String, usize)> = stack.iter().map(|(n, at, seen)| (n.clone(), if *seen == text_count { *at } else { usize::MAX })).collect();
+    let unclosed: Vec<(String, usize)> = stack
+        .iter()
+        .map(|(n, at, seen)| (n.clone(), if *seen == text_count && !is_list_tag(n) { *at } else { usize::MAX })).collect();
     for (_, at) in &unclosed {
         if *at != usize::MAX {
             pieces[*at] = Piece::Removed;
@@ -422,11 +494,28 @@ impl Doc {
         }
         let n = self.atoms_before(vis);
         let next = self.atoms.get(n);
-        match n.checked_sub(1).map(|p| &self.atoms[p]) {
-            Some(prev) if !self.is_newline(prev) => prev.raw.end,
+        let at = match n.checked_sub(1).map(|p| &self.atoms[p]) {
+            Some(prev) if !self.is_newline(prev) => return prev.raw.end,
             Some(prev) => next.map_or(prev.raw.end, |a| a.raw.start),
             None => next.map_or(self.raw.len(), |a| a.raw.start),
+        };
+        // An empty list item holds its tags and no text. Text typed there goes
+        // between them, so that it stays in the list.
+        let line_start = n.checked_sub(1).map_or(0, |p| self.atoms[p].raw.end);
+        if next.is_none_or(|a| self.is_newline(a)) {
+            let bound = next.map_or(self.raw.len(), |a| a.raw.start);
+            let mut i = line_start;
+            while let Some(tag) = read_tag(&self.raw[i..bound]) {
+                if tag.closing || !is_list_tag(tag.name) {
+                    break;
+                }
+                i += tag.len;
+            }
+            if i > line_start {
+                return i;
+            }
         }
+        at
     }
 
     /// The raw range holding the visible characters in `vis`.
@@ -503,7 +592,7 @@ impl Doc {
         }
         raw.split('\n')
             .enumerate()
-            .map(|(n, line)| if (first_line..=touched).contains(&n) { one_heading(line) } else { line.to_string() })
+            .map(|(n, line)| if (first_line..=touched).contains(&n) { one_list(&one_heading(line)) } else { line.to_string() })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -553,14 +642,16 @@ impl Doc {
     pub fn paragraphs(&self) -> Vec<Paragraph> {
         let mut out = Vec::new();
         let mut start = 0;
+        let mut lines = self.raw.split('\n');
         for piece in self.vis.split('\n') {
+            let list = if self.reveal { ListKind::None } else { lines.next().map_or(ListKind::None, line_list) };
             let range = start..start + piece.len();
             let heading = self
                 .atoms
                 .get(self.atoms_before(range.start))
                 .filter(|a| a.vis.start < range.end)
                 .map_or(0, |a| a.style.heading);
-            out.push(Paragraph { vis: range, heading });
+            out.push(Paragraph { vis: range, heading, list });
             start += piece.len() + 1;
         }
         out

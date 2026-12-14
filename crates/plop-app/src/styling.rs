@@ -17,7 +17,8 @@
 
 use std::ops::Range;
 
-use crate::tags::{closers, normalize, open_tags, openers, parse, read_entity, read_tag, tag_name, Doc, KNOWN_TAGS};
+use crate::lists::ListKind;
+use crate::tags::{is_list_tag, line_list, closers, normalize, open_tags, openers, parse, read_entity, read_tag, tag_name, Doc, KNOWN_TAGS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inline {
@@ -42,6 +43,8 @@ pub struct StyleState {
     pub italic: bool,
     /// 0 to 3, or None when the lines touched do not agree.
     pub heading: Option<u8>,
+    /// The list kind of the lines touched, None when they do not agree.
+    pub list: Option<ListKind>,
 }
 
 /// Choices made with nothing selected, applied to the next typed text. None
@@ -207,23 +210,30 @@ fn line_levels(doc: &Doc, first: usize, last: usize) -> Vec<u8> {
         .collect()
 }
 
+/// The list kind of each line in the span, in order.
+fn line_lists(doc: &Doc, first: usize, last: usize) -> Vec<ListKind> {
+    doc.raw.split('\n').enumerate().filter(|(n, _)| *n >= first && *n <= last).map(|(_, line)| line_list(line)).collect()
+}
+
 /// What the range looks like. For a caret, bold and italic say what text typed
 /// there would get, and the heading is that of the caret line.
 pub fn style_state(doc: &Doc, range: &Range<usize>) -> StyleState {
     let (first, last) = line_span(doc, range);
     let levels = line_levels(doc, first, last);
     let heading = levels.first().copied().filter(|l| levels.iter().all(|x| x == l));
+    let list = crate::lists::shared(&line_lists(doc, first, last));
     if range.is_empty() {
         let at = doc.vis_to_raw_insert(range.start);
         let open = open_tags(&doc.raw[..at]);
         let has = |name: &str| open.iter().any(|t| tag_name(t) == name);
-        return StyleState { bold: has("Bold"), italic: has("Italic"), heading };
+        return StyleState { bold: has("Bold"), italic: has("Italic"), heading, list };
     }
     let chars = chars_in(doc, range);
     StyleState {
         bold: !chars.is_empty() && chars.iter().all(|c| c.bold),
         italic: !chars.is_empty() && chars.iter().all(|c| c.italic),
         heading,
+        list,
     }
 }
 
@@ -369,6 +379,31 @@ pub fn set_heading(doc: &Doc, range: &Range<usize>, level: u8) -> String {
     })
 }
 
+/// Makes every line the range touches an item of this kind of list, or takes
+/// it out of lists with `ListKind::None`. A caret touches its own line. An
+/// empty line can be a list item, because list tags are kept without text.
+/// Headings and inline styles stay as they are.
+pub fn set_list(doc: &Doc, range: &Range<usize>, kind: ListKind) -> String {
+    if doc.reveal {
+        return doc.raw.clone();
+    }
+    let (first, last) = line_span(doc, range);
+    edit_lines(doc, |n, _, toks| {
+        if n < first || n > last {
+            return None;
+        }
+        let mut toks: Vec<Tok> = toks
+            .into_iter()
+            .filter(|t| !matches!(t, Tok::Open(n, _) | Tok::Close(n) if is_list_tag(n)))
+            .collect();
+        if let Some(name) = kind.tag() {
+            toks.insert(0, Tok::Open(name.to_string(), format!("<{name}>")));
+            toks.push(Tok::Close(name.to_string()));
+        }
+        Some(toks)
+    })
+}
+
 /// Replaces the visible range with typed text, then gives that text the
 /// pending choices whatever is around it. This is for typing after Cmd-B or a
 /// heading choice with nothing selected. A pending heading applies to the line
@@ -409,7 +444,11 @@ pub fn fragment_from_clip(metadata: Option<&str>, clip_text: &str) -> Option<Str
 
 /// Keeps known tags and text, drops everything else, and tidies the result.
 fn clean_fragment(fragment: &str) -> String {
-    let toks: Vec<Tok> = tokenize(fragment).into_iter().filter(|t| !matches!(t, Tok::Hidden(_))).collect();
+    // List tags describe a whole line of this document, so a fragment never brings them.
+    let toks: Vec<Tok> = tokenize(fragment)
+        .into_iter()
+        .filter(|t| !matches!(t, Tok::Hidden(_)) && !matches!(t, Tok::Open(n, _) | Tok::Close(n) if is_list_tag(n)))
+        .collect();
     normalize(&render(&toks))
 }
 
@@ -770,7 +809,7 @@ mod tests {
         let s = style_state(&d, &(4..4));
         assert_eq!((s.bold, s.italic, s.heading), (true, true, Some(2)));
         let e = doc("");
-        assert_eq!(style_state(&e, &(0..0)), StyleState { bold: false, italic: false, heading: Some(0) });
+        assert_eq!(style_state(&e, &(0..0)), StyleState { bold: false, italic: false, heading: Some(0), list: Some(ListKind::None) });
     }
 
     #[test]

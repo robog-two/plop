@@ -2,6 +2,8 @@
 //! window menu on other platforms could be built from the same data.
 //! Labels are keys into strings/en.toml.
 
+use crate::lists::ListKind;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Command {
     About,
@@ -33,6 +35,8 @@ pub enum Command {
     Heading(u8),
     /// Body text, which is heading level 0.
     BodyText,
+    BulletedList,
+    NumberedList,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +75,8 @@ pub struct Format {
     pub italic: bool,
     /// 0 for body text, 1 to 3 for headings, None when the lines differ.
     pub heading: Option<u8>,
+    /// The kind of list the lines are in, None when the lines differ.
+    pub list: Option<ListKind>,
     /// Something is selected, which a comment needs to be about.
     pub selection: bool,
     /// The caret or selection lies inside the text of an open comment.
@@ -97,14 +103,14 @@ fn needs_document(command: Command) -> bool {
 
 /// Whether choosing this command from the right-click menu leaves the menu
 /// open. True for formatting that can be combined with other formatting, so
-/// several can be toggled in one visit. Headings are exclusive, and clipboard,
-/// comment and every other command close the menu. There is no wildcard on
-/// purpose: a new command must be classified here.
-/// Future colors, highlights, bulleted lists and numbered lists belong in the
-/// first arm.
+/// several can be toggled in one visit, and for the two list kinds, which
+/// switch and toggle like Bold and Italic do. Headings are exclusive, and
+/// clipboard, comment and every other command close the menu. There is no
+/// wildcard on purpose: a new command must be classified here.
+/// Future colors and highlights belong in the first arm.
 pub fn keeps_menu_open(command: Command) -> bool {
     match command {
-        Command::Bold | Command::Italic => true,
+        Command::Bold | Command::Italic | Command::BulletedList | Command::NumberedList => true,
         Command::About
         | Command::Quit
         | Command::Close
@@ -134,7 +140,10 @@ pub fn keeps_menu_open(command: Command) -> bool {
 }
 
 fn is_format(command: Command) -> bool {
-    matches!(command, Command::Bold | Command::Italic | Command::Heading(_) | Command::BodyText)
+    matches!(
+        command,
+        Command::Bold | Command::Italic | Command::Heading(_) | Command::BodyText | Command::BulletedList | Command::NumberedList
+    )
 }
 
 fn item(label: &'static str, command: Command, shortcut: Option<&'static str>, state: State) -> Entry {
@@ -155,6 +164,8 @@ fn item(label: &'static str, command: Command, shortcut: Option<&'static str>, s
             Command::Italic => f.italic,
             Command::Heading(level) => f.heading == Some(level),
             Command::BodyText => f.heading == Some(0),
+            Command::BulletedList => f.list == Some(ListKind::Bullet),
+            Command::NumberedList => f.list == Some(ListKind::Number),
             _ => false,
         };
     Entry::Item(Item { label, command, shortcut, enabled, checked })
@@ -224,6 +235,9 @@ pub fn menus(state: State) -> Vec<Menu> {
                 item("menu.heading_2", Command::Heading(2), Some("cmd-alt-2"), state),
                 item("menu.heading_3", Command::Heading(3), Some("cmd-alt-3"), state),
                 item("menu.text", Command::BodyText, Some("cmd-alt-0"), state),
+                Entry::Separator,
+                item("menu.bulleted_list", Command::BulletedList, None, state),
+                item("menu.numbered_list", Command::NumberedList, None, state),
             ],
         },
         Menu {
@@ -255,8 +269,8 @@ pub struct ContextState {
     pub clipboard_has_text: bool,
 }
 
-/// The right-click menu: Bold and Italic, then the heading choices, then
-/// Cut, Copy and Paste. It reuses the menu bar rules, with a few more.
+/// The right-click menu: Bold and Italic, then the heading choices, then the
+/// two lists, then Cut, Copy and Paste. It reuses the menu bar rules, with a few more.
 pub fn context_menu(c: ContextState) -> Vec<Entry> {
     let state = c.state;
     let mut entries = vec![
@@ -267,6 +281,9 @@ pub fn context_menu(c: ContextState) -> Vec<Entry> {
         item("menu.heading_2", Command::Heading(2), None, state),
         item("menu.heading_3", Command::Heading(3), None, state),
         item("menu.text", Command::BodyText, None, state),
+        Entry::Separator,
+        item("menu.bulleted_list", Command::BulletedList, None, state),
+        item("menu.numbered_list", Command::NumberedList, None, state),
         Entry::Separator,
         item("edit.cut", Command::Cut, None, state),
         item("edit.copy", Command::Copy, None, state),
@@ -326,6 +343,12 @@ mod tests {
     }
 
     #[test]
+    fn both_list_commands_keep_the_context_menu_open() {
+        assert!(keeps_menu_open(Command::BulletedList));
+        assert!(keeps_menu_open(Command::NumberedList));
+    }
+
+    #[test]
     fn headings_clipboard_and_comments_close_the_context_menu() {
         for c in [
             Command::Heading(1),
@@ -342,9 +365,9 @@ mod tests {
     }
 
     #[test]
-    fn every_context_menu_command_is_classified_and_only_inline_formats_stay_open() {
+    fn every_context_menu_command_is_classified_and_only_inline_formats_and_lists_stay_open() {
         for i in context(true, true, State::with_document(true)) {
-            let inline = matches!(i.command, Command::Bold | Command::Italic);
+            let inline = matches!(i.command, Command::Bold | Command::Italic | Command::BulletedList | Command::NumberedList);
             assert_eq!(keeps_menu_open(i.command), inline, "{:?}", i.command);
         }
     }
@@ -352,8 +375,8 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    const OPEN: State = State { document_open: true, format: Format { enabled: true, bold: false, italic: false, heading: Some(0), selection: false, in_comment: false } };
-    const NONE: State = State { document_open: false, format: Format { enabled: false, bold: false, italic: false, heading: None, selection: false, in_comment: false } };
+    const OPEN: State = State { document_open: true, format: Format { enabled: true, bold: false, italic: false, heading: Some(0), list: Some(ListKind::None), selection: false, in_comment: false } };
+    const NONE: State = State { document_open: false, format: Format { enabled: false, bold: false, italic: false, heading: None, list: None, selection: false, in_comment: false } };
 
     fn find(menus: &[Menu], command: Command) -> Item {
         menus.iter().flat_map(items).find(|i| i.command == command).cloned().unwrap()
@@ -431,7 +454,7 @@ mod tests {
         // Document History is deliberately in both the Edit and View menus.
         assert_eq!(commands.len(), unique.len() + 1);
         assert_eq!(commands.iter().filter(|c| **c == Command::DocumentHistory).count(), 2);
-        assert_eq!(commands.len(), 30);
+        assert_eq!(commands.len(), 32);
     }
 
     #[test]
@@ -580,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn the_format_menu_has_the_seven_entries_in_order() {
+    fn the_format_menu_has_the_nine_entries_in_order() {
         let m = menus(OPEN);
         assert_eq!(m[3].label, "menu.format");
         let entries: Vec<_> = m[3]
@@ -602,13 +625,16 @@ mod tests {
                 ("menu.heading_2", Some("cmd-alt-2")),
                 ("menu.heading_3", Some("cmd-alt-3")),
                 ("menu.text", Some("cmd-alt-0")),
+                ("", None),
+                ("menu.bulleted_list", None),
+                ("menu.numbered_list", None),
             ]
         );
     }
 
     #[test]
     fn format_items_follow_the_format_state() {
-        let state = State { document_open: true, format: Format { enabled: true, bold: true, italic: false, heading: Some(2), selection: false, in_comment: false } };
+        let state = State { document_open: true, format: Format { enabled: true, bold: true, italic: false, heading: Some(2), list: Some(ListKind::None), selection: false, in_comment: false } };
         let checked: Vec<_> = format_items(state).iter().filter(|i| i.checked).map(|i| i.command).collect();
         assert_eq!(checked, vec![Command::Bold, Command::Heading(2)]);
         assert!(format_items(state).iter().all(|i| i.enabled));
@@ -625,7 +651,7 @@ mod tests {
 
     #[test]
     fn format_items_are_disabled_and_unchecked_while_codes_are_revealed() {
-        let state = State { document_open: true, format: Format { enabled: false, bold: true, italic: true, heading: Some(1), selection: false, in_comment: false } };
+        let state = State { document_open: true, format: Format { enabled: false, bold: true, italic: true, heading: Some(1), list: Some(ListKind::None), selection: false, in_comment: false } };
         for i in format_items(state) {
             assert!(!i.enabled && !i.checked, "{:?}", i.command);
         }
@@ -664,7 +690,7 @@ mod tests {
             labels,
             vec![
                 "menu.bold", "menu.italic", "", "menu.heading_1", "menu.heading_2", "menu.heading_3", "menu.text", "",
-                "edit.cut", "edit.copy", "edit.paste", "", "comments.add"
+                "menu.bulleted_list", "menu.numbered_list", "", "edit.cut", "edit.copy", "edit.paste", "", "comments.add"
             ]
         );
     }
@@ -691,19 +717,43 @@ mod tests {
 
     #[test]
     fn the_context_menu_checks_the_current_style() {
-        let state = State { document_open: true, format: Format { enabled: true, bold: true, italic: false, heading: Some(2), selection: false, in_comment: false } };
+        let state = State { document_open: true, format: Format { enabled: true, bold: true, italic: false, heading: Some(2), list: Some(ListKind::None), selection: false, in_comment: false } };
         let checked: Vec<_> = context(true, true, state).iter().filter(|i| i.checked).map(|i| i.command).collect();
         assert_eq!(checked, vec![Command::Bold, Command::Heading(2)]);
     }
 
     #[test]
     fn style_items_are_disabled_while_codes_are_revealed_but_clipboard_items_stay() {
-        let state = State { document_open: true, format: Format { enabled: false, bold: true, italic: true, heading: Some(1), selection: false, in_comment: false } };
+        let state = State { document_open: true, format: Format { enabled: false, bold: true, italic: true, heading: Some(1), list: Some(ListKind::None), selection: false, in_comment: false } };
         for i in context(true, true, state) {
             // Add Comment needs a selection in the state, which this one lacks.
-            let style = matches!(i.command, Command::Bold | Command::Italic | Command::Heading(_) | Command::BodyText | Command::AddComment);
+            let style = matches!(i.command, Command::Bold | Command::Italic | Command::Heading(_) | Command::BodyText | Command::BulletedList | Command::NumberedList | Command::AddComment);
             assert_eq!(i.enabled, !style, "{:?}", i.command);
             assert!(!i.checked || !style);
         }
+    }
+
+    fn list_state(list: Option<ListKind>) -> State {
+        State { document_open: true, format: Format { list, ..OPEN.format } }
+    }
+
+    #[test]
+    fn the_list_items_are_checked_for_their_kind_only() {
+        let checked = |s: State| format_items(s).iter().filter(|i| i.checked).map(|i| i.command).collect::<Vec<_>>();
+        assert_eq!(checked(list_state(Some(ListKind::Bullet))), vec![Command::BodyText, Command::BulletedList]);
+        assert_eq!(checked(list_state(Some(ListKind::Number))), vec![Command::BodyText, Command::NumberedList]);
+        assert_eq!(checked(list_state(Some(ListKind::None))), vec![Command::BodyText]);
+        assert_eq!(checked(list_state(None)), vec![Command::BodyText]);
+    }
+
+    #[test]
+    fn the_list_items_follow_the_format_enabled_flag_in_both_menus() {
+        let off = State { document_open: true, format: Format { enabled: false, list: Some(ListKind::Bullet), ..OPEN.format } };
+        for i in format_items(off).iter().filter(|i| matches!(i.command, Command::BulletedList | Command::NumberedList)) {
+            assert!(!i.enabled && !i.checked, "{:?}", i.command);
+        }
+        let on = context(true, true, list_state(Some(ListKind::Number)));
+        let lists: Vec<_> = on.iter().filter(|i| matches!(i.command, Command::BulletedList | Command::NumberedList)).map(|i| (i.command, i.enabled, i.checked)).collect();
+        assert_eq!(lists, vec![(Command::BulletedList, true, false), (Command::NumberedList, true, true)]);
     }
 }

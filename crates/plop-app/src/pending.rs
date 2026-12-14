@@ -76,6 +76,7 @@ pub fn format_for(state: StyleState, pending: Pending, caret: bool, reveal: bool
             Some(level) => Some(level),
             None => state.heading,
         },
+        list: state.list,
         selection: false,
         in_comment: false,
     }
@@ -84,9 +85,10 @@ pub fn format_for(state: StyleState, pending: Pending, caret: bool, reveal: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lists::ListKind;
 
-    const PLAIN: StyleState = StyleState { bold: false, italic: false, heading: Some(0) };
-    const BOLD: StyleState = StyleState { bold: true, italic: false, heading: Some(0) };
+    const PLAIN: StyleState = StyleState { bold: false, italic: false, heading: Some(0), list: Some(ListKind::None) };
+    const BOLD: StyleState = StyleState { bold: true, italic: false, heading: Some(0), list: Some(ListKind::None) };
 
     #[test]
     fn bold_sets_a_choice_and_bold_again_cancels_it() {
