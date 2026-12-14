@@ -7,15 +7,20 @@
 //! where asterisks would not be read as intended. Colors are left out.
 
 use super::{blocks, Block};
+use crate::lists::ListKind;
 
 pub fn markdown(raw: &str) -> String {
     let mut out = String::new();
+    let mut before = ListKind::None;
     for block in blocks(raw) {
         let line = line(&block);
+        // Items of one list follow each other without a blank line.
+        let same_list = block.list != ListKind::None && block.list == before;
+        before = block.list;
         if line.is_empty() {
             out.push('\n');
         } else {
-            if !out.is_empty() {
+            if !out.is_empty() && !same_list {
                 out.push('\n');
             }
             out.push_str(&line);
@@ -64,15 +69,21 @@ fn line(block: &Block) -> String {
     // Spaces at the start would be dropped, or turn the line into code, so
     // they are written as spaces that Markdown keeps.
     let indent = chars.iter().take_while(|c| c.c.is_whitespace()).count();
+    let marker = match block.list {
+        ListKind::None => String::new(),
+        ListKind::Bullet => "- ".to_string(),
+        ListKind::Number => format!("{}. ", block.number.max(1)),
+    };
     let mut prefix = match block.heading {
-        0 => String::new(),
-        n => format!("{} ", "#".repeat(n.min(6) as usize)),
+        0 => marker.clone(),
+        n => format!("{marker}{} ", "#".repeat(n.min(6) as usize)),
     };
     for c in chars.drain(..indent) {
         prefix.push_str(&"&nbsp;".repeat(if c.c == '\t' { 4 } else { 1 }));
     }
     if chars.is_empty() {
-        return String::new();
+        // An empty item still counts, so the next ones keep their numbers.
+        return marker.trim_end().to_string();
     }
     unstyle_spaces(&mut chars);
     let escaped = escapes(&chars, block.heading > 0);
@@ -326,5 +337,31 @@ mod tests {
     #[test]
     fn other_scripts_and_emoji_pass_through() {
         assert_eq!(one("caf\u{e9} \u{65e5}\u{672c} <Bold>\u{1F600}</Bold>"), "caf\u{e9} \u{65e5}\u{672c} **\u{1F600}**");
+    }
+
+    #[test]
+    fn bulleted_and_numbered_items_become_list_lines_without_blank_lines_between() {
+        assert_eq!(markdown("<Bullet>a</Bullet>\n<Bullet>b <Bold>c</Bold></Bullet>"), "- a\n- b **c**\n");
+        assert_eq!(markdown("<Number>a</Number>\n<Number>b</Number>\n<Number>c</Number>"), "1. a\n2. b\n3. c\n");
+    }
+
+    #[test]
+    fn a_list_is_set_apart_from_the_text_around_it_and_numbers_restart() {
+        assert_eq!(
+            markdown("before\n<Number>a</Number>\n<Number>b</Number>\nbetween\n<Number>c</Number>\n<Bullet>d</Bullet>"),
+            "before\n\n1. a\n2. b\n\nbetween\n\n1. c\n\n- d\n"
+        );
+    }
+
+    #[test]
+    fn empty_items_are_kept_and_count_in_numbers() {
+        assert_eq!(markdown("<Number>a</Number>\n<Number></Number>\n<Number>c</Number>"), "1. a\n2.\n3. c\n");
+        assert_eq!(markdown("<Bullet>a</Bullet>\n<Bullet></Bullet>"), "- a\n-\n");
+    }
+
+    #[test]
+    fn a_heading_in_an_item_and_text_that_looks_like_markup_are_safe() {
+        assert_eq!(markdown("<Bullet><H2>t</H2></Bullet>"), "- ## t\n");
+        assert_eq!(markdown("<Bullet>1. x</Bullet>"), "- 1\\. x\n");
     }
 }

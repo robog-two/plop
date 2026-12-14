@@ -1412,6 +1412,8 @@ fn action_for(command: Command) -> Box<dyn Action> {
         Command::Heading(2) => Box::new(editor::Heading2),
         Command::Heading(_) => Box::new(editor::Heading3),
         Command::BodyText => Box::new(editor::BodyText),
+        Command::BulletedList => Box::new(editor::BulletedList),
+        Command::NumberedList => Box::new(editor::NumberedList),
     }
 }
 

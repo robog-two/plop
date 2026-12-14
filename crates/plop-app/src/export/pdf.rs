@@ -20,8 +20,9 @@ use objc2_core_graphics::{
 use objc2_core_text::{kCTFontAttributeName, kCTForegroundColorAttributeName, CTFont, CTLine, CTTypesetter};
 use objc2_foundation::NSString;
 
-use super::{blocks, Block};
+use super::{blocks, Block, Run};
 use crate::fonts::{face_name, heading_scale, Weight, LINE_HEIGHT};
+use crate::lists::{self, ListKind};
 use crate::tags::Rgb;
 
 /// Space around the text on every side, in points. 72 points are one inch.
@@ -74,6 +75,23 @@ impl Paper {
 struct Placed {
     line: CFRetained<CTLine>,
     baseline: f64,
+    /// Distance from the left margin. Zero for text that is not in a list.
+    x: f64,
+}
+
+/// The marker of a list item as a line of its own, with its width and the
+/// baseline it sits on.
+fn marker_line(block: &Block, size: f64) -> Option<(CFRetained<CTLine>, f64, f64)> {
+    let text = lists::marker(block.list, block.number)?;
+    let marker = Block {
+        heading: block.heading,
+        runs: vec![Run { text, bold: false, italic: false, color: None }],
+        ..Block::default()
+    };
+    let (line, _, baseline) = wrap(&marker, size, 10_000.0).into_iter().next()?;
+    let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
+    let width = unsafe { line.typographic_bounds(&mut ascent, &mut descent, &mut leading) };
+    Some((line, width, baseline))
 }
 
 /// The bytes of a PDF of the document, or None when the system cannot make one.
@@ -151,7 +169,11 @@ fn paginate(blocks: &[Block], paper: Paper) -> Vec<Vec<Placed>> {
     let (width, height) = paper.size();
     let (width, height) = (width - MARGIN * 2.0, height - MARGIN * 2.0);
     let size = |b: &Block| BODY_SIZE * f64::from(heading_scale(b.heading));
-    let wrapped: Vec<_> = blocks.iter().map(|b| wrap(b, size(b), width)).collect();
+    let indent = |b: &Block| lists::indent(b.list, size(b) as f32) as f64;
+    let wrapped: Vec<_> = blocks
+        .iter()
+        .map(|b| wrap(b, size(b), f64::from(lists::text_width(width as f32, indent(b) as f32))))
+        .collect();
     let mut pages: Vec<Vec<Placed>> = vec![Vec::new()];
     let mut y = 0.0;
     for (i, block) in blocks.iter().enumerate() {
@@ -167,16 +189,29 @@ fn paginate(blocks: &[Block], paper: Paper) -> Vec<Vec<Placed>> {
                 y = 0.0;
             }
         }
+        // The marker hangs left of the text, level with the first line.
+        let marker = if block.list == ListKind::None { None } else { marker_line(block, size(block)) };
+        let hang = |at: f64, m: &(CFRetained<CTLine>, f64, f64)| Placed {
+            line: m.0.clone(),
+            baseline: at + m.2,
+            x: f64::from(lists::marker_x(indent(block) as f32, m.1 as f32, size(block) as f32)),
+        };
         if wrapped[i].is_empty() {
             // Empty lines take up room but never start a page by themselves.
+            if let Some(m) = &marker {
+                pages.last_mut().expect("there is a page").push(hang(y, m));
+            }
             y += empty_height;
         }
-        for (line, line_height, baseline) in &wrapped[i] {
+        for (n, (line, line_height, baseline)) in wrapped[i].iter().enumerate() {
             if y > 0.0 && y + line_height > height {
                 pages.push(Vec::new());
                 y = 0.0;
             }
-            pages.last_mut().expect("there is a page").push(Placed { line: line.clone(), baseline: y + baseline });
+            if let (0, Some(m)) = (n, &marker) {
+                pages.last_mut().expect("there is a page").push(hang(y, m));
+            }
+            pages.last_mut().expect("there is a page").push(Placed { line: line.clone(), baseline: y + baseline, x: indent(block) });
             y += line_height;
         }
     }
@@ -197,7 +232,7 @@ fn draw(pages: &[Vec<Placed>], paper: Paper) -> Option<Vec<u8>> {
         );
         for placed in page {
             // PDF measures from the bottom of the page.
-            CGContext::set_text_position(Some(&context), MARGIN, height - MARGIN - placed.baseline);
+            CGContext::set_text_position(Some(&context), MARGIN + placed.x, height - MARGIN - placed.baseline);
             unsafe { placed.line.draw(&context) };
         }
         CGPDFContextEndPage(Some(&context));
@@ -338,5 +373,32 @@ mod tests {
         assert_eq!(Paper::for_region(None), Paper::A4);
         // Whatever this computer says, it is one of the two.
         Paper::current();
+    }
+
+    #[test]
+    fn list_markers_are_drawn_and_numbers_count_from_one() {
+        let item = "several words that have to wrap ".repeat(12);
+        let raw = format!("<Number>{item}</Number>\n<Number>two</Number>\n<Bullet>three</Bullet>\n<Number>four</Number>");
+        let bytes = pdf(&raw, Paper::A4).unwrap();
+        let text = read(&bytes)[0].0.clone();
+        for part in ["1.", "2.", "\u{2022}", "two", "three", "four"] {
+            assert!(text.contains(part), "{part} in {text}");
+        }
+        let (width, _) = Paper::A4.size();
+        for (x, _, w, _) in boxes(&bytes) {
+            assert!(x >= MARGIN - 1.0 && x + w <= width - MARGIN + 4.0, "across {x} {w}");
+        }
+    }
+
+    #[test]
+    fn the_marker_hangs_left_of_the_text_which_is_indented() {
+        let bytes = pdf("<Number>aaaa</Number>", Paper::A4).unwrap();
+        let text_left = MARGIN + lists::indent(ListKind::Number, BODY_SIZE as f32) as f64 - 1.0;
+        let found = boxes(&bytes);
+        let text: Vec<_> = found.iter().filter(|b| b.0 >= text_left).collect();
+        let marker: Vec<_> = found.iter().filter(|b| b.0 < text_left).collect();
+        assert_eq!(text.len(), 4, "{found:?}");
+        assert!(!marker.is_empty(), "{found:?}");
+        assert!(marker.iter().all(|b| b.0 >= MARGIN - 1.0 && b.0 + b.2 <= text_left + 1.0), "{found:?}");
     }
 }

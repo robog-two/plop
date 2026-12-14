@@ -17,6 +17,7 @@ use plop_app::comments;
 use plop_app::edges;
 use plop_app::highlight;
 use plop_app::hit::{self, Row};
+use plop_app::lists::{self, Backspace as BackspaceRule, Enter as EnterRule, ListKind};
 use plop_app::menu::{ContextState, Format, State};
 use plop_app::pending::{self, Event as PendingEvent};
 use plop_app::styling::{self, Inline, Pending};
@@ -29,6 +30,7 @@ actions!(
     [
         Backspace, Delete, Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp, SelectDown, SelectAll,
         Home, End, Enter, Paste, Cut, Copy, RevealCodes, Bold, Italic, Heading1, Heading2, Heading3, BodyText,
+        BulletedList, NumberedList,
     ]
 );
 
@@ -130,6 +132,9 @@ const PARAGRAPH_GAP: f32 = 12.0;
 
 struct ParaLayout {
     vis: Range<usize>,
+    /// How far the text is pushed in for a list item, and the marker hanging in that space.
+    indent: Pixels,
+    marker: Option<(gpui::ShapedLine, Pixels)>,
     top: Pixels,
     height: Pixels,
     line_height: Pixels,
@@ -270,7 +275,7 @@ impl Editor {
     pub fn format(&self) -> Format {
         if self.doc.reveal {
             return pending::format_for(
-                styling::StyleState { bold: false, italic: false, heading: None },
+                styling::StyleState { bold: false, italic: false, heading: None, list: None },
                 Pending::default(),
                 true,
                 true,
@@ -537,6 +542,34 @@ impl Editor {
         self.style_heading(0, cx);
     }
 
+    /// The list kind of the paragraph holding a visible offset.
+    fn list_kind_at(&self, at: usize) -> ListKind {
+        if self.doc.reveal {
+            return ListKind::None;
+        }
+        let line = self.doc.vis[..at.min(self.doc.vis.len())].matches('\n').count();
+        self.doc.raw.split('\n').nth(line).map_or(ListKind::None, tags::line_list)
+    }
+
+    /// Bulleted and numbered lists apply to every paragraph touched, an empty
+    /// one included. Choosing the kind they are in takes them out of the list.
+    fn style_list(&mut self, chosen: ListKind, cx: &mut Context<Self>) {
+        if !self.can_style() {
+            return;
+        }
+        let current = styling::style_state(&self.doc, &self.sel).list;
+        let raw = styling::set_list(&self.doc, &self.sel, lists::after_choice(current, chosen));
+        self.apply_style(raw, cx);
+    }
+
+    fn bulleted_list(&mut self, _: &BulletedList, _: &mut Window, cx: &mut Context<Self>) {
+        self.style_list(ListKind::Bullet, cx);
+    }
+
+    fn numbered_list(&mut self, _: &NumberedList, _: &mut Window, cx: &mut Context<Self>) {
+        self.style_list(ListKind::Number, cx);
+    }
+
     fn delete_selection_or(&mut self, other: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let range = if self.sel.is_empty() { other } else { self.sel.clone() };
         if range.is_empty() {
@@ -548,6 +581,14 @@ impl Editor {
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         let at = self.cursor();
+        if self.can_style() {
+            let at_start = at == self.paragraph_of(at).start;
+            if lists::on_backspace(self.list_kind_at(at), at_start, self.sel.is_empty()) == BackspaceRule::RemoveList {
+                let raw = styling::set_list(&self.doc, &(at..at), ListKind::None);
+                self.apply_style(raw, cx);
+                return;
+            }
+        }
         self.delete_selection_or(self.previous_boundary(at)..at, window, cx);
     }
 
@@ -557,6 +598,15 @@ impl Editor {
     }
 
     fn enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_style() {
+            let start = self.sel.start;
+            let empty = self.paragraph_of(start).is_empty();
+            if lists::on_enter(self.list_kind_at(start), empty, self.sel.is_empty()) == EnterRule::EndList {
+                let raw = styling::set_list(&self.doc, &(start..start), ListKind::None);
+                self.apply_style(raw, cx);
+                return;
+            }
+        }
         self.replace(self.sel.clone(), "\n", false, PendingEvent::Enter, window, cx);
     }
 
@@ -804,7 +854,7 @@ impl Editor {
         // The height may be just outside the paragraph, in the gap beside it.
         let row = (f32::from(local.y - para.top) / f32::from(para.line_height)).max(0.) as usize;
         let row = row.min(lines.len() - 1);
-        let index = hit::closest_stop(&lines[row], local.x.into());
+        let index = hit::closest_stop(&lines[row], (local.x - para.indent).into());
         let starts_line = row > 0 && index == lines[row][0].0;
         (para.vis.start + index.min(para.vis.len()), starts_line)
     }
@@ -819,7 +869,7 @@ impl Editor {
             Some(line) => place(line, at - para.vis.start, para.line_height, below)?,
             None => point(px(0.), px(0.)),
         };
-        Some((point(inside.x, para.top + inside.y), para.line_height))
+        Some((point(inside.x + para.indent, para.top + inside.y), para.line_height))
     }
 
     // Input method offsets. The input method counts UTF-16 units of the visible text.
@@ -1053,12 +1103,14 @@ impl Element for EditorElement {
         let cached = self.editor.read(cx).layout.as_ref()
             .is_some_and(|l| Arc::ptr_eq(&l.doc, &doc) && l.key == key);
         let new_layout = (!cached).then(|| {
+            let paragraphs = doc.paragraphs();
+            let numbers = lists::numbers(&paragraphs.iter().map(|p| p.list).collect::<Vec<_>>());
             let marked = &key.marked;
             // Shape each paragraph, wrapped to the width of the view.
             let mut paras = Vec::new();
             let mut rows = Vec::new();
             let mut top = px(edges::text_top(top_inset));
-            for p in doc.paragraphs() {
+            for (n, p) in paragraphs.into_iter().enumerate() {
                 let level = match waiting {
                     Some((at, level)) if p.vis.is_empty() && p.vis.start == at => level,
                     _ => p.heading,
@@ -1066,6 +1118,7 @@ impl Element for EditorElement {
                 let weight = level > 0;
                 let font_size = base_size * plop_app::fonts::heading_scale(level);
                 let line_height = font_size * plop_app::fonts::LINE_HEIGHT;
+                let indent = px(lists::indent(p.list, font_size.into()));
                 let text = SharedString::from(doc.vis[p.vis.clone()].to_string());
                 let runs: Vec<TextRun> = doc
                     .runs_with_mark(p.vis.clone(), marked.as_ref())
@@ -1097,7 +1150,7 @@ impl Element for EditorElement {
                 } else {
                     window
                         .text_system()
-                        .shape_text(text, font_size, &runs, Some(bounds.size.width), None)
+                        .shape_text(text, font_size, &runs, Some(px(lists::text_width(bounds.size.width.into(), indent.into()))), None)
                         .ok()
                         .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)))
                 };
@@ -1106,7 +1159,20 @@ impl Element for EditorElement {
                     top: top.into(), bottom: (top + height).into(),
                     heading: p.heading > 0, empty: p.vis.is_empty(),
                 });
-                paras.push(ParaLayout { vis: p.vis, top, height, line_height, line });
+                // The marker hangs in the indent, ending a gap before the text.
+                let marker = lists::marker(p.list, numbers[n]).map(|m| {
+                    let mut f = text_style.font();
+                    if weight {
+                        f.weight = FontWeight::BOLD;
+                    }
+                    let run = TextRun {
+                        len: m.len(), font: f, color: theme.text, background_color: None, underline: None, strikethrough: None,
+                    };
+                    let shaped = window.text_system().shape_line(SharedString::from(m), font_size, &[run], None);
+                    let x = px(lists::marker_x(indent.into(), shaped.width().into(), font_size.into()));
+                    (shaped, x)
+                });
+                paras.push(ParaLayout { vis: p.vis, indent, marker, top, height, line_height, line });
                 top += height + px(PARAGRAPH_GAP);
             }
             Layout { doc, key, paras, bounds, content_height: top, rows: rows.into(), drawn: 0..0 }
@@ -1177,12 +1243,12 @@ impl Element for EditorElement {
                         (a.x.into(), a.y.into()),
                         (b.x.into(), b.y.into()),
                         p.line_height.into(),
-                        bounds.size.width.into(),
+                        (bounds.size.width - p.indent).into(),
                     );
                     for span in spans {
                         marks.push(fill(
                             Bounds::new(
-                                point(bounds.left() + px(span.x0), y0 + px(span.y)),
+                                point(bounds.left() + p.indent + px(span.x0), y0 + px(span.y)),
                                 size(px(span.x1 - span.x0), p.line_height),
                             ),
                             theme.comment.opacity(COMMENT_MARK_ALPHA),
@@ -1199,23 +1265,23 @@ impl Element for EditorElement {
                         None => point(px(0.), px(0.)),
                     };
                     cursor = Some(fill(
-                        Bounds::new(point(bounds.left() + at.x, y0 + at.y), size(px(1.5), p.line_height)),
+                        Bounds::new(point(bounds.left() + p.indent + at.x, y0 + at.y), size(px(1.5), p.line_height)),
                         theme.caret,
                     ));
                 }
             } else if lo <= hi && sel.start <= p.vis.end && sel.end >= p.vis.start {
                 let Some(line) = &p.line else {
                     // An empty line inside the selection shows as a small block.
-                    selection.push(fill(Bounds::new(point(bounds.left(), y0), size(px(6.), p.line_height)), theme.selection));
+                    selection.push(fill(Bounds::new(point(bounds.left() + p.indent, y0), size(px(6.), p.line_height)), theme.selection));
                     continue;
                 };
                 // A selection that begins at a wrap begins on the next line.
                 let a = place(line, lo - p.vis.start, p.line_height, lo < hi).unwrap_or_default();
                 let b = line.position_for_index(hi - p.vis.start, p.line_height).unwrap_or_default();
-                let right_edge = bounds.size.width;
+                let right_edge = bounds.size.width - p.indent;
                 let mut push = |x0: Pixels, y: Pixels, x1: Pixels| {
                     selection.push(fill(
-                        Bounds::new(point(bounds.left() + x0, y0 + y), size((x1 - x0).max(px(2.)), p.line_height)),
+                        Bounds::new(point(bounds.left() + p.indent + x0, y0 + y), size((x1 - x0).max(px(2.)), p.line_height)),
                         theme.selection,
                     ));
                 };
@@ -1266,7 +1332,11 @@ impl Element for EditorElement {
         let (scroll_y, layout) = self.editor.update(cx, |e, _| (e.scroll_y, e.layout.take()));
         if let Some(layout) = &layout {
             for p in &layout.paras[layout.drawn.clone()] {
-                let origin = point(bounds.left(), bounds.top() + p.top - scroll_y);
+                let origin = point(bounds.left() + p.indent, bounds.top() + p.top - scroll_y);
+                if let Some((marker, x)) = &p.marker {
+                    let at = point(bounds.left() + *x, origin.y);
+                    marker.paint(at, p.line_height, gpui::TextAlign::Left, None, window, cx).ok();
+                }
                 if let Some(line) = &p.line {
                     line.paint(origin, p.line_height, gpui::TextAlign::Left, Some(bounds), window, cx).ok();
                 }
@@ -1336,6 +1406,8 @@ impl Render for Editor {
             .on_action(cx.listener(Self::reveal_codes))
             .on_action(cx.listener(Self::bold))
             .on_action(cx.listener(Self::italic))
+            .on_action(cx.listener(Self::bulleted_list))
+            .on_action(cx.listener(Self::numbered_list))
             .on_action(cx.listener(Self::heading_1))
             .on_action(cx.listener(Self::heading_2))
             .on_action(cx.listener(Self::heading_3))

@@ -6,6 +6,7 @@ pub mod file;
 pub mod markdown;
 pub mod pdf;
 
+use crate::lists::{self, ListKind};
 use crate::tags::{self, Rgb};
 
 /// A stretch of one line with one style.
@@ -22,6 +23,10 @@ pub struct Run {
 pub struct Block {
     /// 0 for body text, 1 to 3 for headings.
     pub heading: u8,
+    /// Whether the line is an item of a bulleted or numbered list.
+    pub list: ListKind,
+    /// The position of a numbered item in its list, counting from 1. Zero otherwise.
+    pub number: usize,
     pub runs: Vec<Run>,
 }
 
@@ -29,9 +34,12 @@ pub struct Block {
 /// into styles, and escapes into the characters they stand for.
 pub fn blocks(raw: &str) -> Vec<Block> {
     let doc = tags::parse(&tags::normalize(raw));
-    doc.paragraphs()
+    let paragraphs = doc.paragraphs();
+    let numbers = lists::numbers(&paragraphs.iter().map(|p| p.list).collect::<Vec<_>>());
+    paragraphs
         .into_iter()
-        .map(|p| {
+        .zip(numbers)
+        .map(|(p, number)| {
             let mut at = p.vis.start;
             let mut runs = Vec::new();
             for (len, style) in doc.runs(p.vis.clone()) {
@@ -42,7 +50,7 @@ pub fn blocks(raw: &str) -> Vec<Block> {
                     runs.push(Run { text, bold: style.bold, italic: style.italic, color: style.color });
                 }
             }
-            Block { heading: p.heading, runs }
+            Block { heading: p.heading, list: p.list, number, runs }
         })
         .collect()
 }
@@ -59,7 +67,7 @@ mod tests {
     fn tags_become_styles_and_escapes_become_characters() {
         let b = blocks("<H2>T &amp; U</H2>\na <Bold>b<Italic>c</Italic></Bold>\n\n&lt;x>\r");
         assert_eq!(b.len(), 4);
-        assert_eq!(b[0], Block { heading: 2, runs: vec![run("T & U", false, false)] });
+        assert_eq!(b[0], Block { heading: 2, runs: vec![run("T & U", false, false)], ..Block::default() });
         assert_eq!(b[1].runs, vec![run("a ", false, false), run("b", true, false), run("c", true, true)]);
         assert_eq!(b[2], Block::default());
         assert_eq!(b[3].runs, vec![run("<x>", false, false)]);
@@ -70,5 +78,22 @@ mod tests {
         let b = blocks("<Color value=\"#ff0000\">r</Color><Bubble>s</Bubble>");
         assert_eq!(b[0].runs[0].color, Some(Rgb(255, 0, 0)));
         assert_eq!(b[0].runs[1], run("s", false, false));
+    }
+
+    #[test]
+    fn list_items_carry_their_kind_and_number() {
+        let b = blocks("a\n<Number>x</Number>\n<Number>y</Number>\n<Bullet>z</Bullet>\n<Number></Number>");
+        let got: Vec<_> = b.iter().map(|b| (b.list, b.number)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (ListKind::None, 0),
+                (ListKind::Number, 1),
+                (ListKind::Number, 2),
+                (ListKind::Bullet, 0),
+                (ListKind::Number, 1),
+            ]
+        );
+        assert!(b[4].runs.is_empty());
     }
 }
