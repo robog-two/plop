@@ -3,6 +3,7 @@
 pub mod about;
 pub mod bubble_layout;
 pub mod droplet;
+pub mod edges;
 pub mod fonts;
 pub mod hit;
 pub mod lens;

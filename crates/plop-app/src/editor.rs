@@ -13,6 +13,7 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use plop_app::edges;
 use plop_app::hit::{self, Row};
 use plop_app::menu::{ContextState, Format, State};
 use plop_app::pending::{self, Event as PendingEvent};
@@ -1014,7 +1015,7 @@ impl Element for EditorElement {
             // Shape each paragraph, wrapped to the width of the view.
             let mut paras = Vec::new();
             let mut rows = Vec::new();
-            let mut top = px(0.);
+            let mut top = px(edges::text_top());
             for p in doc.paragraphs() {
                 let level = match waiting {
                     Some((at, level)) if p.vis.is_empty() && p.vis.start == at => level,
@@ -1086,7 +1087,7 @@ impl Element for EditorElement {
                 let layout = e.layout.as_mut().unwrap();
                 layout.bounds = bounds;
                 let content_height = layout.content_height;
-                let max = (content_height - bounds.size.height + px(PARAGRAPH_GAP * 3.)).max(px(0.));
+                let max = px(edges::edges((content_height - px(edges::text_top())).into(), bounds.size.height.into()).max_scroll);
                 if e.keep_cursor_visible {
                     e.keep_cursor_visible = false;
                     if let Some((p, lh)) = e.point_of(cursor_at, caret_below) {
@@ -1197,9 +1198,36 @@ impl Element for EditorElement {
                 }
             }
         }
+        if let Some(layout) = &layout {
+            self.paint_bars(bounds, scroll_y, layout.content_height, window, cx);
+        }
         self.editor.update(cx, |e, _| e.layout = layout);
         if let Some(cursor) = prepaint.cursor.take() {
             window.paint_quad(cursor);
+        }
+    }
+}
+
+impl EditorElement {
+    /// The Beginning and End bars, drawn across the text column.
+    fn paint_bars(&self, bounds: Bounds<Pixels>, scroll_y: Pixels, content_height: Pixels, window: &mut Window, cx: &mut App) {
+        let theme = self.editor.read(cx).theme;
+        let view: f32 = bounds.size.height.into();
+        let e = edges::edges((content_height - px(edges::text_top())).into(), view);
+        let font = window.text_style().font();
+        for (bar, key) in [(e.begin, "edges.beginning"), (e.end, "edges.end")] {
+            let Some(top) = edges::on_screen(bar, scroll_y.into(), view) else { continue };
+            let rect = Bounds::new(point(bounds.left(), bounds.top() + px(top)), size(bounds.size.width, px(bar.height)));
+            window.paint_quad(fill(rect, theme.bar));
+            let label = SharedString::from(plop_app::strings::t(key));
+            let run = TextRun {
+                len: label.len(), font: font.clone(), color: gpui::white(),
+                background_color: None, underline: None, strikethrough: None,
+            };
+            let line = window.text_system().shape_line(label, px(14.), &[run], None);
+            let line_height = px(18.);
+            let origin = point(rect.left() + px(12.), rect.top() + (rect.size.height - line_height) / 2.);
+            line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx).ok();
         }
     }
 }

@@ -14,6 +14,8 @@ pub struct Theme {
     pub card: Hsla,
     /// The face of the small buttons in the popover.
     pub button: Hsla,
+    /// The Beginning and End bars.
+    pub bar: Hsla,
 }
 
 impl Theme {
@@ -43,6 +45,7 @@ impl Theme {
                 caret: h(rgb(0xc7c3ff)),
                 card: h(rgb(0x2c2c2e)),
                 button: h(rgb(0x4a4a4d)),
+                bar: h(rgb(0x786df0)),
             }
         } else {
             Theme {
@@ -54,6 +57,7 @@ impl Theme {
                 caret: h(rgb(0x2e22e8)),
                 card: h(rgb(0xffffff)),
                 button: h(rgb(0xe9e9ec)),
+                bar: h(rgb(0x2e22e8)),
             }
         }
     }
