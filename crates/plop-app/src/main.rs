@@ -10,6 +10,7 @@ mod format_check;
 mod glass;
 mod history;
 mod history_popup;
+mod resolved_popup;
 #[cfg(all(test, feature = "snapshot"))]
 mod key_events_check;
 mod platform;
@@ -48,7 +49,7 @@ use plop_store::{Store, StoreError};
 use plop_app::strings::{t, tf};
 use theme::Theme;
 
-actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, Open, ExportMarkdown, ExportPdf, Sources, Undo, Redo, AddComment]);
+actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, ResolvedComments, Open, ExportMarkdown, ExportPdf, Sources, Undo, Redo, AddComment]);
 
 /// A period belongs to this undo step and leaves no step open for the next key.
 fn extend_typing(burst: &mut Option<(Instant, usize)>, span: Option<editor::TypingSpan>, now: Instant) -> bool {
@@ -78,6 +79,7 @@ pub struct Root {
     edit_count: u64,
     burst: Option<(Instant, usize)>,
     history: Option<history_popup::HistoryPopup>,
+    resolved: Option<resolved_popup::ResolvedPopup>,
     pending: Vec<Receiver<Result<i64, StoreError>>>,
     shown_title: String,
     close_warned: bool,
@@ -428,6 +430,7 @@ impl Root {
             edit_count: 0,
             burst: None,
             history: None,
+            resolved: None,
             pending: Vec::new(),
             shown_title: String::new(),
             close_warned: false,
@@ -1149,6 +1152,7 @@ impl Root {
         }
         self.burst = None;
         self.history = None;
+        self.resolved = None;
         self.writer = Some(Writer::start(store));
         self.set_package(path, cx);
         self.dirty = false;
@@ -1212,10 +1216,12 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &AddComment, window, cx| this.add_comment(window, cx)))
             .on_action(cx.listener(|this, _: &Checkpoint, window, cx| this.checkpoint(window, cx)))
             .on_action(cx.listener(|this, _: &DocumentHistory, window, cx| this.show_history(window, cx)))
+            .on_action(cx.listener(|this, _: &ResolvedComments, window, cx| this.show_resolved(window, cx)))
             .on_action(cx.listener(|this, _: &Undo, window, cx| this.navigate(Store::undo, window, cx)))
             .on_action(cx.listener(|this, _: &Redo, window, cx| this.navigate(Store::redo, window, cx)))
             .on_action(cx.listener(|this, _: &Open, window, cx| {
                 if this.history.is_some() { this.close_history(window, cx); }
+                if this.resolved.is_some() { this.close_resolved(window, cx); }
                 this.open(cx);
             }))
             .on_action(cx.listener(|this, _: &ExportMarkdown, _, cx| this.export(Kind::Markdown, cx)))
@@ -1232,7 +1238,7 @@ impl Render for Root {
                     .flex_1()
                     .min_h_0()
                     .px(px(72.))
-                    .when(self.history.is_some(), |doc| doc.pr(px(history_popup::PANEL_WIDTH + 24.)))
+                    .when(self.history.is_some() || self.resolved.is_some(), |doc| doc.pr(px(history_popup::PANEL_WIDTH + 24.)))
                     // Presses and scrolling are handled here and not on the editor,
                     // so the side margins select and scroll too.
                     .cursor(CursorStyle::IBeam)
@@ -1251,6 +1257,7 @@ impl Render for Root {
                 div().h(px(28.)).px(px(72.)).flex().items_center().text_size(px(12.)).text_color(theme.muted).child(text)
             }))
             .children(self.history_popup(theme, cx))
+            .children(self.resolved_popup(theme, cx))
             .child(self.field.clone())
     }
 }
@@ -1269,6 +1276,7 @@ fn action_for(command: Command) -> Box<dyn Action> {
         Command::Checkpoint => Box::new(Checkpoint),
         Command::MoveTo => Box::new(MoveTo),
         Command::DocumentHistory => Box::new(DocumentHistory),
+        Command::ResolvedComments => Box::new(ResolvedComments),
         Command::Open => Box::new(Open),
         Command::ExportMarkdown => Box::new(ExportMarkdown),
         Command::ExportPdf => Box::new(ExportPdf),

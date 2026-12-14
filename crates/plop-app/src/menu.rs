@@ -12,6 +12,7 @@ pub enum Command {
     Checkpoint,
     MoveTo,
     DocumentHistory,
+    ResolvedComments,
     Open,
     ExportMarkdown,
     ExportPdf,
@@ -185,6 +186,7 @@ pub fn menus(state: State) -> Vec<Menu> {
                 item("menu.reveal_codes", Command::RevealCodes, Some("cmd-shift-r"), state),
                 Entry::Separator,
                 item("history.title", Command::DocumentHistory, None, state),
+                item("comments.resolved_title", Command::ResolvedComments, None, state),
             ],
         },
         Menu {
@@ -350,7 +352,7 @@ mod tests {
         // Document History is deliberately in both the Edit and View menus.
         assert_eq!(commands.len(), unique.len() + 1);
         assert_eq!(commands.iter().filter(|c| **c == Command::DocumentHistory).count(), 2);
-        assert_eq!(commands.len(), 27);
+        assert_eq!(commands.len(), 28);
     }
 
     #[test]
@@ -363,6 +365,20 @@ mod tests {
             assert_eq!(history[0].shortcut, None, "{name}");
             assert!(history[0].enabled, "{name}");
         }
+    }
+
+    #[test]
+    fn resolved_comments_is_in_the_view_menu_after_document_history() {
+        let m = menus(OPEN);
+        let view: Vec<_> = items(&m[4]).iter().map(|i| (i.label, i.command, i.shortcut, i.enabled)).collect();
+        assert_eq!(
+            view[1..],
+            [
+                ("history.title", Command::DocumentHistory, None, true),
+                ("comments.resolved_title", Command::ResolvedComments, None, true),
+            ]
+        );
+        assert!(!find(&menus(NONE), Command::ResolvedComments).enabled);
     }
 
     #[test]

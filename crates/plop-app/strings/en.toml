@@ -101,6 +101,12 @@ reply_label = "Reply to this comment"
 resolve_label = "Resolve this comment"
 field_label = "Comment text"
 reply_field_label = "Reply text"
+resolved_title = "Resolved Comments"
+resolved_empty = "No resolved comments"
+resolved_empty_hint = "Comments you resolve are kept here."
+resolved_on = "Resolved {when}"
+reopen = "Reopen"
+reopen_label = "Reopen this comment"
 
 [save]
 failed = "Couldn't save {name}. {problem} Your text is still in the window"

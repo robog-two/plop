@@ -30,6 +30,7 @@ impl Root {
         else {
             return;
         };
+        self.resolved = None;
         let popup = HistoryPopup::new(rows, current, cx.focus_handle());
         window.focus(&popup.focus, cx);
         self.history = Some(popup);

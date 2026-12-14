@@ -503,7 +503,7 @@ impl Root {
     }
 }
 
-fn date_formatter(day: bool) -> Retained<AnyObject> {
+pub(crate) fn date_formatter(day: bool) -> Retained<AnyObject> {
     unsafe {
         let formatter: Retained<AnyObject> = msg_send![class!(NSDateFormatter), new];
         let _: () = msg_send![&*formatter, setDateStyle: if day { 2_usize } else { 0 }]; // NSDateFormatterMediumStyle
@@ -514,7 +514,7 @@ fn date_formatter(day: bool) -> Retained<AnyObject> {
     }
 }
 
-fn display_date(formatter: &AnyObject, seconds: i64) -> String {
+pub(crate) fn display_date(formatter: &AnyObject, seconds: i64) -> String {
     if seconds == 0 {
         return String::new();
     }
