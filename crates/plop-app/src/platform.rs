@@ -958,9 +958,15 @@ unsafe fn make_item(item: &PopItem, target: &AnyObject, icon: bool) -> Retained<
     it
 }
 
-/// Shows the menu at the pointer and returns the tag of the chosen item, or
+/// Where the pointer is, in screen coordinates, to reopen a menu in the same place.
+pub fn pointer_location() -> (f64, f64) {
+    let at: NSPoint = unsafe { msg_send![class!(NSEvent), mouseLocation] };
+    (at.x, at.y)
+}
+
+/// Shows the menu at `at`, or at the pointer, and returns the tag of the chosen item, or
 /// None when it was dismissed. Must be called with no GPUI update in progress.
-pub fn pop_up(entries: &[PopEntry]) -> Option<isize> {
+pub fn pop_up(entries: &[PopEntry], at: Option<(f64, f64)>) -> Option<isize> {
     unsafe {
         let target: Retained<AnyObject> = msg_send![menu_target_class(), new];
         let menu: Retained<AnyObject> = msg_send![class!(NSMenu), new];
@@ -1002,7 +1008,10 @@ pub fn pop_up(entries: &[PopEntry]) -> Option<isize> {
         }
 
         *PICKED.lock().unwrap() = None;
-        let at: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+        let at = match at {
+            Some((x, y)) => NSPoint::new(x, y),
+            None => msg_send![class!(NSEvent), mouseLocation],
+        };
         let _: Bool = msg_send![&*menu, popUpMenuPositioningItem: None::<&AnyObject>, atLocation: at, inView: None::<&AnyObject>];
         // The target stays alive until tracking has ended.
         drop(menu);

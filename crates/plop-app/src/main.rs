@@ -1472,36 +1472,56 @@ fn install_menus(cx: &mut App, document_open: bool, format: menu::Format) {
 /// Shows the right-click menu for a window, after the current update is over,
 /// then runs the chosen command on that window with the same actions as the menu bar.
 fn show_context_menu(window: gpui::AnyWindowHandle, context: menu::ContextState, cx: &mut App) {
-    let mut commands = Vec::new();
-    let mut entries = Vec::new();
-    for entry in menu::context_menu(context) {
-        match entry {
-            Entry::Item(i) => {
-                let symbol = match i.command {
-                    Command::Bold => Some("bold"),
-                    Command::Italic => Some("italic"),
-                    _ => None,
-                };
-                entries.push(platform::PopEntry::Item(platform::PopItem {
-                    title: label(i.label),
-                    tag: commands.len() as isize,
-                    enabled: i.enabled,
-                    checked: i.checked,
-                    symbol,
-                }));
-                commands.push(i.command);
-            }
-            _ => entries.push(platform::PopEntry::Separator),
-        }
-    }
     cx.spawn(async move |cx| {
-        // No App borrow is held here, so the menu's own event loop is safe.
-        let Some(tag) = platform::pop_up(&entries) else { return };
-        let Some(command) = usize::try_from(tag).ok().and_then(|i| commands.get(i).copied()) else { return };
-        cx.update(|cx| {
-            // A window closed during tracking just fails to update.
-            window.update(cx, |_, window, cx| window.dispatch_action(action_for(command), cx)).ok();
-        });
+        let mut context = context;
+        // Reopening in place keeps the menu where it was, and nothing animates.
+        let at = platform::pointer_location();
+        loop {
+            let mut commands = Vec::new();
+            let mut entries = Vec::new();
+            for entry in menu::context_menu(context) {
+                match entry {
+                    Entry::Item(i) => {
+                        let symbol = match i.command {
+                            Command::Bold => Some("bold"),
+                            Command::Italic => Some("italic"),
+                            _ => None,
+                        };
+                        entries.push(platform::PopEntry::Item(platform::PopItem {
+                            title: label(i.label),
+                            tag: commands.len() as isize,
+                            enabled: i.enabled,
+                            checked: i.checked,
+                            symbol,
+                        }));
+                        commands.push(i.command);
+                    }
+                    _ => entries.push(platform::PopEntry::Separator),
+                }
+            }
+            // No App borrow is held here, so the menu's own event loop is safe.
+            // Escape or a click elsewhere ends it with no choice.
+            let Some(tag) = platform::pop_up(&entries, Some(at)) else { return };
+            let Some(command) = usize::try_from(tag).ok().and_then(|i| commands.get(i).copied()) else { return };
+            cx.update(|cx| {
+                // A window closed during tracking just fails to update.
+                window.update(cx, |_, window, cx| window.dispatch_action(action_for(command), cx)).ok();
+            });
+            if !menu::keeps_menu_open(command) {
+                return;
+            }
+            // The action runs after the update above. Wait for it, then show the new state.
+            cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
+            let next = cx.update(|cx| {
+                window
+                    .downcast::<Root>()
+                    .and_then(|w| w.read(cx).ok().map(|root| root.editor.read(cx).context_state(cx)))
+            });
+            match next {
+                Some(next) => context = next,
+                None => return,
+            }
+        }
     })
     .detach();
 }

@@ -744,10 +744,15 @@ impl Editor {
                 self.caret_below = below;
             }
         }
+        let context = self.context_state(cx);
+        crate::show_context_menu(window.window_handle(), context, cx);
+    }
+
+    /// What the right-click menu shows for the current selection and clipboard.
+    pub fn context_state(&self, cx: &App) -> ContextState {
         let state = State { document_open: true, format: self.format() };
         let clipboard_has_text = cx.read_from_clipboard().and_then(|item| item.text()).is_some();
-        let context = ContextState { state, has_selection: !self.sel.is_empty(), clipboard_has_text };
-        crate::show_context_menu(window.window_handle(), context, cx);
+        ContextState { state, has_selection: !self.sel.is_empty(), clipboard_has_text }
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {

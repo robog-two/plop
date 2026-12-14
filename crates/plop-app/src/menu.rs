@@ -95,6 +95,44 @@ fn needs_document(command: Command) -> bool {
     !matches!(command, Command::About | Command::Quit)
 }
 
+/// Whether choosing this command from the right-click menu leaves the menu
+/// open. True for formatting that can be combined with other formatting, so
+/// several can be toggled in one visit. Headings are exclusive, and clipboard,
+/// comment and every other command close the menu. There is no wildcard on
+/// purpose: a new command must be classified here.
+/// Future colors, highlights, bulleted lists and numbered lists belong in the
+/// first arm.
+pub fn keeps_menu_open(command: Command) -> bool {
+    match command {
+        Command::Bold | Command::Italic => true,
+        Command::About
+        | Command::Quit
+        | Command::Close
+        | Command::Minimize
+        | Command::Zoom
+        | Command::Checkpoint
+        | Command::MoveTo
+        | Command::DocumentHistory
+        | Command::ResolvedComments
+        | Command::Open
+        | Command::ExportMarkdown
+        | Command::ExportPdf
+        | Command::Sources
+        | Command::Undo
+        | Command::Redo
+        | Command::Cut
+        | Command::Copy
+        | Command::Paste
+        | Command::SelectAll
+        | Command::RevealCodes
+        | Command::AddComment
+        | Command::ReplyToComment
+        | Command::ResolveComment
+        | Command::Heading(_)
+        | Command::BodyText => false,
+    }
+}
+
 fn is_format(command: Command) -> bool {
     matches!(command, Command::Bold | Command::Italic | Command::Heading(_) | Command::BodyText)
 }
@@ -281,6 +319,36 @@ pub fn label_keys(menus: &[Menu]) -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn combinable_inline_formats_keep_the_context_menu_open() {
+        assert!(keeps_menu_open(Command::Bold));
+        assert!(keeps_menu_open(Command::Italic));
+    }
+
+    #[test]
+    fn headings_clipboard_and_comments_close_the_context_menu() {
+        for c in [
+            Command::Heading(1),
+            Command::Heading(2),
+            Command::Heading(3),
+            Command::BodyText,
+            Command::Cut,
+            Command::Copy,
+            Command::Paste,
+            Command::AddComment,
+        ] {
+            assert!(!keeps_menu_open(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn every_context_menu_command_is_classified_and_only_inline_formats_stay_open() {
+        for i in context(true, true, State::with_document(true)) {
+            let inline = matches!(i.command, Command::Bold | Command::Italic);
+            assert_eq!(keeps_menu_open(i.command), inline, "{:?}", i.command);
+        }
+    }
+
     use super::*;
     use std::collections::HashSet;
 
