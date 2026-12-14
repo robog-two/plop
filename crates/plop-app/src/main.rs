@@ -25,7 +25,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use bubbles::BubbleHub;
-use comment_field::{CommentField, FieldEvent, Kind};
+use comment_field::{CommentField, FieldEvent, Kind as CommentKind};
 use editor::{Editor, EditorEvent};
 use gpui::{
     actions, div, point, prelude::*, px, size, Action, App, Bounds, Context, Entity, ExternalPaths,
@@ -784,7 +784,7 @@ impl Root {
         self.editor.update(cx, |e, cx| e.set_comment_marks(marks, cx));
         let Some(hub) = self.hub.clone() else { return };
         let text = self.editor.read(cx).visible_text();
-        let writing = self.field.read(cx).draft().map(|d| (d.id, d.kind == Kind::Reply, d.input.text().to_string(), d.input.cursor()));
+        let writing = self.field.read(cx).draft().map(|d| (d.id, d.kind == CommentKind::Reply, d.input.text().to_string(), d.input.cursor()));
         let cards: Vec<bubbles::CommentCard> = self
             .comments
             .active()
@@ -822,7 +822,7 @@ impl Root {
             return;
         }
         let id = self.comments.add(selection, "", unix_seconds());
-        self.field.update(cx, |field, cx| field.begin(id, Kind::New, window, cx));
+        self.field.update(cx, |field, cx| field.begin(id, CommentKind::New, window, cx));
         self.push_comments(cx);
     }
 
@@ -847,7 +847,7 @@ impl Root {
         if self.comments.get(id).map_or(true, |c| c.resolved) {
             return;
         }
-        self.field.update(cx, |field, cx| field.begin(id, Kind::Reply, window, cx));
+        self.field.update(cx, |field, cx| field.begin(id, CommentKind::Reply, window, cx));
         self.push_comments(cx);
     }
 
@@ -873,11 +873,11 @@ impl Root {
         let text = draft.input.text().trim().to_string();
         let post = post && !text.is_empty();
         let changed = match (draft.kind, post) {
-            (Kind::New, true) => self.comments.set_body(draft.id, &text),
-            (Kind::Reply, true) => self.comments.reply(draft.id, &text, unix_seconds()),
+            (CommentKind::New, true) => self.comments.set_body(draft.id, &text),
+            (CommentKind::Reply, true) => self.comments.reply(draft.id, &text, unix_seconds()),
             // The empty comment was never written to the package, unless something else saved it.
-            (Kind::New, false) => self.comments.delete(draft.id) && comments::comments_file(&self.package).exists(),
-            (Kind::Reply, false) => false,
+            (CommentKind::New, false) => self.comments.delete(draft.id) && comments::comments_file(&self.package).exists(),
+            (CommentKind::Reply, false) => false,
         };
         if had_keys {
             window.focus(&self.editor.focus_handle(cx), cx);
