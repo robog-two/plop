@@ -1,0 +1,419 @@
+//! Document comments: the data model, anchor adjustment and storage.
+//! Pure logic with no window or platform code. Comments are kept in a text
+//! file inside the document package (next to the text database and the
+//! sources folder), so they travel with the document when it is moved or
+//! saved elsewhere. Resolved comments are kept permanently.
+
+use std::fs;
+use std::io;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+/// Name of the comments file inside a document package.
+pub const FILE: &str = "comments.txt";
+const HEADER: &str = "plop-comments 1";
+
+pub fn comments_file(package: &Path) -> PathBuf {
+    package.join(FILE)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    pub body: String,
+    /// Unix seconds.
+    pub created: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comment {
+    pub id: u64,
+    /// Byte range of the document text the comment is about. Empty when
+    /// the commented text was deleted.
+    pub anchor: Range<usize>,
+    pub body: String,
+    pub replies: Vec<Reply>,
+    pub resolved: bool,
+    /// Unix seconds.
+    pub created: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommentSet {
+    comments: Vec<Comment>,
+    /// The next id to hand out. Never reused, even after a delete.
+    next_id: u64,
+}
+
+impl CommentSet {
+    pub fn new() -> Self {
+        Self { comments: Vec::new(), next_id: 1 }
+    }
+
+    pub fn add(&mut self, anchor: Range<usize>, body: &str, now: i64) -> u64 {
+        let id = self.next_id.max(1);
+        self.next_id = id + 1;
+        self.comments.push(Comment {
+            id,
+            anchor,
+            body: body.to_string(),
+            replies: Vec::new(),
+            resolved: false,
+            created: now,
+        });
+        id
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Comment> {
+        self.comments.iter().find(|c| c.id == id)
+    }
+
+    fn get_mut(&mut self, id: u64) -> Option<&mut Comment> {
+        self.comments.iter_mut().find(|c| c.id == id)
+    }
+
+    /// Returns false when there is no such comment.
+    pub fn reply(&mut self, id: u64, body: &str, now: i64) -> bool {
+        match self.get_mut(id) {
+            Some(c) => {
+                c.replies.push(Reply { body: body.to_string(), created: now });
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn resolve(&mut self, id: u64) -> bool {
+        self.set_resolved(id, true)
+    }
+
+    pub fn reopen(&mut self, id: u64) -> bool {
+        self.set_resolved(id, false)
+    }
+
+    fn set_resolved(&mut self, id: u64, resolved: bool) -> bool {
+        match self.get_mut(id) {
+            Some(c) => {
+                c.resolved = resolved;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn delete(&mut self, id: u64) -> bool {
+        let before = self.comments.len();
+        self.comments.retain(|c| c.id != id);
+        self.comments.len() != before
+    }
+
+    pub fn len(&self) -> usize {
+        self.comments.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.comments.is_empty()
+    }
+
+    /// Open comments, in the order they were added.
+    pub fn active(&self) -> Vec<&Comment> {
+        self.comments.iter().filter(|c| !c.resolved).collect()
+    }
+
+    /// Resolved comments, in the order they were added.
+    pub fn resolved(&self) -> Vec<&Comment> {
+        self.comments.iter().filter(|c| c.resolved).collect()
+    }
+
+    /// Keeps anchors on their text after an edit that replaced `removed_len`
+    /// bytes at `start` with `inserted_len` new bytes. Anchors after the edit
+    /// shift, anchors around it grow or shrink, and an anchor whose text was
+    /// fully deleted becomes an empty range at the edit point (kept).
+    pub fn apply_edit(&mut self, start: usize, removed_len: usize, inserted_len: usize) {
+        for c in &mut self.comments {
+            c.anchor = adjust(&c.anchor, start, removed_len, inserted_len);
+        }
+    }
+}
+
+fn adjust(anchor: &Range<usize>, start: usize, removed: usize, inserted: usize) -> Range<usize> {
+    let end = start + removed;
+    // The edit covers the whole anchored text: collapse to the edit point.
+    if removed > 0 && anchor.start >= start && anchor.end <= end {
+        return start..start;
+    }
+    // A position at the edit start moves with the new text only for an
+    // anchor start (text typed before the anchor pushes it along), not for
+    // an anchor end (typing right after the anchor does not extend it).
+    let map_start = |p: usize| {
+        if p < start {
+            p
+        } else if p >= end {
+            p - removed + inserted
+        } else {
+            start
+        }
+    };
+    let map_end = |p: usize| {
+        if p <= start {
+            p
+        } else if p >= end {
+            p - removed + inserted
+        } else {
+            start
+        }
+    };
+    map_start(anchor.start)..map_end(anchor.end)
+}
+
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// One line per comment or reply; replies follow their comment:
+///   c <id> <start> <end> <resolved 0|1> <created> <body>
+///   r <created> <body>
+pub fn serialize(set: &CommentSet) -> String {
+    let mut out = format!("{HEADER}\nnext {}\n", set.next_id.max(1));
+    for c in &set.comments {
+        out.push_str(&format!(
+            "c {} {} {} {} {} {}\n",
+            c.id,
+            c.anchor.start,
+            c.anchor.end,
+            u8::from(c.resolved),
+            c.created,
+            escape(&c.body)
+        ));
+        for r in &c.replies {
+            out.push_str(&format!("r {} {}\n", r.created, escape(&r.body)));
+        }
+    }
+    out
+}
+
+/// Reads what `serialize` wrote. Unknown or damaged lines are skipped so one
+/// bad line never loses the other comments. Returns None when the header is
+/// missing.
+pub fn parse(text: &str) -> Option<CommentSet> {
+    let mut lines = text.lines();
+    if lines.next()? != HEADER {
+        return None;
+    }
+    let mut set = CommentSet::new();
+    let mut next = 1;
+    for line in lines {
+        if let Some(rest) = line.strip_prefix("next ") {
+            next = rest.trim().parse().unwrap_or(next);
+        } else if let Some(rest) = line.strip_prefix("c ") {
+            let mut parts = rest.splitn(6, ' ');
+            let id = parts.next().and_then(|p| p.parse::<u64>().ok());
+            let start = parts.next().and_then(|p| p.parse::<usize>().ok());
+            let end = parts.next().and_then(|p| p.parse::<usize>().ok());
+            let resolved = parts.next().map(|p| p == "1");
+            let created = parts.next().and_then(|p| p.parse::<i64>().ok());
+            let body = parts.next().map(unescape);
+            if let (Some(id), Some(start), Some(end), Some(resolved), Some(created), Some(body)) =
+                (id, start, end, resolved, created, body)
+            {
+                set.comments.push(Comment {
+                    id,
+                    anchor: start..end.max(start),
+                    body,
+                    replies: Vec::new(),
+                    resolved,
+                    created,
+                });
+            }
+        } else if let Some(rest) = line.strip_prefix("r ") {
+            let mut parts = rest.splitn(2, ' ');
+            let created = parts.next().and_then(|p| p.parse::<i64>().ok());
+            let body = parts.next().map(unescape);
+            if let (Some(created), Some(body), Some(last)) = (created, body, set.comments.last_mut()) {
+                last.replies.push(Reply { body, created });
+            }
+        }
+    }
+    // Never hand out an id that is already in use.
+    let highest = set.comments.iter().map(|c| c.id).max().unwrap_or(0);
+    set.next_id = next.max(highest + 1);
+    Some(set)
+}
+
+/// Loads the comments of a package. A missing or unreadable file is an empty set.
+pub fn load(package: &Path) -> CommentSet {
+    fs::read_to_string(comments_file(package))
+        .ok()
+        .and_then(|text| parse(&text))
+        .unwrap_or_else(CommentSet::new)
+}
+
+/// Writes the comments next to the document, replacing the file in one step.
+pub fn save(package: &Path, set: &CommentSet) -> io::Result<()> {
+    let target = comments_file(package);
+    let temp = package.join(format!("{FILE}.new"));
+    fs::write(&temp, serialize(set))?;
+    fs::rename(temp, target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_gives_increasing_ids_that_are_never_reused() {
+        let mut s = CommentSet::new();
+        let a = s.add(0..3, "one", 10);
+        let b = s.add(4..6, "two", 11);
+        assert!(b > a);
+        assert!(s.delete(b));
+        let c = s.add(0..1, "three", 12);
+        assert!(c > b);
+        assert!(!s.delete(99));
+    }
+
+    #[test]
+    fn replies_attach_to_their_comment() {
+        let mut s = CommentSet::new();
+        let a = s.add(0..3, "q", 1);
+        assert!(s.reply(a, "answer", 2));
+        assert!(!s.reply(77, "lost", 3));
+        assert_eq!(s.get(a).unwrap().replies, vec![Reply { body: "answer".into(), created: 2 }]);
+    }
+
+    #[test]
+    fn resolve_and_reopen_move_between_views_and_keep_the_comment() {
+        let mut s = CommentSet::new();
+        let a = s.add(0..3, "q", 1);
+        let b = s.add(5..8, "r", 2);
+        assert!(s.resolve(a));
+        assert_eq!(s.active().iter().map(|c| c.id).collect::<Vec<_>>(), vec![b]);
+        assert_eq!(s.resolved().iter().map(|c| c.id).collect::<Vec<_>>(), vec![a]);
+        assert!(s.reopen(a));
+        assert_eq!(s.active().len(), 2);
+        assert!(s.resolved().is_empty());
+    }
+
+    fn one(range: Range<usize>) -> CommentSet {
+        let mut s = CommentSet::new();
+        s.add(range, "x", 0);
+        s
+    }
+
+    fn anchor(s: &CommentSet) -> Range<usize> {
+        s.comments[0].anchor.clone()
+    }
+
+    #[test]
+    fn an_edit_before_the_anchor_shifts_it() {
+        let mut s = one(10..15);
+        s.apply_edit(2, 0, 4);
+        assert_eq!(anchor(&s), 14..19);
+        s.apply_edit(0, 3, 0);
+        assert_eq!(anchor(&s), 11..16);
+        // Typing right at the anchor start pushes it along.
+        s.apply_edit(11, 0, 2);
+        assert_eq!(anchor(&s), 13..18);
+    }
+
+    #[test]
+    fn an_edit_after_the_anchor_leaves_it_alone() {
+        let mut s = one(10..15);
+        s.apply_edit(15, 0, 5);
+        assert_eq!(anchor(&s), 10..15);
+        s.apply_edit(20, 3, 1);
+        assert_eq!(anchor(&s), 10..15);
+    }
+
+    #[test]
+    fn an_edit_inside_the_anchor_grows_or_shrinks_it() {
+        let mut s = one(10..20);
+        s.apply_edit(12, 0, 3);
+        assert_eq!(anchor(&s), 10..23);
+        s.apply_edit(12, 5, 0);
+        assert_eq!(anchor(&s), 10..18);
+        // Overlapping the start trims the front.
+        s.apply_edit(8, 4, 0);
+        assert_eq!(anchor(&s), 8..14);
+        // Overlapping the end trims the back.
+        s.apply_edit(12, 6, 0);
+        assert_eq!(anchor(&s), 8..12);
+    }
+
+    #[test]
+    fn deleting_the_whole_anchor_keeps_an_empty_comment() {
+        let mut s = one(10..15);
+        s.apply_edit(8, 10, 0);
+        assert_eq!(anchor(&s), 8..8);
+        assert_eq!(s.len(), 1);
+        // Replacing exactly the anchored text also collapses it.
+        let mut s = one(10..15);
+        s.apply_edit(10, 5, 2);
+        assert_eq!(anchor(&s), 10..10);
+    }
+
+    #[test]
+    fn serialization_round_trips_with_awkward_text() {
+        let mut s = CommentSet::new();
+        let a = s.add(3..9, "line one\nline two \\ back\r\nslash", 100);
+        s.add(0..0, "", 101);
+        s.reply(a, "reply\nwith lines", 102);
+        s.reply(a, "", 103);
+        s.resolve(a);
+        let text = serialize(&s);
+        let back = parse(&text).unwrap();
+        assert_eq!(back, s);
+        assert!(parse("nonsense").is_none());
+    }
+
+    #[test]
+    fn a_damaged_line_is_skipped_and_ids_stay_fresh() {
+        let text = format!("{HEADER}\nnext 1\nc 4 0 2 0 5 ok\nc broken\nr 6 reply\n");
+        let mut s = parse(&text).unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.get(4).unwrap().replies.len(), 1);
+        assert!(s.add(0..1, "n", 0) > 4);
+    }
+
+    #[test]
+    fn comments_persist_in_the_package_including_after_resolve() {
+        let dir = std::env::temp_dir().join(format!("plop-comments-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(load(&dir).is_empty());
+        let mut s = CommentSet::new();
+        let a = s.add(1..4, "keep me", 7);
+        save(&dir, &s).unwrap();
+        s.resolve(a);
+        save(&dir, &s).unwrap();
+        let back = load(&dir);
+        assert_eq!(back, s);
+        assert_eq!(back.resolved().len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

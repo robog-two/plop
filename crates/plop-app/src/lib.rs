@@ -2,6 +2,7 @@
 
 pub mod about;
 pub mod bubble_layout;
+pub mod comments;
 pub mod droplet;
 pub mod edges;
 pub mod fonts;
