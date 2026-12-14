@@ -124,9 +124,11 @@ fn numbers_follow_the_paragraphs_of_a_document() {
 }
 
 #[test]
-fn a_pasted_fragment_never_brings_list_tags() {
+fn a_pasted_fragment_keeps_list_tags_and_still_drops_unknown_ones() {
     let metadata = format!("{}<Bullet>ab</Bullet>", styling::clip_metadata(""));
-    assert_eq!(styling::fragment_from_clip(Some(&metadata), "ab"), Some("ab".to_string()));
+    assert_eq!(styling::fragment_from_clip(Some(&metadata), "ab"), Some("<Bullet>ab</Bullet>".to_string()));
+    let metadata = format!("{}<Foo><Number>ab</Number></Foo>", styling::clip_metadata(""));
+    assert_eq!(styling::fragment_from_clip(Some(&metadata), "ab"), Some("<Number>ab</Number>".to_string()));
 }
 
 #[test]
