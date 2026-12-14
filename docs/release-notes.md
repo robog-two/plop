@@ -1,3 +1,7 @@
+## 0.3.7
+
+The Format menu now has Bulleted List and Numbered List, with the markers hanging in the margin, and Return and Backspace carry on or end a list the way you would expect. Lists have one level for now, they stay open in the right-click menu like Bold and Italic, and they come through in Markdown and PDF exports.
+
 ## 0.3.6
 
 Comments now have a glossy yellow look, keep their text inside the bubble and scroll when they get long, and Add Comment is in the right-click menu. The status message while sources are processed now floats in the bottom center on a soft glow instead of taking a whole strip, and Bold and Italic keep the right-click menu open so you can combine them.
