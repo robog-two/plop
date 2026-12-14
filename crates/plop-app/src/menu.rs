@@ -632,7 +632,8 @@ mod tests {
     fn style_items_are_disabled_while_codes_are_revealed_but_clipboard_items_stay() {
         let state = State { document_open: true, format: Format { enabled: false, bold: true, italic: true, heading: Some(1), selection: false, in_comment: false } };
         for i in context(true, true, state) {
-            let style = matches!(i.command, Command::Bold | Command::Italic | Command::Heading(_) | Command::BodyText);
+            // Add Comment needs a selection in the state, which this one lacks.
+            let style = matches!(i.command, Command::Bold | Command::Italic | Command::Heading(_) | Command::BodyText | Command::AddComment);
             assert_eq!(i.enabled, !style, "{:?}", i.command);
             assert!(!i.checked || !style);
         }
