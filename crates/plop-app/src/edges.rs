@@ -5,9 +5,9 @@
 //! so it needs no window.
 
 /// Height of each bar, about a regular macOS title bar.
-pub const BAR_HEIGHT: f32 = 30.0;
+pub const BAR_HEIGHT: f32 = 38.0;
 /// Space between a bar and the text next to it.
-pub const BAR_GAP: f32 = 12.0;
+pub const BAR_GAP: f32 = 24.0;
 
 /// A bar's top edge and height, in editor coordinates (unscrolled). The top
 /// is negative for the Beginning bar when the editor starts below the window top.
@@ -25,19 +25,20 @@ pub struct Edges {
     pub max_scroll: f32,
 }
 
-/// Where the text starts, below the Beginning bar.
-pub fn text_top() -> f32 {
-    BAR_HEIGHT + BAR_GAP
+/// Where the text starts (editor coordinates). The Beginning bar starts
+/// `top_inset` above the editor's top, so the visible gap is `BAR_GAP`.
+pub fn text_top(top_inset: f32) -> f32 {
+    BAR_HEIGHT + BAR_GAP - top_inset
 }
 
 /// `content_height` is the bottom of the last paragraph plus its gap, measured
-/// from the text top. `top_inset` and `bottom_inset` are how far the editor is
+/// from `text_top(top_inset)`. `top_inset` and `bottom_inset` are how far the editor is
 /// from the window's top and bottom edges. A short document puts the End bar
 /// at the window bottom.
 pub fn edges(content_height: f32, view_height: f32, top_inset: f32, bottom_inset: f32) -> Edges {
     let begin = Bar { top: -top_inset, height: BAR_HEIGHT };
     let window_bottom = view_height + bottom_inset;
-    let end_top = (text_top() + content_height).max(window_bottom - BAR_HEIGHT);
+    let end_top = (text_top(top_inset) + content_height).max(window_bottom - BAR_HEIGHT);
     let end = Bar { top: end_top, height: BAR_HEIGHT };
     let max_scroll = (end_top + BAR_HEIGHT - window_bottom).max(0.0);
     Edges { begin, end, max_scroll }
@@ -69,8 +70,28 @@ mod tests {
     #[test]
     fn tall_document_puts_end_bar_after_the_text() {
         let e = edges(2000.0, V, TOP, BOTTOM);
-        assert_eq!(e.end.top, text_top() + 2000.0);
-        assert_eq!(e.max_scroll, text_top() + 2000.0 + BAR_HEIGHT - V);
+        assert_eq!(e.end.top, text_top(TOP) + 2000.0);
+        assert_eq!(e.max_scroll, text_top(TOP) + 2000.0 + BAR_HEIGHT - V);
+    }
+
+    #[test]
+    fn gap_below_the_begin_bar_is_bar_gap_at_any_top_inset() {
+        for inset in [0.0, TOP] {
+            let visible_bottom = -inset + BAR_HEIGHT;
+            let gap = text_top(inset) - visible_bottom;
+            assert!((gap - BAR_GAP).abs() < 1e-3, "inset {inset}: gap {gap}");
+        }
+    }
+
+    #[test]
+    fn end_bar_sits_flush_with_the_window_bottom_for_a_short_document() {
+        for inset in [0.0, TOP] {
+            for bottom in [0.0, 10.0] {
+                let e = edges(50.0, V, inset, bottom);
+                assert_eq!(e.end.top + e.end.height, V + bottom);
+                assert_eq!(e.max_scroll, 0.0);
+            }
+        }
     }
 
     #[test]

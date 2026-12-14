@@ -144,6 +144,8 @@ struct LayoutKey {
     color: Hsla,
     marked: Option<Range<usize>>,
     waiting: Option<(usize, u8)>,
+    /// The text starts lower or higher with the editor's top inset.
+    top_inset: f32,
 }
 
 struct Layout {
@@ -1004,9 +1006,10 @@ impl Element for EditorElement {
             (e.doc.clone(), e.theme, e.marked.clone(), waiting)
         };
 
+        let (top_inset, _) = window_insets(bounds, window);
         let key = LayoutKey {
             width: bounds.size.width, font: text_style.font(), size: base_size,
-            scale: window.scale_factor(), color: theme.text, marked, waiting,
+            scale: window.scale_factor(), color: theme.text, marked, waiting, top_inset,
         };
         let cached = self.editor.read(cx).layout.as_ref()
             .is_some_and(|l| Arc::ptr_eq(&l.doc, &doc) && l.key == key);
@@ -1015,7 +1018,7 @@ impl Element for EditorElement {
             // Shape each paragraph, wrapped to the width of the view.
             let mut paras = Vec::new();
             let mut rows = Vec::new();
-            let mut top = px(edges::text_top());
+            let mut top = px(edges::text_top(top_inset));
             for p in doc.paragraphs() {
                 let level = match waiting {
                     Some((at, level)) if p.vis.is_empty() && p.vis.start == at => level,
@@ -1088,7 +1091,7 @@ impl Element for EditorElement {
                 layout.bounds = bounds;
                 let content_height = layout.content_height;
                 let (top_inset, bottom_inset) = window_insets(bounds, window);
-                let max = px(edges::edges((content_height - px(edges::text_top())).into(), bounds.size.height.into(), top_inset, bottom_inset).max_scroll);
+                let max = px(edges::edges((content_height - px(edges::text_top(top_inset))).into(), bounds.size.height.into(), top_inset, bottom_inset).max_scroll);
                 if e.keep_cursor_visible {
                     e.keep_cursor_visible = false;
                     if let Some((p, lh)) = e.point_of(cursor_at, caret_below) {
@@ -1216,7 +1219,7 @@ impl EditorElement {
         let theme = self.editor.read(cx).theme;
         let view: f32 = bounds.size.height.into();
         let (top_inset, bottom_inset) = window_insets(bounds, window);
-        let e = edges::edges((content_height - px(edges::text_top())).into(), view, top_inset, bottom_inset);
+        let e = edges::edges((content_height - px(edges::text_top(top_inset))).into(), view, top_inset, bottom_inset);
         let width = window.viewport_size().width;
         for bar in [e.begin, e.end] {
             let Some(top) = edges::on_screen(bar, scroll_y.into(), view, top_inset, bottom_inset) else { continue };

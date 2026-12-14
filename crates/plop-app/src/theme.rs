@@ -62,3 +62,30 @@ impl Theme {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG relative luminance of a color.
+    fn luminance(color: Hsla) -> f32 {
+        let c = color.to_rgb();
+        let linear = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+    }
+
+    /// WCAG contrast ratio, from 1.0 to 21.0.
+    fn contrast(a: Hsla, b: Hsla) -> f32 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn bar_contrasts_with_background_in_both_themes() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let theme = Theme::for_appearance(appearance);
+            let ratio = contrast(theme.bar, theme.background);
+            assert!(ratio >= 3.0, "{appearance:?}: bar contrast {ratio:.2} is below 3.0");
+        }
+    }
+}
