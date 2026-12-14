@@ -17,6 +17,7 @@ mod snapshot;
 mod theme;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -86,12 +87,13 @@ pub struct Root {
     index: Option<DocIndex>,
     moving: bool,
     anchors: Vec<editor::Anchor>,
-    /// Counts searches asked for and edits, so an answer that comes after
-    /// either is thrown away.
-    search_seq: u64,
+    // Only one worker per document measures text or runs the model at a time.
+    search_worker: Arc<futures::lock::Mutex<card::LayoutCache>>,
+    // Replacing this invalidates pending timers, worker jobs and replies.
+    search_ticket: Arc<()>,
     last_key: Option<Instant>,
     /// The paragraphs of the last search, to see whether scrolling changed them.
-    last_search: Option<Vec<(usize, String)>>,
+    last_search: Option<Vec<usize>>,
     refresh_wanted: bool,
     last_refresh: Instant,
     index_status: Option<String>,
@@ -398,7 +400,8 @@ impl Root {
             index,
             moving: false,
             anchors: Vec::new(),
-            search_seq: 0,
+            search_worker: Default::default(),
+            search_ticket: Arc::new(()),
             last_key: None,
             last_search: None,
             refresh_wanted: true,
@@ -461,7 +464,7 @@ impl Root {
     /// index, which can take as long as a batch.
     #[must_use]
     fn close_index(&mut self, cx: &mut Context<Self>) -> Option<DocIndex> {
-        self.search_seq += 1;
+        self.search_ticket = Arc::new(());
         if let Some(hub) = self.hub.clone() {
             hub.update(cx, |h, cx| {
                 h.set_searcher(None);
@@ -472,6 +475,7 @@ impl Root {
         self.indexing.clear();
         self.index_failures.clear();
         self.last_search = None;
+        self.search_worker = Default::default();
         self.index.take()
     }
 
@@ -591,38 +595,36 @@ impl Root {
         }
     }
 
-    /// The paragraphs on screen that are worth searching for, with their numbers.
-    fn visible_paragraphs(&self, cx: &App) -> Vec<(usize, String)> {
-        let editor = self.editor.read(cx);
-        let texts: Vec<&str> = editor.visible_text().split('\n').collect();
-        let shown: Vec<(usize, String)> = self
-            .anchors
-            .iter()
-            .enumerate()
+    // Edits invalidate last_search separately. Pixel-only scrolling needs
+    // neither document text nor a new timer.
+    fn visible_rows(&self) -> Vec<usize> {
+        self.anchors.iter().enumerate()
             .filter(|(_, a)| a.top.is_some() && !a.heading && !a.empty)
-            .filter_map(|(i, _)| texts.get(i).map(|t| (i, t.to_string())))
-            .collect();
-        related::worth_searching(shown)
+            .map(|(i, _)| i).collect()
     }
 
-    /// The paragraphs on screen changed because of scrolling or a window resize.
     fn scrolled(&mut self, cx: &mut Context<Self>) {
-        if self.index.is_none() || self.last_search.as_ref() == Some(&self.visible_paragraphs(cx)) {
+        if self.index.is_none() {
             return;
         }
+        let rows = self.visible_rows();
+        if self.last_search.as_ref() == Some(&rows) {
+            return;
+        }
+        self.last_search = Some(rows);
         let wait = self.last_key.map_or(Duration::ZERO, |k| (RETURN_DELAY + Duration::from_millis(50)).saturating_sub(k.elapsed()));
-        self.schedule_search(wait.max(Duration::from_millis(250)), cx);
+        self.schedule_search(wait.max(Duration::from_millis(8)), cx);
     }
 
     /// Looks for passages after `delay`, unless something newer is asked for
     /// or the text changes first.
     fn schedule_search(&mut self, delay: Duration, cx: &mut Context<Self>) {
-        self.search_seq += 1;
-        let seen = self.search_seq;
+        self.search_ticket = Arc::new(());
+        let seen = Arc::downgrade(&self.search_ticket);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             this.update(cx, |this, cx| {
-                if this.search_seq == seen {
+                if seen.strong_count() != 0 {
                     this.search(cx);
                 }
             })
@@ -638,23 +640,41 @@ impl Root {
         if self.model.status() != ModelStatus::Ready {
             return;
         }
-        let paragraphs = self.visible_paragraphs(cx);
-        self.last_search = Some(paragraphs.clone());
-        let seen = self.search_seq;
+        let rows = self.visible_rows();
+        let mut lines = self.editor.read(cx).visible_text().split('\n').enumerate();
+        let paragraphs = rows.iter().filter_map(|&row| {
+            lines.find(|(i, _)| *i == row).map(|(i, text)| (i, text.to_owned()))
+        }).collect();
+        self.last_search = Some(rows);
+        let seen = Arc::downgrade(&self.search_ticket);
         let searcher = index.searcher();
+        let ticket = seen.clone();
+        let worker = self.search_worker.clone();
         let task = cx.background_executor().spawn(async move {
-            if paragraphs.is_empty() {
-                return Ok(Vec::new());
+            let mut layouts = worker.lock().await;
+            let current = || ticket.strong_count() != 0;
+            let paragraphs = related::worth_searching(paragraphs);
+            let found = related::find_while_current(&searcher, &paragraphs, current)?;
+            let mut prepared = Vec::new();
+            for r in found {
+                if !current() {
+                    break;
+                }
+                let layout = layouts.get(&r.hit.source_title, &r.hit.text);
+                prepared.push((r, layout));
             }
-            related::find_related(&searcher, &paragraphs)
+            Ok::<_, plop_index::IndexError>(prepared)
         });
         cx.spawn(async move |this, cx| {
             let found = task.await;
             this.update(cx, |this, cx| {
-                if this.search_seq != seen {
+                if seen.strong_count() == 0 {
                     return;
                 }
-                let (Ok(found), Some(hub)) = (found, this.hub.clone()) else { return };
+                let (Ok(found), Some(hub)) = (found, this.hub.clone()) else {
+                    this.last_search = None;
+                    return;
+                };
                 hub.update(cx, |h, cx| h.set_related(found, cx));
             })
             .ok();

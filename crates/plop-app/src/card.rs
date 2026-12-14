@@ -17,6 +17,24 @@ use plop_app::strings::t;
 use crate::glass::{self, Block};
 use crate::theme::Theme;
 
+/// Wrapped lines survive viewport changes. The hub refits them to its screen.
+#[derive(Default)]
+pub struct LayoutCache(std::collections::VecDeque<(String, String, Layout)>);
+
+impl LayoutCache {
+    pub fn get(&mut self, title: &str, text: &str) -> Layout {
+        if let Some((_, _, cached)) = self.0.iter().find(|(t, p, _)| t == title && p == text) {
+            return cached.clone();
+        }
+        let measured = layout(title, text, plop_app::bubble_layout::POPOVER_MAX_HEIGHT);
+        if self.0.len() >= 32 {
+            self.0.pop_front();
+        }
+        self.0.push_back((title.to_owned(), text.to_owned(), measured.clone()));
+        measured
+    }
+}
+
 pub struct CardPictures {
     pub face: Arc<RenderImage>,
     pub content: Arc<RenderImage>,

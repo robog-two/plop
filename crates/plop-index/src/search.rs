@@ -49,6 +49,8 @@ struct Entry {
 struct Cache {
     data_version: i64,
     loaded: bool,
+    // Scrolling usually introduces just one new paragraph. Keep misses too.
+    recent: std::collections::VecDeque<((String, usize), Vec<Hit>)>,
     entries: Vec<Entry>,
 }
 
@@ -62,12 +64,13 @@ pub struct Searcher {
 impl Searcher {
     pub fn open(db_path: &Path, embedder: Arc<dyn Embedder>) -> Result<Searcher> {
         let conn = db::open(db_path)?;
-        Ok(Searcher { conn: Mutex::new(conn), embedder, cache: Mutex::new(Cache { data_version: -1, loaded: false, entries: Vec::new() }), min_score: MIN_SCORE })
+        Ok(Searcher { conn: Mutex::new(conn), embedder, cache: Mutex::new(Cache { data_version: -1, loaded: false, recent: Default::default(), entries: Vec::new() }), min_score: MIN_SCORE })
     }
 
     /// Uses another cutoff than `MIN_SCORE`. The fake embedder in tests scores
     /// far lower than the real model does.
     pub fn with_min_score(mut self, min_score: f32) -> Searcher {
+        self.cache.get_mut().unwrap().recent.clear();
         self.min_score = min_score;
         self
     }
@@ -80,6 +83,17 @@ impl Searcher {
         let queries: Vec<&Query> = queries.iter().filter(|q| !q.text.trim().is_empty() && q.max_hits > 0).collect();
         if queries.is_empty() || total_cap == 0 {
             return Ok(Vec::new());
+        }
+        // Single-query results depend only on the text, effective limit,
+        // index version and dismissals. Never hold the database while embedding.
+        let key = (queries.len() == 1).then(|| (queries[0].text.clone(), queries[0].max_hits.min(total_cap)));
+        if let Some(key) = &key {
+            let conn = self.conn.lock().unwrap();
+            let mut cache = self.cache.lock().unwrap();
+            self.refresh(&conn, &mut cache)?;
+            if let Some((_, hits)) = cache.recent.iter().find(|(k, _)| k == key) {
+                return Ok(hits.clone());
+            }
         }
         let texts: Vec<&str> = queries.iter().map(|q| q.text.as_str()).collect();
         let vectors = self.embedder.embed(&texts)?;
@@ -121,6 +135,13 @@ impl Searcher {
                 hits.push(Hit { passage_id: id, text, source_title, source_path, locator, score });
             }
         }
+        if let Some(key) = key {
+            let mut cache = self.cache.lock().unwrap();
+            if cache.recent.len() >= 64 {
+                cache.recent.pop_front();
+            }
+            cache.recent.push_back((key, hits.clone()));
+        }
         Ok(hits)
     }
 
@@ -131,6 +152,7 @@ impl Searcher {
             "INSERT OR IGNORE INTO dismissal (query_hash, passage_id) VALUES (?1, ?2)",
             params![hash_text(query_text), passage_id],
         )?;
+        self.cache.lock().unwrap().recent.retain(|((text, _), _)| text != query_text);
         Ok(())
     }
 
@@ -150,6 +172,7 @@ impl Searcher {
             Ok(Entry { passage_id: r.get(0)?, parent_id: r.get(1)?, vector: blob.into_iter().map(|b| b as i8).collect() })
         })?;
         cache.entries = rows.collect::<std::result::Result<Vec<_>, _>>()?.into_iter().filter(|e| e.vector.len() == DIM).collect();
+        cache.recent.clear();
         cache.data_version = version;
         cache.loaded = true;
         Ok(())

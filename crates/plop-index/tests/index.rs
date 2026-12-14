@@ -51,6 +51,27 @@ impl Embedder for Limited {
 }
 
 #[test]
+fn scrolling_back_reuses_hits_and_misses_until_the_index_changes() {
+    let dir = temp("scroll");
+    let e = Arc::new(FakeEmbedder::new());
+    let (ix, _rx) = start(&dir, e.clone());
+    let s = Searcher::open(&db_path(&dir), e.clone()).unwrap().with_min_score(0.3);
+    let coffee = [Query::new("does coffee caffeine improve alertness")];
+    assert!(s.search(&coffee, 5).unwrap().is_empty());
+    let calls = e.calls();
+    assert!(s.search(&coffee, 5).unwrap().is_empty());
+    assert_eq!(e.calls(), calls);
+    ix.add_file(&write(&dir, "in/coffee.txt", COFFEE));
+    ix.wait_idle();
+    let hits = s.search(&coffee, 5).unwrap();
+    assert!(!hits.is_empty());
+    s.search(&[Query::new("a different paragraph")], 5).unwrap();
+    let calls = e.calls();
+    assert_eq!(s.search(&coffee, 5).unwrap(), hits);
+    assert_eq!(e.calls(), calls);
+}
+
+#[test]
 fn an_indexed_text_file_is_found_by_a_related_query() {
     let dir = temp("find");
     let file = write(&dir, "in/coffee.txt", COFFEE);

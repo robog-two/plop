@@ -115,30 +115,34 @@ pub fn look(p: f32, reduce_motion: bool) -> Look {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HoverGate {
     over: bool,
-    left_at: Option<f64>,
+    close_at: Option<f64>,
 }
 
 impl HoverGate {
     pub fn enter(&mut self) {
         self.over = true;
-        self.left_at = None;
+        self.close_at = None;
     }
 
     pub fn leave(&mut self, now: f64) {
+        self.leave_after(now, GRACE_MS);
+    }
+
+    pub fn leave_after(&mut self, now: f64, grace: f64) {
         if self.over {
             self.over = false;
-            self.left_at = Some(now);
+            self.close_at = Some(now + grace);
         }
     }
 
     /// Should the text be open.
     pub fn wants_open(&self, now: f64) -> bool {
-        self.over || self.left_at.is_some_and(|t| now - t < GRACE_MS)
+        self.over || self.close_at.is_some_and(|t| now < t)
     }
 
     /// When to look again, if the pointer is away and the grace is running.
     pub fn recheck_at(&self) -> Option<f64> {
-        self.left_at.map(|t| t + GRACE_MS)
+        self.close_at
     }
 
     pub fn is_over(&self) -> bool {
@@ -272,6 +276,26 @@ mod tests {
         assert!(g.wants_open(100.0 + GRACE_MS - 1.0));
         assert!(!g.wants_open(100.0 + GRACE_MS));
         assert_eq!(g.recheck_at(), Some(100.0 + GRACE_MS));
+    }
+
+    #[test]
+    fn a_fast_exit_reverses_before_opening_finishes_and_reentry_is_continuous() {
+        let mut g = HoverGate::default();
+        let mut t = Transition::default();
+        g.enter();
+        t.retarget(0.0, true, false);
+        g.leave_after(40.0, 32.0);
+        assert!(g.wants_open(71.0));
+        assert!(!g.wants_open(72.0));
+        let before = t.progress(72.0);
+        t.retarget(72.0, false, false);
+        assert_eq!(t.progress(72.0), before);
+        let returning = t.progress(90.0);
+        assert!(returning < before);
+        g.enter();
+        t.retarget(90.0, g.wants_open(90.0), false);
+        assert_eq!(t.progress(90.0), returning);
+        assert_eq!(t.progress(400.0), 1.0);
     }
 
     #[test]

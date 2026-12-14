@@ -85,6 +85,7 @@ pub fn set_frame(window: NsWindow, rect: &Rect) {
 
 /// A frame and visibility waiting to be applied to one window.
 struct Pending {
+    redraw_on_resize: bool,
     window: usize,
     frame: Option<Rect>,
     visible: Option<bool>,
@@ -106,6 +107,54 @@ pub fn queue_frame(window: NsWindow, rect: &Rect) {
     queue(window, Some(*rect), None);
 }
 
+/// Resize the Metal drawable and present the first frame at the new size in
+/// one transaction. Otherwise the compositor can stretch the old blue droplet
+/// across the card (or squeeze the card into the droplet) for one refresh.
+pub fn queue_bubble_resize(window: NsWindow, rect: &Rect) {
+    queue_frame(window, rect);
+    PENDING.with(|p| {
+        if let Some(entry) = p.borrow_mut().iter_mut().find(|e| e.window == window as usize) {
+            entry.redraw_on_resize = true;
+        }
+    });
+}
+
+// NSViewLayerContentsPlacement. Pin the previous drawable to the corner
+// that moves least, so even a retained frame stays on the droplet's side.
+fn resize_corner(old: Rect, new: Rect) -> isize {
+    let right = (old.right() - new.right()).abs() < (old.x - new.x).abs();
+    let bottom = (old.bottom() - new.bottom()).abs() < (old.y - new.y).abs();
+    match (right, bottom) {
+        (true, false) => 5,   // TopRight
+        (true, true) => 7,    // BottomRight
+        (false, true) => 9,   // BottomLeft
+        (false, false) => 11, // TopLeft
+    }
+}
+
+fn resize_bubble(window: NsWindow, rect: &Rect) {
+    unsafe {
+        let content: *mut AnyObject = msg_send![window, contentView];
+        let views: *mut AnyObject = msg_send![content, subviews];
+        let view: *mut AnyObject = msg_send![views, firstObject];
+        if view.is_null() {
+            return set_frame(window, rect);
+        }
+        let _: () = msg_send![class!(CATransaction), begin];
+        let _: () = msg_send![class!(CATransaction), setDisableActions: Bool::YES];
+        let corner = resize_corner(frame(window), *rect);
+        let _: () = msg_send![view, setLayerContentsPlacement: corner];
+        let _: () = msg_send![window, setFrame: to_ns(rect), display: Bool::NO, animate: Bool::NO];
+        // GPUI's displayLayer: presents synchronously with this transaction.
+        let layer: *mut AnyObject = msg_send![view, layer];
+        if !layer.is_null() {
+            let _: () = msg_send![layer, setNeedsDisplay];
+            let _: () = msg_send![layer, displayIfNeeded];
+        }
+        let _: () = msg_send![class!(CATransaction), commit];
+    }
+}
+
 /// Adds a request to the list. A window already on the list keeps one entry
 /// holding the latest frame and the latest visibility. Returns true when the
 /// request started a new entry.
@@ -117,7 +166,7 @@ fn merge(list: &mut Vec<Pending>, window: usize, frame: Option<Rect>, visible: O
             false
         }
         None => {
-            list.push(Pending { window, frame, visible });
+            list.push(Pending { window, frame, visible, redraw_on_resize: false });
             true
         }
     }
@@ -145,7 +194,11 @@ extern "C" fn flush_pending(_: *mut c_void) {
     for entry in list {
         let window = entry.window as NsWindow;
         if let Some(rect) = entry.frame {
-            set_frame(window, &rect);
+            if entry.redraw_on_resize {
+                resize_bubble(window, &rect);
+            } else {
+                set_frame(window, &rect);
+            }
         }
         if let Some(visible) = entry.visible {
             set_visible_now(window, visible);
@@ -990,6 +1043,16 @@ pub fn bring_forward(window: NsWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resizing_anchors_the_same_corner_in_both_directions() {
+        let small = Rect::new(500., 300., 100., 100.);
+        for (x, y, corner) in [(240., 300., 5), (500., 300., 11), (240., 155., 7), (500., 155., 9)] {
+            let large = Rect::new(x, y, 360., 245.);
+            assert_eq!(resize_corner(small, large), corner);
+            assert_eq!(resize_corner(large, small), corner);
+        }
+    }
 
     #[test]
     fn the_latest_frame_wins_and_a_window_has_one_entry() {

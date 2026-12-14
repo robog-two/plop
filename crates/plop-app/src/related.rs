@@ -322,8 +322,16 @@ pub fn worth_searching(paragraphs: Vec<(usize, String)>) -> Vec<(usize, String)>
 /// all, best scores first, in document order. A passage is shown once, for the
 /// paragraph it fits best.
 pub fn find_related(searcher: &Searcher, paragraphs: &[(usize, String)]) -> Result<Vec<Related>, IndexError> {
+    find_while_current(searcher, paragraphs, || true)
+}
+
+/// Stop between model calls when scrolling or editing supersedes this viewport.
+pub fn find_while_current(searcher: &Searcher, paragraphs: &[(usize, String)], current: impl Fn() -> bool) -> Result<Vec<Related>, IndexError> {
     let mut all: Vec<Related> = Vec::new();
     for (paragraph, text) in paragraphs {
+        if !current() {
+            return Ok(Vec::new());
+        }
         let query = Query { text: text.clone(), max_hits: MAX_PER_PARAGRAPH };
         for hit in searcher.search(&[query], MAX_PER_PARAGRAPH)? {
             all.push(Related { paragraph: *paragraph, query: text.clone(), hit });
