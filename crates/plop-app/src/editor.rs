@@ -2,6 +2,7 @@
 //! input method support. It edits the raw text and shows the visible text.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use gpui::{
     actions, div, fill, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context,
@@ -58,20 +59,38 @@ pub enum EditorEvent {
     /// only while the writer is actively editing. Undo and redo will count too.
     Key,
     /// The paragraph positions changed.
-    Anchors(Vec<Anchor>),
+    Anchors(Anchors),
     /// What the menu should show for the caret or selection changed.
     Format(Format),
 }
 
-/// Where a paragraph is on the screen.
+/// Paragraph positions are relative to the unscrolled document. A scroll
+/// only changes the visible range and origin shared by all the paragraphs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Anchors {
+    pub visible: Range<usize>,
+    pub origin: f32,
+    pub rows: Arc<[Anchor]>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Anchor {
-    /// The top of the paragraph in points from the top of the window, or None when it is scrolled out of view.
-    pub top: Option<f32>,
-    /// The bottom of the paragraph, in the same points, or None with `top`.
-    pub bottom: Option<f32>,
+    pub top: f32,
+    pub bottom: f32,
     pub heading: bool,
     pub empty: bool,
+}
+
+impl Anchors {
+    fn viewport(rows: &Arc<[Anchor]>, scroll: f32, height: f32, top: f32) -> Self {
+        let first = rows.partition_point(|p| p.bottom <= scroll);
+        let end = rows.partition_point(|p| p.top < scroll + height);
+        Self { visible: first..end.max(first), origin: top - scroll, rows: rows.clone() }
+    }
+
+    pub fn body_rows(&self, range: Range<usize>) -> impl Iterator<Item = usize> + '_ {
+        range.filter(|&i| !self.rows[i].heading && !self.rows[i].empty)
+    }
 }
 
 /// What a right-click at `at` should select: the current selection when the
@@ -95,14 +114,31 @@ struct ParaLayout {
     line: Option<WrappedLine>,
 }
 
+/// Scrolling and moving the caret do not change how paragraphs wrap.
+#[derive(PartialEq)]
+struct LayoutKey {
+    width: Pixels,
+    font: gpui::Font,
+    size: Pixels,
+    scale: f32,
+    color: Hsla,
+    marked: Option<Range<usize>>,
+    waiting: Option<(usize, u8)>,
+}
+
 struct Layout {
+    doc: Arc<Doc>,
+    key: LayoutKey,
+    content_height: Pixels,
     paras: Vec<ParaLayout>,
+    rows: Arc<[Anchor]>,
+    visible: Range<usize>,
     bounds: Bounds<Pixels>,
 }
 
 pub struct Editor {
     focus: FocusHandle,
-    doc: Doc,
+    doc: Arc<Doc>,
     sel: Range<usize>,
     reversed: bool,
     marked: Option<Range<usize>>,
@@ -111,7 +147,7 @@ pub struct Editor {
     scroll_y: Pixels,
     selecting: bool,
     keep_cursor_visible: bool,
-    last_anchors: Vec<Anchor>,
+    last_anchors: Anchors,
     /// Bold, italic and heading choices made with only a caret, used by the next typed text.
     pending: Pending,
     last_format: Option<Format>,
@@ -133,7 +169,7 @@ impl Editor {
     pub fn new(raw: &str, theme: Theme, cx: &mut Context<Self>) -> Self {
         Editor {
             focus: cx.focus_handle(),
-            doc: tags::parse(&tags::normalize(raw)),
+            doc: Arc::new(tags::parse(&tags::normalize(raw))),
             sel: 0..0,
             reversed: false,
             marked: None,
@@ -142,7 +178,7 @@ impl Editor {
             scroll_y: px(0.),
             selecting: false,
             keep_cursor_visible: false,
-            last_anchors: Vec::new(),
+            last_anchors: Anchors::default(),
             pending: Pending::default(),
             last_format: None,
             typing_span: None,
@@ -152,7 +188,7 @@ impl Editor {
 
     /// Sends the paragraph positions again, for a listener that joined late.
     pub fn resend_anchors(&mut self, cx: &mut Context<Self>) {
-        self.last_anchors.clear();
+        self.last_anchors = Anchors::default();
         cx.notify();
     }
 
@@ -167,7 +203,7 @@ impl Editor {
     }
 
     fn load_doc(&mut self, doc: Doc, selection: Range<usize>, cx: &mut Context<Self>) {
-        self.doc = doc;
+        self.doc = Arc::new(doc);
         self.sel = selection;
         self.typing_span = None;
         self.reversed = false;
@@ -175,7 +211,7 @@ impl Editor {
         self.goal_x = None;
         self.scroll_y = px(0.);
         self.keep_cursor_visible = true;
-        self.last_anchors.clear();
+        self.last_anchors = Anchors::default();
         self.pending = pending::after(self.pending, PendingEvent::Reset);
         self.announce_format(cx);
         cx.notify();
@@ -223,6 +259,11 @@ impl Editor {
     pub fn lost_focus(&mut self, cx: &mut Context<Self>) {
         self.pending = pending::after(self.pending, PendingEvent::Reset);
         self.announce_format(cx);
+    }
+
+    /// An immutable snapshot for background passage searches.
+    pub fn document(&self) -> Arc<Doc> {
+        self.doc.clone()
     }
 
     pub fn visible_text(&self) -> &str {
@@ -346,7 +387,7 @@ impl Editor {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.doc = Doc::new(&raw, self.doc.reveal);
+        self.doc = Arc::new(Doc::new(&raw, self.doc.reveal));
         let caret = caret.min(self.doc.vis.len());
         self.sel = caret..caret;
         self.reversed = false;
@@ -365,7 +406,7 @@ impl Editor {
     /// scroll position stay as they are. Nothing happens when the text is the same.
     fn apply_style(&mut self, raw: String, cx: &mut Context<Self>) {
         if raw != self.doc.raw {
-            self.doc = Doc::new(&raw, self.doc.reveal);
+            self.doc = Arc::new(Doc::new(&raw, self.doc.reveal));
             self.typing_span = None;
             cx.emit(EditorEvent::Key);
         }
@@ -504,7 +545,7 @@ impl Editor {
         let raw_end = self.doc.vis_to_raw_insert(self.sel.end);
         let doc = Doc::new(&self.doc.raw, !self.doc.reveal);
         self.sel = doc.raw_to_vis(raw_start)..doc.raw_to_vis(raw_end);
-        self.doc = doc;
+        self.doc = Arc::new(doc);
         self.reversed = false;
         self.marked = None;
         self.goal_x = None;
@@ -870,57 +911,71 @@ impl Element for EditorElement {
             (e.doc.clone(), e.theme, e.marked.clone(), waiting)
         };
 
-        // Shape each paragraph, wrapped to the width of the view.
-        let mut paras = Vec::new();
-        let mut top = px(0.);
-        for p in doc.paragraphs() {
-            let level = match waiting {
-                Some((at, level)) if p.vis.is_empty() && p.vis.start == at => level,
-                _ => p.heading,
-            };
-            let weight = level > 0;
-            let font_size = base_size * plop_app::fonts::heading_scale(level);
-            let line_height = font_size * plop_app::fonts::LINE_HEIGHT;
-            let text = SharedString::from(doc.vis[p.vis.clone()].to_string());
-            let runs: Vec<TextRun> = doc
-                .runs_with_mark(p.vis.clone(), marked.as_ref())
-                .into_iter()
-                .map(|(len, style, marked)| {
-                    let mut f = text_style.font();
-                    if style.bold || weight {
-                        f.weight = FontWeight::BOLD;
-                    }
-                    if style.italic {
-                        f.style = FontStyle::Italic;
-                    }
-                    TextRun {
-                        len,
-                        font: f,
-                        color: style.color.map_or(theme.text, hsla_of),
-                        background_color: None,
-                        underline: marked.then(|| UnderlineStyle {
-                            color: Some(theme.text),
-                            thickness: px(1.),
-                            wavy: false,
-                        }),
-                        strikethrough: None,
-                    }
-                })
-                .collect();
-            let line = if text.is_empty() {
-                None
-            } else {
-                window
-                    .text_system()
-                    .shape_text(text, font_size, &runs, Some(bounds.size.width), None)
-                    .ok()
-                    .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)))
-            };
-            let height = line.as_ref().map_or(line_height, |l| l.size(line_height).height);
-            paras.push(ParaLayout { vis: p.vis, top, height, line_height, line });
-            top += height + px(PARAGRAPH_GAP);
-        }
-        let content_height = top;
+        let key = LayoutKey {
+            width: bounds.size.width, font: text_style.font(), size: base_size,
+            scale: window.scale_factor(), color: theme.text, marked, waiting,
+        };
+        let cached = self.editor.read(cx).layout.as_ref()
+            .is_some_and(|l| Arc::ptr_eq(&l.doc, &doc) && l.key == key);
+        let new_layout = (!cached).then(|| {
+            let marked = &key.marked;
+            // Shape each paragraph, wrapped to the width of the view.
+            let mut paras = Vec::new();
+            let mut rows = Vec::new();
+            let mut top = px(0.);
+            for p in doc.paragraphs() {
+                let level = match waiting {
+                    Some((at, level)) if p.vis.is_empty() && p.vis.start == at => level,
+                    _ => p.heading,
+                };
+                let weight = level > 0;
+                let font_size = base_size * plop_app::fonts::heading_scale(level);
+                let line_height = font_size * plop_app::fonts::LINE_HEIGHT;
+                let text = SharedString::from(doc.vis[p.vis.clone()].to_string());
+                let runs: Vec<TextRun> = doc
+                    .runs_with_mark(p.vis.clone(), marked.as_ref())
+                    .into_iter()
+                    .map(|(len, style, marked)| {
+                        let mut f = text_style.font();
+                        if style.bold || weight {
+                            f.weight = FontWeight::BOLD;
+                        }
+                        if style.italic {
+                            f.style = FontStyle::Italic;
+                        }
+                        TextRun {
+                            len,
+                            font: f,
+                            color: style.color.map_or(theme.text, hsla_of),
+                            background_color: None,
+                            underline: marked.then(|| UnderlineStyle {
+                                color: Some(theme.text),
+                                thickness: px(1.),
+                                wavy: false,
+                            }),
+                            strikethrough: None,
+                        }
+                    })
+                    .collect();
+                let line = if text.is_empty() {
+                    None
+                } else {
+                    window
+                        .text_system()
+                        .shape_text(text, font_size, &runs, Some(bounds.size.width), None)
+                        .ok()
+                        .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)))
+                };
+                let height = line.as_ref().map_or(line_height, |l| l.size(line_height).height);
+                rows.push(Anchor {
+                    top: top.into(), bottom: (top + height).into(),
+                    heading: p.heading > 0, empty: p.vis.is_empty(),
+                });
+                paras.push(ParaLayout { vis: p.vis, top, height, line_height, line });
+                top += height + px(PARAGRAPH_GAP);
+            }
+            Layout { doc, key, paras, bounds, content_height: top, rows: rows.into(), visible: 0..0 }
+        });
 
         // Store the layout, then work out scrolling and what to draw.
         let (sel, cursor_at) = {
@@ -928,13 +983,16 @@ impl Element for EditorElement {
             (e.sel.clone(), e.cursor())
         };
         let focused = self.editor.read(cx).focus.is_focused(window);
-        let doc_headings: Vec<u8> = doc.paragraphs().iter().map(|p| p.heading).collect();
-        let mut anchors: Vec<Anchor> = Vec::new();
         let scroll_y;
         {
             let editor = self.editor.clone();
             scroll_y = editor.update(cx, |e, cx| {
-                e.layout = Some(Layout { paras, bounds });
+                if let Some(layout) = new_layout {
+                    e.layout = Some(layout);
+                }
+                let layout = e.layout.as_mut().unwrap();
+                layout.bounds = bounds;
+                let content_height = layout.content_height;
                 let max = (content_height - bounds.size.height + px(PARAGRAPH_GAP * 3.)).max(px(0.));
                 if e.keep_cursor_visible {
                     e.keep_cursor_visible = false;
@@ -947,20 +1005,14 @@ impl Element for EditorElement {
                     }
                 }
                 e.scroll_y = e.scroll_y.clamp(px(0.), max);
-                let layout = e.layout.as_ref().unwrap();
-                for p in &layout.paras {
-                    let y = p.top - e.scroll_y;
-                    let visible = y + p.height > px(0.) && y < bounds.size.height;
-                    anchors.push(Anchor {
-                        top: visible.then(|| f32::from(bounds.top() + y)),
-                        bottom: visible.then(|| f32::from(bounds.top() + y + p.height)),
-                        heading: doc_headings.get(anchors.len()).copied().unwrap_or(0) > 0,
-                        empty: p.vis.is_empty(),
-                    });
-                }
-                if e.last_anchors != anchors {
+                let layout = e.layout.as_mut().unwrap();
+                let anchors = Anchors::viewport(&layout.rows, e.scroll_y.into(), bounds.size.height.into(), bounds.top().into());
+                layout.visible = anchors.visible.clone();
+                if !Arc::ptr_eq(&e.last_anchors.rows, &layout.rows)
+                    || e.last_anchors.visible != anchors.visible || e.last_anchors.origin != anchors.origin
+                {
                     e.last_anchors = anchors.clone();
-                    cx.emit(EditorEvent::Anchors(anchors.clone()));
+                    cx.emit(EditorEvent::Anchors(anchors));
                 }
                 e.scroll_y
             });
@@ -971,11 +1023,8 @@ impl Element for EditorElement {
         let layout = editor.layout.as_ref().unwrap();
         let mut selection = Vec::new();
         let mut cursor = None;
-        for p in &layout.paras {
+        for p in &layout.paras[layout.visible.clone()] {
             let y0 = bounds.top() + p.top - scroll_y;
-            if y0 > bounds.bottom() || y0 + p.height < bounds.top() {
-                continue;
-            }
             let lo = sel.start.max(p.vis.start);
             let hi = sel.end.min(p.vis.end);
             if sel.is_empty() {
@@ -1039,11 +1088,8 @@ impl Element for EditorElement {
         // Take the layout out while drawing so the editor is not borrowed.
         let (scroll_y, layout) = self.editor.update(cx, |e, _| (e.scroll_y, e.layout.take()));
         if let Some(layout) = &layout {
-            for p in &layout.paras {
+            for p in &layout.paras[layout.visible.clone()] {
                 let origin = point(bounds.left(), bounds.top() + p.top - scroll_y);
-                if origin.y > bounds.bottom() || origin.y + p.height < bounds.top() {
-                    continue;
-                }
                 if let Some(line) = &p.line {
                     line.paint(origin, p.line_height, gpui::TextAlign::Left, Some(bounds), window, cx).ok();
                 }
@@ -1102,13 +1148,26 @@ impl Render for Editor {
 }
 
 #[cfg(test)]
-mod click_tests {
-    use super::click_target;
+mod tests {
+    use super::{click_target, Anchor, Anchors, Arc};
 
     #[test]
     fn a_click_inside_the_selection_keeps_it() {
         assert_eq!(click_target("one two three", &(2..9), 5), 2..9);
         assert_eq!(click_target("one two three", &(2..9), 9), 2..9);
+    }
+
+    #[test]
+    fn scrolling_reuses_rows_and_excludes_paragraphs_touching_the_edges() {
+        let rows: Arc<[_]> = (0..4).map(|i| Anchor {
+            top: i as f32 * 30., bottom: i as f32 * 30. + 20., heading: i == 1, empty: false,
+        }).collect();
+        let viewport = Anchors::viewport(&rows, 20., 70., 5.);
+        assert!(Arc::ptr_eq(&viewport.rows, &rows));
+        assert_eq!(viewport.origin, -15.);
+        assert_eq!(viewport.visible, 1..3);
+        assert_eq!(viewport.body_rows(viewport.visible.clone()).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(Anchors::viewport(&rows, 19., 72., 5.).visible, 0..4);
     }
 
     #[test]

@@ -87,7 +87,7 @@ pub struct Root {
     /// nothing could be written, and while a package is moving.
     index: Option<DocIndex>,
     moving: bool,
-    anchors: Vec<editor::Anchor>,
+    anchors: editor::Anchors,
     // Only one worker per document measures text or runs the model at a time.
     search_worker: Arc<futures::lock::Mutex<card::LayoutCache>>,
     // Replacing this invalidates pending timers, worker jobs and replies.
@@ -400,7 +400,7 @@ impl Root {
             model_problem: None,
             index,
             moving: false,
-            anchors: Vec::new(),
+            anchors: editor::Anchors::default(),
             search_worker: Default::default(),
             search_ticket: Arc::new(()),
             last_key: None,
@@ -599,9 +599,7 @@ impl Root {
     // Edits invalidate last_search separately. Pixel-only scrolling needs
     // neither document text nor a new timer.
     fn visible_rows(&self) -> Vec<usize> {
-        self.anchors.iter().enumerate()
-            .filter(|(_, a)| a.top.is_some() && !a.heading && !a.empty)
-            .map(|(i, _)| i).collect()
+        self.anchors.body_rows(self.anchors.visible.clone()).collect()
     }
 
     fn scrolled(&mut self, cx: &mut Context<Self>) {
@@ -642,11 +640,8 @@ impl Root {
             return;
         }
         let rows = self.visible_rows();
-        let mut lines = self.editor.read(cx).visible_text().split('\n').enumerate();
-        let paragraphs = rows.iter().filter_map(|&row| {
-            lines.find(|(i, _)| *i == row).map(|(i, text)| (i, text.to_owned()))
-        }).collect();
-        self.last_search = Some(rows);
+        let doc = self.editor.read(cx).document();
+        self.last_search = Some(rows.clone());
         let seen = Arc::downgrade(&self.search_ticket);
         let searcher = index.searcher();
         let ticket = seen.clone();
@@ -654,6 +649,13 @@ impl Root {
         let task = cx.background_executor().spawn(async move {
             let mut layouts = worker.lock().await;
             let current = || ticket.strong_count() != 0;
+            if !current() {
+                return Ok(Vec::new());
+            }
+            let mut lines = doc.vis.split('\n').enumerate();
+            let paragraphs = rows.iter().filter_map(|&row| {
+                lines.find(|(i, _)| *i == row).map(|(i, text)| (i, text.to_owned()))
+            }).collect();
             let paragraphs = related::worth_searching(paragraphs);
             let found = related::find_while_current(&searcher, &paragraphs, current)?;
             let mut prepared = Vec::new();

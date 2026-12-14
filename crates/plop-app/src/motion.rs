@@ -369,7 +369,13 @@ impl Motion {
     /// Whether the pointer may hover or open bubble `index`.
     pub fn accepts_pointer(&self, index: usize) -> bool {
         let b = &self.bodies[index];
-        b.state == State::Idle && !self.is_gone(index) && self.scale(index) >= INTERACTIVE_MIN_SCALE
+        match b.state {
+            State::Hidden => false,
+            State::Idle => self.scale(index) >= INTERACTIVE_MIN_SCALE,
+            // A closing card is pinned until it settles. Re-entry must still
+            // reverse the animation, unless its paragraph has scrolled away.
+            State::Open => b.scroll_scale >= CLOSE_BELOW_SCALE,
+        }
     }
 
     /// Open bubbles whose text has scrolled away. Close them before drawing.
@@ -1063,6 +1069,19 @@ mod tests {
         assert!(m.is_gone(0) && !m.accepts_pointer(0));
         assert_eq!(m.offset(0), Vec2::ZERO);
         assert!(m.is_at_rest());
+    }
+
+    #[test]
+    fn a_pinned_closing_bubble_accepts_reentry_until_scrolled_away() {
+        let mut m = Motion::new(1);
+        m.set_state(0, State::Open);
+        assert!(m.accepts_pointer(0));
+        m.set_visible_area(0.0, 100.0);
+        m.set_text_spans(&[Some((110.0, 130.0))]);
+        assert!(!m.accepts_pointer(0));
+        m.set_state(0, State::Hidden);
+        m.set_text_spans(&[Some((10.0, 30.0))]);
+        assert!(!m.accepts_pointer(0));
     }
 
     #[test]

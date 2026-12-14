@@ -75,11 +75,16 @@ pub fn frame(window: NsWindow) -> Rect {
 /// out for its old size. Code that runs inside a GPUI update uses
 /// `queue_frame` instead.
 pub fn set_frame(window: NsWindow, rect: &Rect) {
-    if frame(window) == *rect {
+    let old = frame(window);
+    if old == *rect {
         return;
     }
     unsafe {
-        let _: () = msg_send![window, setFrame: to_ns(rect), display: Bool::YES, animate: Bool::NO];
+        if old.w == rect.w && old.h == rect.h {
+            let _: () = msg_send![window, setFrameOrigin: to_ns(rect).origin];
+        } else {
+            let _: () = msg_send![window, setFrame: to_ns(rect), display: Bool::YES, animate: Bool::NO];
+        }
     }
 }
 
@@ -107,9 +112,7 @@ pub fn queue_frame(window: NsWindow, rect: &Rect) {
     queue(window, Some(*rect), None);
 }
 
-/// Resize the Metal drawable and present the first frame at the new size in
-/// one transaction. Otherwise the compositor can stretch the old blue droplet
-/// across the card (or squeeze the card into the droplet) for one refresh.
+/// Pin the old drawable during resize and let AppKit coalesce the new draw.
 pub fn queue_bubble_resize(window: NsWindow, rect: &Rect) {
     queue_frame(window, rect);
     PENDING.with(|p| {
@@ -145,11 +148,11 @@ fn resize_bubble(window: NsWindow, rect: &Rect) {
         let corner = resize_corner(frame(window), *rect);
         let _: () = msg_send![view, setLayerContentsPlacement: corner];
         let _: () = msg_send![window, setFrame: to_ns(rect), display: Bool::NO, animate: Bool::NO];
-        // GPUI's displayLayer: presents synchronously with this transaction.
+        // Forcing displayIfNeeded here can exhaust Metal's drawables before
+        // this transaction commits, blocking all UI for about a second.
         let layer: *mut AnyObject = msg_send![view, layer];
         if !layer.is_null() {
             let _: () = msg_send![layer, setNeedsDisplay];
-            let _: () = msg_send![layer, displayIfNeeded];
         }
         let _: () = msg_send![class!(CATransaction), commit];
     }
@@ -395,26 +398,11 @@ pub fn attach_bubble(bubble: NsWindow, parent: NsWindow) {
     }
 }
 
-/// Puts `window`, a child of `parent`, in front of every window in `others`,
-/// without making it key or activating the app. The parent keeps its own list
-/// of children in order and puts them back in that order whenever it likes, so
-/// the child is taken off that list and put on again at the top, in one step
-/// with no drawing in between. Does nothing when it is already in front of
-/// them, or when none of them is on screen.
-pub fn raise_above(window: NsWindow, parent: NsWindow, others: &[NsWindow]) {
-    let mine = window_number(window);
-    let theirs: Vec<isize> = others.iter().map(|&o| window_number(o)).collect();
-    for number in window_order() {
-        if number == mine {
-            return;
-        }
-        if theirs.contains(&number) {
-            unsafe {
-                let _: () = msg_send![parent, removeChildWindow: window];
-                let _: () = msg_send![parent, addChildWindow: window, ordered: NS_WINDOW_ABOVE];
-            }
-            return;
-        }
+/// The hub tracks the front child, avoiding a WindowServer order query on hover.
+pub fn raise_above(window: NsWindow, parent: NsWindow) {
+    unsafe {
+        let _: () = msg_send![parent, removeChildWindow: window];
+        let _: () = msg_send![parent, addChildWindow: window, ordered: NS_WINDOW_ABOVE];
     }
 }
 
