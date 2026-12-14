@@ -114,6 +114,10 @@ pub struct Root {
     comment_text: String,
     /// The comments changed and are not yet in the package.
     comments_dirty: bool,
+    /// Fades the status message and its glow in and out.
+    status_fade: plop_app::transition::Transition,
+    /// The message last shown, kept while it fades out.
+    status_shown: String,
 }
 
 /// Which document a new window opens.
@@ -454,6 +458,8 @@ impl Root {
             field,
             comment_text,
             comments_dirty: false,
+            status_fade: Default::default(),
+            status_shown: String::new(),
         };
         root.register(window.window_handle(), cx);
         root
@@ -1214,6 +1220,75 @@ impl Focusable for Root {
     }
 }
 
+impl Root {
+    /// The status message at the bottom center, over a soft glow. It floats
+    /// above the text, never takes clicks, and sits above the End bar when
+    /// that bar reaches the bottom of the window.
+    fn status_overlay(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        use plop_app::status_glow as glow;
+        let line = self.status_line();
+        let now = bubbles::epoch_ms();
+        let reduce_motion = platform::reduce_motion();
+        self.status_fade.retarget(now, line.is_some(), reduce_motion);
+        if let Some(text) = &line {
+            if *text != self.status_shown {
+                self.status_shown = text.clone();
+            }
+        }
+        let progress = self.status_fade.progress(now);
+        if self.status_fade.active(now) {
+            window.request_animation_frame();
+        }
+        if progress <= 0.0 && line.is_none() {
+            self.status_shown.clear();
+            return None;
+        }
+        let size = window.viewport_size();
+        let window_height: f32 = size.height.into();
+        let window_width: f32 = size.width.into();
+        let end_top = self.editor.read(cx).end_bar_top(window);
+        let bottom = glow::area_bottom(window_height, end_top);
+        let from_bottom = px(window_height - bottom);
+        let layers = glow::crescent(window_width, self.status_shown.chars().count(), platform::reduce_transparency());
+        let outer = layers.first().map_or(glow::BAND_HEIGHT, |l| l.height - l.sink);
+        let shapes = layers.into_iter().map(|l| {
+            div()
+                .absolute()
+                .bottom(px(-l.sink))
+                .left(px((window_width - l.width) / 2.0))
+                .w(px(l.width))
+                .h(px(l.height))
+                .rounded(px(l.height / 2.0))
+                .bg(theme.background.opacity(l.alpha))
+        });
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .bottom(from_bottom)
+                .w_full()
+                .h(px(outer.max(glow::BAND_HEIGHT + glow::TEXT_LIFT)))
+                .opacity(progress)
+                .child(div().absolute().inset_0().overflow_hidden().children(shapes))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .bottom(px(glow::TEXT_LIFT))
+                        .w_full()
+                        .px(px(72.))
+                        .flex()
+                        .justify_center()
+                        .text_center()
+                        .text_size(px(12.))
+                        .text_color(theme.muted)
+                        .child(self.status_shown.clone()),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current(window);
@@ -1223,6 +1298,7 @@ impl Render for Root {
             window.set_window_title(&title);
             self.shown_title = title;
         }
+        let status = self.status_overlay(theme, window, cx);
         div()
             .size_full()
             .flex()
@@ -1285,9 +1361,7 @@ impl Render for Root {
                     }))
                     .child(self.editor.clone()),
             )
-            .children(self.status_line().map(|text| {
-                div().h(px(28.)).px(px(72.)).flex().items_center().text_size(px(12.)).text_color(theme.muted).child(text)
-            }))
+            .children(status)
             .children(self.history_popup(theme, cx))
             .children(self.resolved_popup(theme, cx))
             .child(self.field.clone())

@@ -314,6 +314,19 @@ impl Editor {
         &self.doc.vis
     }
 
+    /// The top of the End bar in window coordinates (y down) as of the last
+    /// frame, or None when it is not on screen.
+    pub fn end_bar_top(&self, window: &Window) -> Option<f32> {
+        let layout = self.layout.as_ref()?;
+        let bounds = layout.bounds;
+        let (top_inset, bottom_inset) = window_insets(bounds, window);
+        let view: f32 = bounds.size.height.into();
+        let e = edges::edges((layout.content_height - px(edges::text_top(top_inset))).into(), view, top_inset, bottom_inset);
+        let top = edges::on_screen(e.end, self.scroll_y.into(), view, top_inset, bottom_inset)?;
+        let top: f32 = top + f32::from(bounds.top());
+        Some(top)
+    }
+
     pub fn set_scroll_y(&mut self, y: f32, cx: &mut Context<Self>) {
         self.scroll_y = px(y.max(0.));
         cx.notify();
