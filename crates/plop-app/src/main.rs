@@ -1249,7 +1249,8 @@ impl Root {
         let end_top = self.editor.read(cx).end_bar_top(window);
         let bottom = glow::area_bottom(window_height, end_top);
         let from_bottom = px(window_height - bottom);
-        let layers = glow::crescent(window_width, self.status_shown.chars().count(), platform::reduce_transparency());
+        let text_width = glow::estimate_text_width(self.status_shown.chars().count());
+        let layers = glow::crescent(window_width, text_width, platform::reduce_transparency());
         let outer = layers.first().map_or(glow::BAND_HEIGHT, |l| l.height - l.sink);
         let shapes = layers.into_iter().map(|l| {
             div()
@@ -1279,10 +1280,16 @@ impl Root {
                         .px(px(72.))
                         .flex()
                         .justify_center()
-                        .text_center()
-                        .text_size(px(12.))
-                        .text_color(theme.muted)
-                        .child(self.status_shown.clone()),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_center()
+                                .text_size(px(glow::FONT_SIZE))
+                                .text_color(theme.text)
+                                .child(self.status_shown.clone()),
+                        ),
                 )
                 .into_any_element(),
         )
