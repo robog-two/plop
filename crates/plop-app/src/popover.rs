@@ -221,6 +221,10 @@ mod tests {
         assert!(!long.passage_takes_scroll(x, margin() + long.title_y + 2.0));
         assert!(!long.passage_takes_scroll(x, margin() + long.buttons[0].y + 2.0));
         assert!(!long.passage_takes_scroll(2.0, y));
+        // A gesture that carries on after the window has moved away from the
+        // pointer is outside the window altogether.
+        assert!(!long.passage_takes_scroll(x, -200.0));
+        assert!(!long.passage_takes_scroll(x, long.picture().1 + 200.0));
         assert!(!popover(2).passage_takes_scroll(x, y));
     }
 

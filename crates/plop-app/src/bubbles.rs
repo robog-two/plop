@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, img, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity, FontWeight,
+    canvas, div, img, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, DispatchPhase, Entity, FontWeight,
     ObjectFit, RenderImage, Role, ScrollEvent, StyledImage, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 use plop_app::decor;
@@ -991,15 +991,6 @@ impl BubbleView {
             .h(px(frame.h))
             .font(plop_app::fonts::default_font())
             .text_color(theme.text)
-            // A bubble has its own window, so scrolling over it, or over the
-            // clear room around it, is passed on to the document. A passage
-            // with more to show keeps it.
-            .on_scroll(move |event, _, cx| {
-                let at = event.position;
-                if !(live && scroll_layout.passage_takes_scroll(at.x.into(), at.y.into())) {
-                    scroll_hub.update(cx, |h, cx| h.scroll_document(event, cx));
-                }
-            })
             .child(
                 // Only this shape counts as the bubble for the pointer.
                 div()
@@ -1017,6 +1008,28 @@ impl BubbleView {
             .children(face)
             .children(content)
             .children(live_content)
+            // A bubble has its own window, so scrolling over it, or over the
+            // clear room around it, is passed on to the document. A passage
+            // with more to show keeps it. The listener is on the window, not
+            // on an element: the window moves with the document while macOS
+            // goes on sending the gesture to it, so the pointer can end up
+            // outside it.
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
+                            let at = event.position;
+                            let passage = live && scroll_layout.passage_takes_scroll(at.x.into(), at.y.into());
+                            if phase == DispatchPhase::Bubble && !passage {
+                                scroll_hub.update(cx, |h, cx| h.scroll_document(event, cx));
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
             .into_any_element()
     }
 
