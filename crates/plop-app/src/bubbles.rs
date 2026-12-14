@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, img, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity, FontWeight,
-    ObjectFit, RenderImage, Role, StyledImage, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    ObjectFit, RenderImage, Role, ScrollEvent, StyledImage, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 use plop_app::decor;
 use plop_app::motion::{Motion, Shift, State, Vec2};
@@ -546,6 +546,14 @@ impl BubbleHub {
         self.apply(cx);
     }
 
+    /// Scrolls the document by a scroll that reached a bubble's window.
+    fn scroll_document(&self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let Some(driver) = self.driver else { return };
+        driver
+            .update(cx, |root, window, cx| root.editor.update(cx, |editor, cx| editor.on_scroll(event, window, cx)))
+            .ok();
+    }
+
     pub fn copy(&mut self, index: usize, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(self.bubbles[index].passage.text.clone()));
     }
@@ -973,6 +981,7 @@ impl BubbleView {
         };
 
         let live_content = live.then(|| self.live_content(index, &layout, &passage.text, &theme, hub.clone(), m));
+        let (scroll_hub, scroll_layout) = (hub.clone(), layout.clone());
 
         div()
             .id(("bubble", index))
@@ -982,6 +991,15 @@ impl BubbleView {
             .h(px(frame.h))
             .font(plop_app::fonts::default_font())
             .text_color(theme.text)
+            // A bubble has its own window, so scrolling over it, or over the
+            // clear room around it, is passed on to the document. A passage
+            // with more to show keeps it.
+            .on_scroll(move |event, _, cx| {
+                let at = event.position;
+                if !(live && scroll_layout.passage_takes_scroll(at.x.into(), at.y.into())) {
+                    scroll_hub.update(cx, |h, cx| h.scroll_document(event, cx));
+                }
+            })
             .child(
                 // Only this shape counts as the bubble for the pointer.
                 div()

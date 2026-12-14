@@ -152,6 +152,17 @@ impl Layout {
         (self.width + 2.0 * margin(), self.height + 2.0 * margin())
     }
 
+    /// Whether scrolling at (x, y), from the top left of the open popover's
+    /// picture, belongs to the passage: it is over the passage area and there
+    /// is more passage than the area shows. Anywhere else it is meant for the
+    /// document.
+    pub fn passage_takes_scroll(&self, x: f32, y: f32) -> bool {
+        let overflows = self.passage.len() as f32 * PASSAGE_LINE > self.passage_h + 0.5;
+        let left = margin() + POPOVER_PAD;
+        let top = margin() + self.passage_y;
+        overflows && x >= left && x < left + Self::text_width() && y >= top && y < top + self.passage_h
+    }
+
     /// Whether the popover is within the height it was laid out for.
     pub fn fits_max(&self) -> bool {
         self.height <= self.max_height
@@ -199,6 +210,19 @@ pub fn face_pixel(x: f32, y: f32, w: f32, h: f32, aa: f32, face: [f32; 3], dark:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_passage_with_more_to_show_takes_the_scroll_over_it() {
+        let popover = |lines: usize| Layout::new(vec!["Title".into()], vec!["line".into(); lines], [30.0, 50.0], 320.0);
+        let long = popover(100);
+        let (x, y) = (margin() + POPOVER_PAD + 5.0, margin() + long.passage_y + 5.0);
+        assert!(long.passage_takes_scroll(x, y));
+        // The title, the buttons and the margin around the popover do not.
+        assert!(!long.passage_takes_scroll(x, margin() + long.title_y + 2.0));
+        assert!(!long.passage_takes_scroll(x, margin() + long.buttons[0].y + 2.0));
+        assert!(!long.passage_takes_scroll(2.0, y));
+        assert!(!popover(2).passage_takes_scroll(x, y));
+    }
 
     fn fake_width(s: &str) -> f32 {
         s.chars().count() as f32 * 7.0
