@@ -1246,6 +1246,8 @@ impl Root {
         let size = window.viewport_size();
         let window_height: f32 = size.height.into();
         let window_width: f32 = size.width.into();
+        // Side room for the message: 72 points, less in a narrow window so the text keeps its space.
+        let status_pad = (0.1 * window_width).min(72.0);
         let end_top = self.editor.read(cx).end_bar_top(window);
         let bottom = glow::area_bottom(window_height, end_top);
         let from_bottom = px(window_height - bottom);
@@ -1277,7 +1279,7 @@ impl Root {
                         .left_0()
                         .bottom(px(glow::TEXT_LIFT))
                         .w_full()
-                        .px(px(72.))
+                        .px(px(status_pad))
                         .flex()
                         .justify_center()
                         .child(
