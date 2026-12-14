@@ -719,9 +719,11 @@ fn paint_line(
                     );
                 }
 
+                // `glyph_origin` is the top of the line, and a glyph can reach
+                // lower than the font's bounding box is tall, so cover the line.
                 let max_glyph_bounds = Bounds {
                     origin: glyph_origin,
-                    size: max_glyph_size,
+                    size: size(max_glyph_size.width, max_glyph_size.height.max(line_height)),
                 };
 
                 let content_mask = window.content_mask();

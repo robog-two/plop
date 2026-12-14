@@ -6,6 +6,7 @@ members = ["crates/plop-app", "crates/plop-store", "crates/plop-embed", "crates/
 # folders hold the published 0.3.0 source with small fixes:
 # gpui-macros: str::trim_prefix replaced by strip_prefix.
 # gpui: std::mem::DropGuard replaced by a small local DropGuard in src/app.rs.
+# gpui: glyphs are not culled while their line is still on screen (text_system/line.rs).
 [patch.crates-io]
 gpui-macros = { path = "vendor/gpui-macros" }
 gpui = { path = "vendor/gpui" }
