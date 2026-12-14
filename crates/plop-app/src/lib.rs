@@ -25,6 +25,7 @@ pub mod related;
 pub mod reopen;
 pub mod sample;
 pub mod session;
+pub mod status_glow;
 pub mod strings;
 pub mod styling;
 pub mod tags;

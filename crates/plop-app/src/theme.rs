@@ -104,4 +104,14 @@ mod tests {
             assert!(ratio >= 4.5, "{appearance:?}: comment text contrast {ratio:.2} is below 4.5");
         }
     }
+
+    #[test]
+    fn status_message_is_readable_on_the_glow_in_both_themes() {
+        // The glow is the theme background, so the message sits on it.
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let theme = Theme::for_appearance(appearance);
+            let ratio = contrast(theme.muted, theme.background);
+            assert!(ratio >= 4.5, "{appearance:?}: status text contrast {ratio:.2} is below 4.5");
+        }
+    }
 }
