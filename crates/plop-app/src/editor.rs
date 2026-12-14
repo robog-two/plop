@@ -116,8 +116,15 @@ pub struct Editor {
     pending: Pending,
     last_format: Option<Format>,
     // Adjacent insertions may share an undo step. Other edits are independent.
-    pub typing_span: Option<(usize, usize)>,
+    pub typing_span: Option<TypingSpan>,
     pub theme: Theme,
+}
+
+#[derive(Clone, Copy)]
+pub struct TypingSpan {
+    pub start: usize,
+    pub end: usize,
+    pub period: bool,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -323,6 +330,8 @@ impl Editor {
             _ => self.doc.replace(range.clone(), text),
         };
         let caret = range.start + text.len();
+        self.typing_span = (matches!(event, PendingEvent::Typed { .. }) && range.is_empty() && self.sel.is_empty())
+            .then_some(TypingSpan { start: range.start, end: caret, period: text == "." });
         self.finish_edit(raw, caret, (mark && !text.is_empty()).then_some(range.start), event, window, cx);
     }
 
@@ -337,8 +346,6 @@ impl Editor {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.typing_span = (matches!(event, PendingEvent::Typed { .. }) && self.sel.is_empty())
-            .then_some((self.sel.start, caret));
         self.doc = Doc::new(&raw, self.doc.reveal);
         let caret = caret.min(self.doc.vis.len());
         self.sel = caret..caret;
@@ -460,6 +467,7 @@ impl Editor {
         match fragment {
             Some(fragment) => {
                 let pasted = styling::insert_fragment(&self.doc, &self.sel, &fragment);
+                self.typing_span = None;
                 self.finish_edit(pasted.raw, pasted.caret, None, PendingEvent::Pasted, window, cx);
             }
             None => self.replace(self.sel.clone(), &text, false, PendingEvent::Pasted, window, cx),

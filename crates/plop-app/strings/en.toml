@@ -106,6 +106,7 @@ failed = "Couldn't export {name}. {problem}"
 no_pdf = "The PDF could not be made."
 
 [problem]
+writer_stopped = "Document writer stopped"
 missing = "{name} is not there."
 not_a_package = "{name} is not a Plop document."
 damaged = "{name} is damaged."
@@ -115,9 +116,14 @@ disk = "The disk reported a problem. {detail}"
 
 
 [history]
+close_icon = "×"
 title = "Document History"
 close = "Close"
 current = "Current"
 version = "Version {id}"
+empty = "Empty document"
+deleted = "Deleted text"
+spacing = "Whitespace change"
+format = "Formatting change"
 checkpoint = "Checkpoint"
 failed = "Couldn't update document history. {problem}"

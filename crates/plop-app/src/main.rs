@@ -45,6 +45,16 @@ use theme::Theme;
 
 actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, Open, ExportMarkdown, ExportPdf, Sources, Undo, Redo]);
 
+/// A period belongs to this undo step and leaves no step open for the next key.
+fn extend_typing(burst: &mut Option<(Instant, usize)>, span: Option<editor::TypingSpan>, now: Instant) -> bool {
+    let previous = burst.take();
+    let Some(span) = span else { return false };
+    if !span.period {
+        *burst = Some((now, span.end));
+    }
+    previous.is_some_and(|(last, caret)| span.start == caret && now - last < RETURN_DELAY)
+}
+
 pub struct Root {
     id: gpui::EntityId,
     editor: Entity<Editor>,
@@ -61,7 +71,7 @@ pub struct Root {
     /// The text has changed since it was last sent to the writer.
     dirty: bool,
     edit_count: u64,
-    burst: Option<(Instant, Instant, usize)>,
+    burst: Option<(Instant, usize)>,
     history: Option<history_popup::HistoryPopup>,
     pending: Vec<Receiver<Result<i64, StoreError>>>,
     shown_title: String,
@@ -666,22 +676,13 @@ impl Root {
         cx.notify();
     }
 
-    /// Persist each edit, grouping contiguous typing for up to five seconds.
+    /// Persist each edit, grouping contiguous typing until a period or pause.
     fn edited(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
         self.edit_count += 1;
         self.close_warned = false;
         let now = Instant::now();
-        let mut extend = false;
-        self.burst = self.editor.read(cx).typing_span.map(|(start, end)| {
-            if let Some((first, last, caret)) = self.burst {
-                if start == caret && now - last < Duration::from_secs(1) && now - first < Duration::from_secs(5) {
-                    extend = true;
-                    return (first, now, end);
-                }
-            }
-            (now, now, end)
-        });
+        let extend = extend_typing(&mut self.burst, self.editor.read(cx).typing_span, now);
         self.send_text(extend, cx);
         // Bubbles return one second after the last edit, with passages found
         // for the new text.
@@ -1456,4 +1457,22 @@ fn main() {
         })
         .detach();
     });
+}
+
+#[test]
+fn continuous_typing_groups_until_a_pause_period_or_other_edit() {
+    let mut burst = None;
+    let mut now = Instant::now();
+    let key = |start, period| Some(editor::TypingSpan { start, end: start + 1, period });
+    for i in 0..20 {
+        assert_eq!(extend_typing(&mut burst, key(i, false), now), i != 0);
+        now += RETURN_DELAY / 2;
+    }
+    assert!(extend_typing(&mut burst, key(20, true), now));
+    assert!(!extend_typing(&mut burst, key(21, false), now));
+    now += RETURN_DELAY;
+    assert!(!extend_typing(&mut burst, key(22, false), now));
+    assert!(!extend_typing(&mut burst, key(0, false), now));
+    assert!(!extend_typing(&mut burst, None, now));
+    assert!(!extend_typing(&mut burst, key(1, false), now));
 }

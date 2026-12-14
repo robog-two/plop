@@ -1,6 +1,7 @@
 use gpui::{
-    div, prelude::*, px, uniform_list, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    Role, ScrollStrategy, SharedString, Stateful, UniformListScrollHandle, Window,
+    canvas, div, list, point, prelude::*, px, Div, FocusHandle, FontWeight, KeyDownEvent,
+    ListAlignment, ListOffset, ListState, MouseButton, PathBuilder, Role, SharedString, Stateful,
+    Task, Window,
 };
 use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_foundation::NSString;
@@ -9,10 +10,10 @@ use plop_store::HistorySummary;
 
 use crate::{theme::Theme, Root, TITLE_BAR_HEIGHT};
 
-pub(crate) const PANEL_WIDTH: f32 = 240.0;
+pub(crate) const PANEL_WIDTH: f32 = 340.0;
 
-const ROW_HEIGHT: f32 = 44.0;
-const GRAPH_MIDPOINT: f32 = ROW_HEIGHT / 2.0;
+const ROW_HEIGHT: f32 = 34.0;
+const DAY_HEIGHT: f32 = 22.;
 
 pub(crate) struct HistoryPopup {
     pub focus: FocusHandle,
@@ -20,13 +21,15 @@ pub(crate) struct HistoryPopup {
     rows: Vec<Row>,
     lane_spacing: f32,
     graph_width: f32,
-    list_scroll: UniformListScrollHandle,
+    list_scroll: ListState,
 }
 
 struct Row {
     id: i64,
     title: SharedString,
-    date: SharedString,
+    loading: Option<Task<()>>,
+    day: Option<SharedString>,
+    time: SharedString,
     checkpoint: bool,
     graph: GraphRow,
 }
@@ -44,119 +47,202 @@ impl HistoryPopup {
     pub fn new(rows: Vec<HistorySummary>, current: i64, focus: FocusHandle) -> Self {
         let mut lanes = Vec::new();
         let mut lane_count = 1;
-        let date_formatter = date_formatter();
+        let dates = date_formatter(true);
+        let times = date_formatter(false);
+        let mut previous_day = String::new();
         let rows: Vec<_> = rows
             .into_iter()
             .rev()
             .map(|revision| {
                 let graph = GraphRow::new(&mut lanes, revision.id, revision.parent_id);
                 lane_count = lane_count.max(graph.node + 1);
+                let date = display_date(&dates, revision.created_at);
+                let day = (date != previous_day).then(|| date.clone().into());
+                previous_day = date;
                 Row {
                     id: revision.id,
                     title: tf("history.version", &[("id", &revision.id.to_string())]).into(),
-                    date: display_date(&date_formatter, revision.created_at).into(),
+                    loading: None,
+                    day,
+                    time: display_date(&times, revision.created_at).into(),
                     checkpoint: revision.checkpoint,
                     graph,
                 }
             })
             .collect();
         let selected = rows.iter().position(|row| row.id == current).unwrap_or(0);
-        let list_scroll = UniformListScrollHandle::new();
-        list_scroll.scroll_to_item(selected, ScrollStrategy::Nearest);
-        let lane_spacing = 13.0_f32.min(96.0 / lane_count as f32);
+        let list_scroll = ListState::new(rows.len(), ListAlignment::Top, px(ROW_HEIGHT));
+        list_scroll.scroll_to(ListOffset {
+            item_ix: selected,
+            offset_in_item: px(0.),
+        });
+        let lane_spacing = 20.0_f32.min(96.0 / lane_count as f32);
         Self {
             current,
             rows,
             focus,
             lane_spacing,
-            graph_width: 8.0 + lane_spacing * lane_count as f32,
+            graph_width: 31. + lane_spacing * (lane_count - 1) as f32,
             list_scroll,
         }
     }
 
     pub fn scroll_to_current(&self) {
         if let Some(index) = self.rows.iter().position(|row| row.id == self.current) {
-            self.list_scroll
-                .scroll_to_item(index, ScrollStrategy::Nearest);
+            self.list_scroll.scroll_to_reveal_item(index);
         }
     }
 
-    fn row(&self, index: usize, theme: Theme, cx: &gpui::Context<Root>) -> Stateful<Div> {
-        let row = &self.rows[index];
+    fn row(
+        &mut self,
+        index: usize,
+        writer: Option<&crate::Writer>,
+        theme: Theme,
+        cx: &mut gpui::Context<Root>,
+    ) -> gpui::AnyElement {
+        let row = &mut self.rows[index];
         let id = row.id;
+        if let Some(writer) = writer.filter(|_| row.loading.is_none()) {
+            let read = writer.read_history(move |store| store.history_texts(id));
+            // Dropping the panel cancels pending reads and their callbacks.
+            row.loading = Some(cx.spawn(async move |this, cx| {
+                let Ok(Ok((parent, text))) = read.await else {
+                    return;
+                };
+                let title = cx
+                    .background_executor()
+                    .spawn(async move { excerpt(parent.as_deref(), &text) })
+                    .await;
+                this.update(cx, |this, cx| {
+                    if let Some(panel) = &mut this.history {
+                        panel.rows[index].title = title.into();
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }));
+        }
         let current = self.current == id;
-        let dot_color = if current { theme.caret } else { theme.muted };
-        let label = if row.checkpoint {
-            Some(t("history.checkpoint"))
-        } else if current {
-            Some(t("history.current"))
-        } else {
-            None
-        };
+        let mut label = Vec::new();
+        if current {
+            label.push(t("history.current"));
+        }
+        if row.checkpoint {
+            label.push(t("history.checkpoint"));
+        }
+        if let Some(day) = &row.day {
+            label.push(day.to_string());
+        }
+        label.push(row.time.to_string());
+        label.push(row.title.to_string());
+        let top = if row.day.is_some() { DAY_HEIGHT } else { 0. };
+        let inset = self.graph_width + 8.;
         div()
-            .id(("history-row", index))
-            .role(Role::ListBoxOption)
-            .aria_selected(current)
-            .h(px(ROW_HEIGHT))
+            .relative()
             .w_full()
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .rounded(px(6.))
-            .cursor_pointer()
-            .when(current, |div| div.bg(theme.selection))
-            .when(!current, |div| {
-                div.hover(move |s| s.bg(theme.button.opacity(0.44)))
+            .h(px(ROW_HEIGHT + top))
+            .when_some(row.day.clone(), |wrapper, day| {
+                wrapper.child(
+                    div()
+                        .h(px(DAY_HEIGHT))
+                        .pl(px(inset))
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.))
+                        .text_color(theme.muted)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(day),
+                )
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if !current {
-                    this.restore_history(id, window, cx);
-                }
-            }))
+            .child(
+                div()
+                    .id(("history-row", index))
+                    .role(Role::ListBoxOption)
+                    .aria_label(label.join(", "))
+                    .aria_selected(current)
+                    .h(px(ROW_HEIGHT))
+                    .w_full()
+                    .pl(px(inset))
+                    .pr(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .when(current, |div| {
+                        div.bg(theme.selection)
+                            .text_color(theme.caret)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!current, |div| {
+                        div.hover(move |s| s.bg(theme.button.opacity(0.44)))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !current {
+                            this.restore_history(id, window, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_middle()
+                            .child(row.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .whitespace_nowrap()
+                            .when(!current, |d| d.text_color(theme.muted))
+                            .child(row.time.clone()),
+                    ),
+            )
             .child(row.graph.render(
                 self.lane_spacing,
                 self.graph_width,
-                dot_color,
+                top,
                 theme,
                 current,
                 row.checkpoint,
             ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate()
-                                    .child(row.title.clone()),
-                            )
-                            .when_some(label, |div, label| {
-                                div.child(
-                                    gpui::div()
-                                        .text_size(px(10.5))
-                                        .text_color(theme.muted)
-                                        .whitespace_nowrap()
-                                        .child(label),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme.muted)
-                            .truncate()
-                            .child(row.date.clone()),
-                    ),
-            )
+            .into_any_element()
+    }
+}
+
+fn excerpt(parent: Option<&str>, text: &str) -> String {
+    use plop_app::tags::parse;
+    let before = parse(parent.unwrap_or_default()).vis;
+    let after = parse(text).vis;
+    if before == after {
+        return t(if parent.is_none() {
+            "history.empty"
+        } else {
+            "history.format"
+        });
+    }
+    // Compare visible characters before normalizing whitespace. Prefix and
+    // suffix must never overlap, even when the user repeats the same word.
+    fn common(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+        a.zip(b)
+            .take_while(|(x, y)| x == y)
+            .map(|(x, _)| x.len_utf8())
+            .sum()
+    }
+    let start = common(before.chars(), after.chars());
+    let end = after.len() - common(before[start..].chars().rev(), after[start..].chars().rev());
+    let inserted = &after[start..end];
+    if inserted.is_empty() {
+        return t("history.deleted");
+    }
+    let title = inserted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        t("history.spacing")
+    } else {
+        title
     }
 }
 
@@ -199,55 +285,86 @@ impl GraphRow {
         &self,
         spacing: f32,
         width: f32,
-        dot_color: gpui::Hsla,
+        top: f32,
         theme: Theme,
         current: bool,
         checkpoint: bool,
-    ) -> Div {
-        let center = |lane| 5.0 + lane as f32 * spacing;
-        let line = theme.muted.opacity(0.47);
-        let half_line = |lane, top| {
-            div()
-                .absolute()
-                .top(px(top))
-                .left(px(center(lane) - 0.5))
-                .w(px(1.))
-                .h(px(GRAPH_MIDPOINT))
-                .bg(line)
-        };
-        let dot_size = spacing.min(if current || checkpoint { 8. } else { 6. });
-        div()
-            .relative()
-            .flex_none()
-            .w(px(width))
-            .h(px(ROW_HEIGHT))
-            .children(self.above.iter().map(|&lane| half_line(lane, 0.)))
-            .children(
-                self.below
-                    .iter()
-                    .map(|&lane| half_line(lane, GRAPH_MIDPOINT)),
-            )
-            .children(self.joins.map(|lane| {
-                let from = center(self.node);
-                let to = center(lane);
-                div()
-                    .absolute()
-                    .left(px(from.min(to)))
-                    .top(px(GRAPH_MIDPOINT - 0.5))
-                    .w(px((from - to).abs() + 0.5))
-                    .h(px(1.))
-                    .bg(line)
-            }))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(center(self.node) - dot_size / 2.))
-                    .top(px(GRAPH_MIDPOINT - dot_size / 2.))
-                    .size(px(dot_size))
-                    .when(checkpoint, |dot| dot.rounded(px(1.)))
-                    .when(!checkpoint, |dot| dot.rounded_full())
-                    .bg(dot_color),
-            )
+    ) -> impl IntoElement {
+        let above = self.above.clone();
+        let below = self.below.clone();
+        let node = self.node;
+        let joins = self.joins;
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                // All paths and markers share one coordinate system. The upper
+                // rails continue through the day heading when present.
+                let at = |lane: usize, y: f32| {
+                    bounds.origin + point(px(19. + lane as f32 * spacing), px(y))
+                };
+                let mid = top + ROW_HEIGHT / 2.;
+                let bottom = top + ROW_HEIGHT;
+                let center = at(node, mid);
+                let mut rail = PathBuilder::stroke(px(1.5));
+                for lane in above {
+                    rail.move_to(at(lane, 0.));
+                    rail.line_to(at(lane, mid));
+                }
+                for lane in below {
+                    rail.move_to(at(lane, mid));
+                    rail.line_to(at(lane, bottom));
+                }
+                if let Some(lane) = joins {
+                    rail.move_to(center);
+                    rail.cubic_bezier_to(at(lane, bottom), at(node, bottom), at(lane, mid));
+                }
+                if let Ok(path) = rail.build() {
+                    window.paint_path(path, theme.muted.opacity(0.65));
+                }
+                let marker = |radius: f32, color: gpui::Hsla, window: &mut Window| {
+                    let r = px(radius);
+                    if checkpoint {
+                        let mut shape = PathBuilder::fill();
+                        shape.move_to(center + point(px(0.), -r));
+                        shape.line_to(center + point(r, px(0.)));
+                        shape.line_to(center + point(px(0.), r));
+                        shape.line_to(center + point(-r, px(0.)));
+                        shape.close();
+                        if let Ok(path) = shape.build() {
+                            window.paint_path(path, color);
+                        }
+                    } else {
+                        let bounds =
+                            gpui::Bounds::new(center - point(r, r), gpui::size(r * 2., r * 2.));
+                        window.paint_quad(gpui::fill(bounds, color).corner_radii(r));
+                    }
+                };
+                let radius = spacing.min(if checkpoint { 14. } else { 10. }) / 2.;
+                if current {
+                    marker(radius + 3., theme.caret, window);
+                    marker(radius + 2., theme.card, window);
+                    marker(radius, theme.caret, window);
+                } else {
+                    marker(
+                        radius,
+                        if checkpoint { theme.caret } else { theme.muted },
+                        window,
+                    );
+                    if radius > 1.5 {
+                        marker(
+                            radius - if checkpoint { 1.8 } else { 1. },
+                            theme.card,
+                            window,
+                        );
+                    }
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(px(width))
+        .h(px(ROW_HEIGHT + top))
     }
 }
 
@@ -316,11 +433,13 @@ impl Root {
                                 .cursor_pointer()
                                 .px(px(8.))
                                 .py(px(4.))
-                                .text_size(px(11.))
+                                .text_size(px(18.))
+                                .line_height(px(16.))
                                 .rounded(px(6.))
                                 .hover(move |s| s.bg(theme.button))
                                 .focus_visible(move |s| s.bg(theme.selection))
-                                .child(close)
+                                .aria_label(close)
+                                .child(t("history.close_icon"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_history(window, cx)
                                 })),
@@ -334,19 +453,18 @@ impl Root {
                         .flex_col()
                         .flex_1()
                         .min_h_0()
-                        .px(px(6.))
-                        .py(px(6.))
+                        .px(px(8.))
+                        .py(px(4.))
                         .child(
-                            uniform_list(
-                                "history-revisions",
-                                history.rows.len(),
-                                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                                    this.history.as_ref().map_or_else(Vec::new, |history| {
-                                        range.map(|index| history.row(index, theme, cx)).collect()
-                                    })
+                            list(
+                                history.list_scroll.clone(),
+                                cx.processor(move |this, index, _, cx| match &mut this.history {
+                                    Some(history) => {
+                                        history.row(index, this.writer.as_ref(), theme, cx)
+                                    }
+                                    None => div().into_any_element(),
                                 }),
                             )
-                            .track_scroll(&history.list_scroll)
                             .flex_1()
                             .min_h_0(),
                         ),
@@ -385,11 +503,13 @@ impl Root {
     }
 }
 
-fn date_formatter() -> Retained<AnyObject> {
+fn date_formatter(day: bool) -> Retained<AnyObject> {
     unsafe {
         let formatter: Retained<AnyObject> = msg_send![class!(NSDateFormatter), new];
-        let _: () = msg_send![&*formatter, setDateStyle: 2_usize]; // NSDateFormatterMediumStyle
-        let _: () = msg_send![&*formatter, setTimeStyle: 1_usize]; // NSDateFormatterShortStyle
+        let _: () = msg_send![&*formatter, setDateStyle: if day { 2_usize } else { 0 }]; // NSDateFormatterMediumStyle
+        let _: () = msg_send![&*formatter, setTimeStyle: usize::from(!day)]; // NSDateFormatterShortStyle
+        let _: () =
+            msg_send![&*formatter, setDoesRelativeDateFormatting: objc2::runtime::Bool::new(day)];
         formatter
     }
 }
@@ -409,6 +529,20 @@ fn display_date(formatter: &AnyObject, seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inserted_text_is_visible_and_only_the_excerpt_is_trimmed() {
+        assert_eq!(
+            excerpt(Some("海🚢"), "海<Bold>  ça\n\t&amp;  波 </Bold>🚢"),
+            "ça & 波"
+        );
+        assert_eq!(excerpt(Some("ha"), "haha"), "ha");
+        assert_eq!(excerpt(Some("a b"), "a  b"), t("history.spacing"));
+        assert_eq!(excerpt(Some("a b"), "a"), t("history.deleted"));
+        assert_eq!(excerpt(Some("a"), "<Bold>a</Bold>"), t("history.format"));
+        assert_eq!(excerpt(None, ""), t("history.empty"));
+        assert_eq!(excerpt(None, "  First  draft.  "), "First draft.");
+    }
 
     #[test]
     fn linear_history_shares_one_lane() {

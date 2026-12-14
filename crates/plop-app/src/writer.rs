@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 
 use plop_store::{Store, StoreError};
 
-use crate::strings::tf;
+use crate::strings::{t, tf};
 
 enum Job {
     Edit(String, bool, Sender<Result<i64, StoreError>>),
@@ -22,7 +22,7 @@ pub struct Writer {
 }
 
 pub fn disconnected() -> StoreError {
-    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Document writer stopped").into()
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, t("problem.writer_stopped")).into()
 }
 
 impl Writer {
@@ -72,6 +72,22 @@ impl Writer {
             return Err(disconnected());
         }
         rx.recv().map_err(|_| disconnected())?
+    }
+
+    /// Queue a read without blocking the UI while a history row is being laid out.
+    pub fn read_history<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Store) -> plop_store::Result<T> + Send + 'static,
+    ) -> futures::channel::oneshot::Receiver<plop_store::Result<T>> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if let Some(jobs) = &self.jobs {
+            jobs.send(Job::History(Box::new(move |store| {
+                if !tx.is_canceled() {
+                    tx.send(work(store)).ok();
+                }
+            }))).ok();
+        }
+        rx
     }
 
     /// Runs `work` after the jobs queued so far and before those queued later.

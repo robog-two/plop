@@ -324,6 +324,14 @@ impl Store {
         Ok(revisions.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Read one edit against its actual parent without changing the current revision.
+    pub fn history_texts(&self, id: i64) -> Result<(Option<String>, String)> {
+        Ok(self.conn().prepare_cached(
+            "SELECT p.text, r.text FROM document_revision r
+             LEFT JOIN document_revision p ON p.id=r.parent_id WHERE r.id=?1",
+        )?.query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))?)
+    }
+
     pub fn checkout_revision(&mut self, id: i64) -> Result<HistoryRevision> {
         self.editable_leaf = None;
         let conn = self.conn.as_mut().expect("the connection is only absent inside move_to");
@@ -512,6 +520,9 @@ mod tests {
             vec![(0, None), (first, Some(0)), (second, Some(first)), (alternative, Some(first))]
         );
         assert_eq!(revisions[3].text, "alternative");
+        assert_eq!(store.history_texts(0).unwrap(), (None, String::new()));
+        assert_eq!(store.history_texts(alternative).unwrap(), (Some("first".into()), "alternative".into()));
+        assert_eq!(store.history_head().unwrap().id, second);
     }
 
     #[test]

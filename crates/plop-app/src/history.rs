@@ -131,4 +131,14 @@ fn typing_checkpoint_undo_branch_and_browse_in_the_document() {
     assert_eq!(raw(&mut cx), "abcd");
     view.simulate_keystrokes("cmd-shift-z");
     assert_eq!(reopened.load_text().unwrap(), "<Bold>abcd</Bold>");
+
+    // A period finishes its own sentence even when typing continues immediately.
+    view.simulate_keystrokes("cmd-z cmd-a backspace a b . space c d .");
+    assert_eq!(raw(&mut cx), "ab. cd.");
+    view.simulate_keystrokes("cmd-z");
+    assert_eq!(raw(&mut cx), "ab.");
+    view.simulate_keystrokes("cmd-z");
+    assert_eq!(raw(&mut cx), "");
+    view.simulate_keystrokes("cmd-shift-z cmd-shift-z");
+    assert_eq!(reopened.load_text().unwrap(), "ab. cd.");
 }

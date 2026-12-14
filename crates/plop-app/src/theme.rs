@@ -32,14 +32,15 @@ impl Theme {
     pub fn for_appearance(appearance: WindowAppearance) -> Theme {
         let dark = matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark);
         let h = |c: Rgba| -> Hsla { c.into() };
+        // Brand purple from assets/windowdecor.svg, tinted for contrast on dark surfaces.
         if dark {
             Theme {
                 dark,
                 background: h(rgb(0x1e1e1e)),
                 text: h(rgb(0xe8e8e8)),
                 muted: h(rgb(0x9a9a9a)),
-                selection: h(rgba(0x4a7bd466)),
-                caret: h(rgb(0x6aa0f0)),
+                selection: h(rgba(0x786df066)),
+                caret: h(rgb(0xc7c3ff)),
                 card: h(rgb(0x2c2c2e)),
                 button: h(rgb(0x4a4a4d)),
             }
@@ -49,8 +50,8 @@ impl Theme {
                 background: h(rgb(0xffffff)),
                 text: h(rgb(0x1d1d1f)),
                 muted: h(rgb(0x6e6e73)),
-                selection: h(rgba(0x3a78e055)),
-                caret: h(rgb(0x1a5fd0)),
+                selection: h(rgba(0x2e22e82b)),
+                caret: h(rgb(0x2e22e8)),
                 card: h(rgb(0xffffff)),
                 button: h(rgb(0xe9e9ec)),
             }
