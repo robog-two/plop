@@ -959,7 +959,7 @@ unsafe fn make_item(item: &PopItem, target: &AnyObject, icon: bool) -> Retained<
 }
 
 /// Where the pointer is, in screen coordinates, to reopen a menu in the same place.
-pub fn pointer_location() -> (f64, f64) {
+pub fn pointer_screen_location() -> (f64, f64) {
     let at: NSPoint = unsafe { msg_send![class!(NSEvent), mouseLocation] };
     (at.x, at.y)
 }

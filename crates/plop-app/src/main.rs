@@ -1475,7 +1475,7 @@ fn show_context_menu(window: gpui::AnyWindowHandle, context: menu::ContextState,
     cx.spawn(async move |cx| {
         let mut context = context;
         // Reopening in place keeps the menu where it was, and nothing animates.
-        let at = platform::pointer_location();
+        let at = platform::pointer_screen_location();
         loop {
             let mut commands = Vec::new();
             let mut entries = Vec::new();
