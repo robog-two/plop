@@ -1,0 +1,43 @@
+name: Test
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUSTUP_TOOLCHAIN: '1.98.0'
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: Cache the embedding model
+        uses: actions/cache@v6
+        with:
+          path: models
+          key: model-${{ hashFiles('scripts/fetch-model.sh') }}
+
+      - name: Fetch the embedding model
+        run: sh scripts/fetch-model.sh
+
+      - name: Run tests
+        run: |
+          root=$PWD
+          . scripts/cargo-env.sh
+          "$cargo_bin" test --workspace --locked
