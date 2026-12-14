@@ -55,14 +55,28 @@ pub fn epoch_ms() -> f64 {
 }
 
 pub const BUBBLE_COUNT: usize = 8;
-/// Bubbles for open comments, after the eight for related passages. They are
-/// only opened for a real document, not for the sample bubbles.
-pub const COMMENT_SLOTS: usize = 4;
+/// Bubbles for open comments and extracted bubbles, after the eight for
+/// related passages. They are only opened for a real document, not for the
+/// sample bubbles.
+pub const COMMENT_SLOTS: usize = 6;
+
+/// What a card in the margin is: a comment in yellow, or an extracted bubble
+/// in violet. Their ids are counted apart, so the kind is part of the identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardKind {
+    Comment,
+    Idea,
+}
+
+/// Which card a bubble holds.
+pub type CardKey = (CardKind, u64);
 
 /// What a comment bubble shows, as the document hands it over: the paragraph
-/// the comment is anchored in, its text and its replies in order.
+/// the comment is anchored in, its text and its replies in order. An extracted
+/// bubble uses the same card with its text as the body and no replies.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommentCard {
+    pub kind: CardKind,
     pub id: u64,
     pub row: usize,
     pub body: String,
@@ -72,9 +86,13 @@ pub struct CommentCard {
 }
 
 impl CommentCard {
+    pub fn key(&self) -> CardKey {
+        (self.kind, self.id)
+    }
+
     /// Whether the two would be drawn the same, wherever they are.
     fn same_content(&self, other: &CommentCard) -> bool {
-        self.id == other.id && self.body == other.body && self.replies == other.replies && self.draft == other.draft
+        self.key() == other.key() && self.body == other.body && self.replies == other.replies && self.draft == other.draft
     }
 }
 
@@ -106,7 +124,7 @@ const DROPLET_CANVAS: f32 = 96.0;
 /// The height of the fade at the bottom of a comment's text that has more to show.
 const FADE_H: f32 = 10.0;
 /// What a comment bubble remembers when it shows no comment.
-const NO_COMMENT: (u64, usize, (usize, usize, u32)) = (u64::MAX, 0, (0, 0, 0));
+const NO_COMMENT: (CardKey, usize, (usize, usize, u32)) = ((CardKind::Comment, u64::MAX), 0, (0, 0, 0));
 
 /// Transparent room around what is seen, so shadows are not cut off. It is
 /// worked out from the shadow constants. The window is this much larger than
@@ -509,6 +527,10 @@ impl BubbleHub {
     }
 
     pub fn dismiss(&mut self, index: usize, cx: &mut Context<Self>) {
+        // An extracted bubble is kept by the document, which stops showing it.
+        if let Some(id) = self.bubbles[index].comment.as_ref().filter(|f| f.card.kind == CardKind::Idea).map(|f| f.card.id) {
+            return self.dismiss_idea(index, id, cx);
+        }
         let b = &mut self.bubbles[index];
         b.dismissed = true;
         b.hover = HoverGate::default();
@@ -618,11 +640,13 @@ impl BubbleHub {
             return false;
         }
         let visible = self.anchors.visible.clone();
-        let mut wanted: Vec<CommentCard> =
-            self.comment_cards.iter().filter(|c| visible.contains(&c.row)).take(COMMENT_SLOTS).cloned().collect();
+        // The ones nearest the top of the document come first, whatever their kind.
+        let mut on_screen: Vec<&CommentCard> = self.comment_cards.iter().filter(|c| visible.contains(&c.row)).collect();
+        on_screen.sort_by_key(|c| c.row);
+        let mut wanted: Vec<CommentCard> = on_screen.into_iter().take(COMMENT_SLOTS).cloned().collect();
         // A comment being written always has a bubble, or its text could not be seen.
         if let Some(writing) = self.comment_cards.iter().find(|c| c.draft.is_some() && visible.contains(&c.row)) {
-            if !wanted.iter().any(|c| c.id == writing.id) {
+            if !wanted.iter().any(|c| c.key() == writing.key()) {
                 if wanted.len() >= COMMENT_SLOTS {
                     wanted.pop();
                 }
@@ -631,8 +655,8 @@ impl BubbleHub {
         }
         let mut keep: Vec<Option<CommentCard>> = vec![None; self.bubbles.len()];
         for i in BUBBLE_COUNT..self.bubbles.len() {
-            let held = self.bubbles[i].comment.as_ref().map(|f| f.card.id);
-            if let Some(j) = held.and_then(|id| wanted.iter().position(|c| c.id == id)) {
+            let held = self.bubbles[i].comment.as_ref().map(|f| f.card.key());
+            if let Some(j) = held.and_then(|key| wanted.iter().position(|c| c.key() == key)) {
                 keep[i] = Some(wanted.remove(j));
             }
         }
@@ -655,7 +679,7 @@ impl BubbleHub {
                 b.paragraph = Some(card.row);
                 changed = true;
             }
-            let held_here = b.active && b.comment.as_ref().is_some_and(|f| f.card.id == card.id);
+            let held_here = b.active && b.comment.as_ref().is_some_and(|f| f.card.key() == card.key());
             if held_here && b.comment.as_ref().is_some_and(|f| f.card.same_content(&card)) {
                 continue;
             }
@@ -720,8 +744,28 @@ impl BubbleHub {
         });
     }
 
+    /// The Dismiss button of an extracted bubble: the bubble goes at once, and
+    /// the document keeps it in the package without showing it.
+    fn dismiss_idea(&mut self, index: usize, id: u64, cx: &mut Context<Self>) {
+        let Some(driver) = self.driver else { return };
+        let b = &mut self.bubbles[index];
+        b.dismissed = true;
+        b.hover = HoverGate::default();
+        b.anim = Transition::default();
+        self.apply(cx);
+        cx.defer(move |cx| {
+            driver.update(cx, |root, _, cx| root.dismiss_bubbled(id, cx)).ok();
+        });
+    }
+
+    /// Puts the text of a bubble on the clipboard.
     pub fn copy(&mut self, index: usize, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(self.bubbles[index].passage.text.clone()));
+        let b = &self.bubbles[index];
+        let text = match &b.comment {
+            Some(face) => face.card.body.clone(),
+            None => b.passage.text.clone(),
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
     /// Moves, resizes and shows or hides every bubble to match the document
@@ -970,7 +1014,7 @@ pub struct BubbleView {
     /// The scroll position of the text of an open comment, and the comment and
     /// number of replies it was last drawn for.
     comment_scroll: ScrollHandle,
-    comment_seen: std::cell::Cell<(u64, usize, (usize, usize, u32))>,
+    comment_seen: std::cell::Cell<(CardKey, usize, (usize, usize, u32))>,
 }
 
 impl Render for BubbleView {
@@ -1231,6 +1275,8 @@ impl BubbleView {
 
     /// A comment bubble: a yellow droplet that grows into a card with the
     /// comment and its replies as live text. Its bottom left corner is cinched.
+    /// An extracted bubble is drawn the same way in violet, with its text and
+    /// Copy and Dismiss, and with every corner rounded alike.
     #[allow(clippy::too_many_arguments)]
     fn build_comment(
         &self,
@@ -1260,7 +1306,12 @@ impl BubbleView {
         let (fw, fh) = (visible.w * scale, visible.h * scale);
         let (fx, fy) = (vx + (visible.w - fw) / 2.0, vy + (visible.h - fh) / 2.0);
         let usual = transition::lerp(rect.w / 2.0, popover::RADIUS, look.shape);
-        let r = bubble_shape::comment_radii(fw, fh, usual);
+        // An extracted bubble is violet with an ordinary rounded shape. Only a
+        // comment is yellow with the cinched corner.
+        let idea = face.card.kind == CardKind::Idea;
+        let (c_face, c_text, c_top, c_bottom) =
+            if idea { (theme.idea, theme.idea_text, theme.idea_top, theme.idea_bottom) } else { (theme.comment, theme.comment_text, theme.comment_top, theme.comment_bottom) };
+        let r = if idea { bubble_shape::plain_radii(fw, fh, usual) } else { bubble_shape::comment_radii(fw, fh, usual) };
         let (hover_hub, reply_hub, resolve_hub) = (hub.clone(), hub.clone(), hub.clone());
         let scroll_hub = hub;
         let line = |text: &String| {
@@ -1277,7 +1328,8 @@ impl BubbleView {
         let fit = layout.fit(max_h);
         // The comment is heavier than its replies, and they are set apart by space alone.
         // A comment that is still being written has no text of its own yet.
-        let body = (!layout.body.is_empty()).then(|| div().font_weight(FontWeight::MEDIUM).children(layout.body.iter().map(line)));
+        let body_weight = if idea { FontWeight::NORMAL } else { FontWeight::MEDIUM };
+        let body = (!layout.body.is_empty()).then(|| div().font_weight(body_weight).children(layout.body.iter().map(line)));
         // What is being typed, with its hint while it is empty, and the caret.
         let field = layout.draft.as_ref().map(|draft| {
             let reply = face.card.draft.as_ref().is_some_and(|d| d.reply);
@@ -1292,7 +1344,7 @@ impl BubbleView {
                 .top(px(draft.caret_line as f32 * bubble_shape::LINE + 1.0))
                 .w(px(1.5))
                 .h(px(bubble_shape::LINE - 2.0))
-                .bg(theme.comment_text);
+                .bg(c_text);
             let lines = div()
                 .when(draft.placeholder, |s| s.opacity(0.7))
                 .children(draft.lines.iter().map(|text| line(&if draft.placeholder { hint.clone() } else { text.clone() })));
@@ -1323,17 +1375,24 @@ impl BubbleView {
                     .hover(move |s| s.bg(hover))
                     .child(text)
             };
-            div()
-                .h(px(bubble_shape::CONTROL_H))
-                .flex()
-                .flex_row()
-                .gap(px(4.0))
-                .child(button("reply", t("comments.reply"), t("comments.reply_label")).on_click(move |_, _, cx| {
+            let row = div().h(px(bubble_shape::CONTROL_H)).flex().flex_row().gap(px(4.0));
+            if idea {
+                // The same two buttons the related passages have.
+                let [copy, dismiss] = card::button_labels();
+                row.child(button("copy", copy, t("bubbled.copy_label")).on_click(move |_, _, cx| {
+                    reply_hub.update(cx, |h, cx| h.copy(index, cx));
+                }))
+                .child(button("dismiss", dismiss, t("bubbled.dismiss_label")).on_click(move |_, _, cx| {
+                    resolve_hub.update(cx, |h, cx| h.dismiss(index, cx));
+                }))
+            } else {
+                row.child(button("reply", t("comments.reply"), t("comments.reply_label")).on_click(move |_, _, cx| {
                     reply_hub.update(cx, |h, cx| h.reply(index, cx));
                 }))
                 .child(button("resolve", t("comments.resolve"), t("comments.resolve_label")).on_click(move |_, _, cx| {
                     resolve_hub.update(cx, |h, cx| h.resolve(index, cx));
                 }))
+            }
         });
         // The text sits in an area of its own that scrolls when it is longer than
         // the area. The buttons are below that area, inside the bubble. A short
@@ -1345,9 +1404,9 @@ impl BubbleView {
         let seen = self.comment_seen.get();
         let replies = layout.replies.len();
         let draft_key = layout.draft.as_ref().map_or((0, 0, 0), |d| (d.lines.len(), d.caret_line, d.caret_x.to_bits()));
-        let same = seen.0 == face.card.id;
+        let same = seen.0 == face.card.key();
         let changed = same && (replies > seen.1 || draft_key != seen.2);
-        self.comment_seen.set((face.card.id, replies, draft_key));
+        self.comment_seen.set((face.card.key(), replies, draft_key));
         if !same {
             scroll.set_offset(point(px(0.0), px(0.0)));
         } else if replies > seen.1 {
@@ -1386,9 +1445,9 @@ impl BubbleView {
             // Start from the face's gradient colour at this height, so no band shows.
             let at = |y: f32| {
                 let t = (y / fh.max(1.0)).clamp(0.0, 1.0);
-                let (a, c) = (theme.comment_top, theme.comment_bottom);
+                let (a, c) = (c_top, c_bottom);
                 if solid {
-                    theme.comment
+                    c_face
                 } else {
                     gpui::hsla(transition::lerp(a.h, c.h, t), transition::lerp(a.s, c.s, t), transition::lerp(a.l, c.l, t), transition::lerp(a.a, c.a, t))
                 }
@@ -1412,13 +1471,13 @@ impl BubbleView {
                 .child(c)
         });
         let text = div().absolute().size_full().opacity(look.text).child(area).children(fade).children(controls);
-        // Glossy glass in yellow: a soft gradient, a bright band along the top
+        // Glossy glass in yellow or violet: a soft gradient, a bright band along the top
         // and a light rim. With Reduce Transparency it is one solid color.
         let sheen = |a: f32| gpui::hsla(0.0, 0.0, 1.0, bubble_shape::sheen_alpha(a, theme.dark));
         let face_fill: gpui::Background = if solid {
-            theme.comment.into()
+            c_face.into()
         } else {
-            let (top, bottom) = (theme.comment_top, theme.comment_bottom);
+            let (top, bottom) = (c_top, c_bottom);
             gpui::linear_gradient(180.0, gpui::linear_color_stop(top, 0.0), gpui::linear_color_stop(bottom, 1.0))
         };
         let gloss = (!solid).then(|| {
@@ -1453,11 +1512,11 @@ impl BubbleView {
         div()
             .id(("bubble", index))
             .role(Role::Group)
-            .aria_label(t("comments.bubble"))
+            .aria_label(if idea { t("bubbled.bubble") } else { t("comments.bubble") })
             .w(px(frame.w))
             .h(px(frame.h))
             .font(plop_app::fonts::default_font())
-            .text_color(theme.comment_text)
+            .text_color(c_text)
             .child(
                 // Only this shape counts as the bubble for the pointer.
                 div().id(("visible", index)).absolute().left(px(vx)).top(px(vy)).w(px(visible.w)).h(px(visible.h)).on_hover(

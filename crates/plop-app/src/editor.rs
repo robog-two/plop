@@ -655,6 +655,24 @@ impl Editor {
         }
     }
 
+    /// Takes the selected text out of the document as one edit, leaving the
+    /// clipboard alone, for Extract to Bubble. Gives back the visible offset
+    /// the text was taken from and the text, without the space around it.
+    /// None, with nothing changed, while codes are revealed or when nothing but
+    /// space is selected.
+    pub fn take_selection(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<(usize, String)> {
+        if self.doc.reveal || self.sel.is_empty() {
+            return None;
+        }
+        let range = self.sel.clone();
+        let text = self.doc.vis[range.clone()].trim().to_string();
+        if text.is_empty() {
+            return None;
+        }
+        self.replace(range.clone(), "", false, PendingEvent::Deleted, window, cx);
+        Some((range.start.min(self.doc.vis.len()), text))
+    }
+
     /// Shows or hides the tags, keeping the caret on the same character.
     pub fn toggle_reveal(&mut self, window: &Window, cx: &mut Context<Self>) {
         let raw_start = self.doc.vis_to_raw_insert(self.sel.start);

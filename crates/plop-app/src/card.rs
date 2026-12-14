@@ -65,14 +65,17 @@ pub fn layout(title: &str, passage: &str, max_height: f32) -> Layout {
 }
 
 /// Wraps a comment, its replies and the text being written, measuring with
-/// AppKit. The comment is set in a heavier weight than the replies. While
+/// AppKit, or the text of an extracted bubble. The comment is set in a heavier weight than the replies. While
 /// something is being written there is a field below them, and otherwise a
 /// row of buttons.
 pub fn comment_layout(card: &crate::bubbles::CommentCard) -> plop_app::bubble_shape::CommentLayout {
     use plop_app::bubble_shape::{caret_position, wrap_width, wrap_draft, CommentLayout, DraftLayout, TEXT_PT};
     let width = wrap_width();
     let wrap = |text: &str, weight: Weight| plop_app::popover::wrap_lines(text, width, &|s| glass::text_width(s, TEXT_PT, weight));
-    let body = if card.body.is_empty() { Vec::new() } else { wrap(&card.body, Weight::Semibold) };
+    // An extracted bubble holds the writer's own words in the regular weight.
+    let idea = card.kind == crate::bubbles::CardKind::Idea;
+    let body_weight = if idea { Weight::Regular } else { Weight::Semibold };
+    let body = if card.body.is_empty() { Vec::new() } else { wrap(&card.body, body_weight) };
     let replies = card.replies.iter().map(|r| wrap(r, Weight::Regular)).collect();
     let layout = CommentLayout::new(body, replies);
     let Some(draft) = &card.draft else { return layout.with_controls() };

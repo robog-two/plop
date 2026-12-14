@@ -34,6 +34,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use plop_app::export::file::Kind;
+use plop_app::bubbled::{self, BubbledSet};
 use plop_app::comments::{self, CommentSet};
 use plop_app::links::file_name;
 use plop_app::menu::{self, Command, Entry};
@@ -114,6 +115,10 @@ pub struct Root {
     comment_text: String,
     /// The comments changed and are not yet in the package.
     comments_dirty: bool,
+    /// The bubbles extracted from the text, kept in the package like the comments.
+    bubbled: BubbledSet,
+    /// The extracted bubbles changed and are not yet in the package.
+    bubbled_dirty: bool,
     /// Fades the status message and its glow in and out.
     status_fade: plop_app::transition::Transition,
     /// The message last shown, kept while it fades out.
@@ -336,6 +341,7 @@ impl Root {
                 this.collect_saves(cx);
                 this.collect_index(cx);
                 this.save_comments(cx);
+                this.save_bubbled(cx);
             })
             .ok();
         })
@@ -391,6 +397,7 @@ impl Root {
         .detach();
         let writer = start.store.map(Writer::start);
         let comments = if writer.is_some() && !sample_mode() { comments::load(&start.package) } else { CommentSet::new() };
+        let bubbled = if writer.is_some() && !sample_mode() { bubbled::load(&start.package) } else { BubbledSet::new() };
         let comment_text = editor.read(cx).visible_text().to_string();
         let save_failed = false;
         // The model loads on its own thread, so the window opens at once.
@@ -458,6 +465,8 @@ impl Root {
             field,
             comment_text,
             comments_dirty: false,
+            bubbled,
+            bubbled_dirty: false,
             status_fade: Default::default(),
             status_shown: String::new(),
         };
@@ -776,6 +785,11 @@ impl Root {
             if self.comments != before {
                 self.comments_dirty = true;
             }
+            let before = self.bubbled.clone();
+            self.bubbled.apply_edit(start, removed, inserted);
+            if self.bubbled != before {
+                self.bubbled_dirty = true;
+            }
             self.comment_text = now;
             // Quotes in the open Resolved Comments panel follow the text.
             self.refresh_resolved(cx);
@@ -796,6 +810,7 @@ impl Root {
             .active()
             .into_iter()
             .map(|c| bubbles::CommentCard {
+                kind: bubbles::CardKind::Comment,
                 id: c.id,
                 row: comments::row_of(text, c.anchor.start),
                 body: c.body.clone(),
@@ -806,7 +821,62 @@ impl Root {
                     .map(|(_, reply, text, caret)| bubbles::DraftView { reply: *reply, text: text.clone(), caret: *caret }),
             })
             .collect();
+        // An extracted bubble sits beside the paragraph it was taken from.
+        let ideas = self.bubbled.active().into_iter().map(|b| bubbles::CommentCard {
+            kind: bubbles::CardKind::Idea,
+            id: b.id,
+            row: comments::row_of(text, b.anchor.start),
+            body: b.text.clone(),
+            replies: Vec::new(),
+            draft: None,
+        });
+        let cards: Vec<bubbles::CommentCard> = cards.into_iter().chain(ideas).collect();
         hub.update(cx, |h, cx| h.set_comments(cards, cx));
+    }
+
+    /// Extract to Bubble: the selected text leaves the document, as one edit
+    /// that can be undone, and becomes a bubble beside the spot it was at.
+    /// The bubble is saved before the shorter text is.
+    fn extract_to_bubble(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Anything being written is posted first, and may change the selection's offsets.
+        self.end_draft(true, window, cx);
+        // Spots are brought up to date before the edit, so only this edit moves them.
+        self.sync_comments(cx);
+        let Some((at, text)) = self.editor.update(cx, |editor, cx| editor.take_selection(window, cx)) else { return };
+        // The editor's own notice of the edit comes later. Moving the spots now
+        // puts the new bubble after the edit, so the notice finds nothing to do.
+        self.sync_comments(cx);
+        self.bubbled.add(at..at, &text, unix_seconds());
+        self.bubbled_dirty = true;
+        self.save_bubbled(cx);
+        self.push_comments(cx);
+    }
+
+    /// The Dismiss button of an extracted bubble. The bubble stays in the package.
+    fn dismiss_bubbled(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.bubbled.dismiss(id) {
+            self.bubbled_dirty = true;
+            self.save_bubbled(cx);
+        }
+        self.push_comments(cx);
+    }
+
+    /// Writes the extracted bubbles when they changed, as the comments are.
+    /// True when nothing is left unsaved.
+    fn save_bubbled(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.bubbled_dirty || self.writer.is_none() || self.moving {
+            return !self.bubbled_dirty;
+        }
+        match bubbled::save(&self.package, &self.bubbled) {
+            Ok(()) => {
+                self.bubbled_dirty = false;
+                true
+            }
+            Err(error) => {
+                self.show_failure(&StoreError::from(error), cx);
+                false
+            }
+        }
     }
 
     /// Add Comment: a comment on the selected text, with its bubble open and
@@ -982,6 +1052,7 @@ impl Root {
         }
         self.send_text(false, cx);
         let mut ok = self.save_comments(cx);
+        ok &= self.save_bubbled(cx);
         for answer in std::mem::take(&mut self.pending) {
             match answer.recv().unwrap_or_else(|_| Err(plop_app::writer::disconnected())) {
                 Ok(_) => {}

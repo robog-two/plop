@@ -112,6 +112,11 @@ resolved_on = "Resolved {when}"
 reopen = "Reopen"
 reopen_label = "Reopen this comment"
 
+[bubbled]
+bubble = "Extracted idea"
+copy_label = "Copy the text of this idea"
+dismiss_label = "Dismiss this idea"
+
 [save]
 failed = "Couldn't save {name}. {problem} Your text is still in the window"
 move_failed = "Couldn't move to {name}. {problem}"
