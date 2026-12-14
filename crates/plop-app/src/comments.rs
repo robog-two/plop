@@ -154,6 +154,18 @@ impl CommentSet {
         list
     }
 
+    /// The text ranges the open comments are about, for marking them in the
+    /// document. Comments whose text is gone have nothing to mark.
+    pub fn marks(&self) -> Vec<Range<usize>> {
+        self.active().into_iter().filter(|c| !c.anchor.is_empty()).map(|c| c.anchor.clone()).collect()
+    }
+
+    /// The open comment the caret or selection `at` lies inside, for the
+    /// keyboard commands. With several, the most recently created.
+    pub fn at(&self, at: &Range<usize>) -> Option<u64> {
+        self.active().into_iter().filter(|c| covers(&c.anchor, at)).max_by_key(|c| (c.created, c.id)).map(|c| c.id)
+    }
+
     /// Keeps anchors on their text after an edit that replaced `removed_len`
     /// bytes at `start` with `inserted_len` new bytes. Anchors after the edit
     /// shift, anchors around it grow or shrink, and an anchor whose text was
@@ -163,6 +175,12 @@ impl CommentSet {
             c.anchor = adjust(&c.anchor, start, removed_len, inserted_len);
         }
     }
+}
+
+/// Whether a caret or selection lies inside an anchor, its ends included.
+/// An anchor with no text holds nothing.
+pub fn covers(anchor: &Range<usize>, at: &Range<usize>) -> bool {
+    !anchor.is_empty() && anchor.start <= at.start && at.end <= anchor.end
 }
 
 fn adjust(anchor: &Range<usize>, start: usize, removed: usize, inserted: usize) -> Range<usize> {
@@ -371,6 +389,50 @@ pub fn edit_between(old: &str, new: &str) -> (usize, usize, usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn marks_are_the_open_anchors_with_text() {
+        let mut set = CommentSet::new();
+        set.add(2..5, "a", 1);
+        let gone = set.add(6..9, "b", 2);
+        set.add(7..7, "c", 3);
+        set.add(1..3, "d", 4);
+        set.resolve(gone, 9);
+        assert_eq!(set.marks(), vec![2..5, 1..3]);
+    }
+
+    #[test]
+    fn a_caret_is_inside_an_anchor_up_to_both_ends() {
+        assert!(covers(&(2..5), &(2..2)));
+        assert!(covers(&(2..5), &(5..5)));
+        assert!(covers(&(2..5), &(3..4)));
+        assert!(covers(&(2..5), &(2..5)));
+        assert!(!covers(&(2..5), &(1..1)));
+        assert!(!covers(&(2..5), &(6..6)));
+        assert!(!covers(&(2..5), &(4..6)));
+        assert!(!covers(&(3..3), &(3..3)));
+    }
+
+    #[test]
+    fn at_picks_the_newest_open_comment_around_the_caret() {
+        let mut set = CommentSet::new();
+        let old = set.add(0..10, "old", 100);
+        let new = set.add(2..6, "new", 200);
+        set.add(8..10, "elsewhere", 300);
+        assert_eq!(set.at(&(3..3)), Some(new));
+        assert_eq!(set.at(&(7..7)), Some(old));
+        set.resolve(new, 400);
+        assert_eq!(set.at(&(3..3)), Some(old));
+        assert_eq!(set.at(&(11..11)), None);
+    }
+
+    #[test]
+    fn at_breaks_a_tie_in_time_by_the_later_id() {
+        let mut set = CommentSet::new();
+        set.add(0..4, "a", 5);
+        let b = set.add(0..4, "b", 5);
+        assert_eq!(set.at(&(1..2)), Some(b));
+    }
+
     use super::*;
 
     #[test]

@@ -775,8 +775,11 @@ impl Root {
         self.push_comments(cx);
     }
 
-    /// Hands the open comments to the bubbles, each with its paragraph.
+    /// Hands the open comments to the bubbles, each with its paragraph, and
+    /// their text to the editor to mark.
     fn push_comments(&self, cx: &mut Context<Self>) {
+        let marks = self.comments.marks();
+        self.editor.update(cx, |e, cx| e.set_comment_marks(marks, cx));
         let Some(hub) = self.hub.clone() else { return };
         let text = self.editor.read(cx).visible_text();
         let writing = self.field.read(cx).draft().map(|d| (d.id, d.kind == Kind::Reply, d.input.text().to_string(), d.input.cursor()));

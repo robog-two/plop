@@ -8,6 +8,7 @@ pub mod comments;
 pub mod droplet;
 pub mod edges;
 pub mod fonts;
+pub mod highlight;
 pub mod hit;
 pub mod lens;
 pub mod decor;

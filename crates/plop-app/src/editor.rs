@@ -14,6 +14,7 @@ use gpui::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use plop_app::edges;
+use plop_app::highlight;
 use plop_app::hit::{self, Row};
 use plop_app::menu::{ContextState, Format, State};
 use plop_app::pending::{self, Event as PendingEvent};
@@ -176,6 +177,9 @@ pub struct Editor {
     /// Bold, italic and heading choices made with only a caret, used by the next typed text.
     pending: Pending,
     last_format: Option<Format>,
+    /// The text the open comments are about, as visible offsets, painted
+    /// behind the text. The document window keeps them current.
+    comment_marks: Vec<Range<usize>>,
     // Adjacent insertions may share an undo step. Other edits are independent.
     pub typing_span: Option<TypingSpan>,
     pub theme: Theme,
@@ -207,6 +211,7 @@ impl Editor {
             last_anchors: Anchors::default(),
             pending: Pending::default(),
             last_format: None,
+            comment_marks: Vec::new(),
             typing_span: None,
             theme,
         }
@@ -272,6 +277,14 @@ impl Editor {
         }
         let shown = pending::format_for(styling::style_state(&self.doc, &self.sel), self.pending, self.sel.is_empty(), false);
         Format { selection: !self.sel.is_empty(), ..shown }
+    }
+
+    /// Sets the text ranges to mark as commented on.
+    pub fn set_comment_marks(&mut self, marks: Vec<Range<usize>>, cx: &mut Context<Self>) {
+        if self.comment_marks != marks {
+            self.comment_marks = marks;
+            cx.notify();
+        }
     }
 
     /// Tells the app when the menu checkmarks would change.
@@ -955,9 +968,13 @@ struct EditorElement {
 }
 
 struct Prepaint {
+    marks: Vec<PaintQuad>,
     selection: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
 }
+
+/// How strongly the theme's comment color marks commented text.
+const COMMENT_MARK_ALPHA: f32 = 0.35;
 
 fn hsla_of(c: tags::Rgb) -> Hsla {
     rgb(((c.0 as u32) << 16) | ((c.1 as u32) << 8) | c.2 as u32).into()
@@ -1121,9 +1138,37 @@ impl Element for EditorElement {
         let editor = self.editor.read(cx);
         let layout = editor.layout.as_ref().unwrap();
         let mut selection = Vec::new();
+        let mut marks = Vec::new();
         let mut cursor = None;
         for p in &layout.paras[layout.drawn.clone()] {
             let y0 = bounds.top() + p.top - scroll_y;
+            // Commented text, behind the selection. Revealed codes have other
+            // offsets, and an empty paragraph has no text to mark.
+            if let (false, Some(line)) = (editor.doc.reveal, &p.line) {
+                for mark in &editor.comment_marks {
+                    let (lo, hi) = (mark.start.max(p.vis.start), mark.end.min(p.vis.end));
+                    if lo >= hi || !editor.doc.vis.is_char_boundary(lo) || !editor.doc.vis.is_char_boundary(hi) {
+                        continue;
+                    }
+                    let a = place(line, lo - p.vis.start, p.line_height, true).unwrap_or_default();
+                    let b = line.position_for_index(hi - p.vis.start, p.line_height).unwrap_or_default();
+                    let spans = highlight::line_spans(
+                        (a.x.into(), a.y.into()),
+                        (b.x.into(), b.y.into()),
+                        p.line_height.into(),
+                        bounds.size.width.into(),
+                    );
+                    for span in spans {
+                        marks.push(fill(
+                            Bounds::new(
+                                point(bounds.left() + px(span.x0), y0 + px(span.y)),
+                                size(px(span.x1 - span.x0), p.line_height),
+                            ),
+                            theme.comment.opacity(COMMENT_MARK_ALPHA),
+                        ));
+                    }
+                }
+            }
             let lo = sel.start.max(p.vis.start);
             let hi = sel.end.min(p.vis.end);
             if sel.is_empty() {
@@ -1167,7 +1212,7 @@ impl Element for EditorElement {
             }
         }
         let cursor = if focused { cursor } else { None };
-        Prepaint { selection, cursor }
+        Prepaint { marks, selection, cursor }
     }
 
     fn paint(
@@ -1190,6 +1235,9 @@ impl Element for EditorElement {
                 editor.update(cx, |e, cx| e.on_mouse_move(event, window, cx));
             }
         });
+        for quad in prepaint.marks.drain(..) {
+            window.paint_quad(quad);
+        }
         for quad in prepaint.selection.drain(..) {
             window.paint_quad(quad);
         }
