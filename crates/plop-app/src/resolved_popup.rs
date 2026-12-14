@@ -3,7 +3,7 @@
 //! quiet Reopen control.
 
 use gpui::{
-    div, prelude::*, px, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role,
+    div, prelude::*, px, Div, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Role,
     SharedString, Stateful, Window,
 };
 use plop_app::comments::{self, CommentSet};
