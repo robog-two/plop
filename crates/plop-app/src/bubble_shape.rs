@@ -13,10 +13,31 @@ pub const PAD: f32 = 12.0;
 pub const LINE: f32 = 16.0;
 pub const TEXT_PT: f32 = 12.0;
 pub const GAP: f32 = 8.0;
+/// The tallest an open comment may be. Longer text scrolls inside it.
+pub const MAX_HEIGHT: f32 = 260.0;
+/// Space kept free at the right of each line, so text a little wider than
+/// measured still stays inside the bubble.
+pub const SLACK: f32 = 4.0;
 
 /// The width the text may use.
 pub fn text_width() -> f32 {
     WIDTH - 2.0 * PAD
+}
+
+/// The width lines are wrapped to, a little narrower than the space for them.
+pub fn wrap_width() -> f32 {
+    text_width() - SLACK
+}
+
+/// The size of a bubble once it is limited to a tallest height.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fit {
+    /// The height of the whole bubble.
+    pub height: f32,
+    /// The height of the area for the text, above the buttons.
+    pub body_h: f32,
+    /// How far the text is moved up inside that area.
+    pub offset: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,12 +84,14 @@ pub struct CommentLayout {
     pub draft: Option<DraftLayout>,
     /// The Reply and Resolve buttons, below everything else.
     pub controls: bool,
+    /// The height of the text blocks and the gaps between them, without padding.
+    pub content_h: f32,
 }
 
 impl CommentLayout {
     /// A comment with its replies and nothing else. An empty body is left out.
     pub fn new(body: Vec<String>, replies: Vec<Vec<String>>) -> Self {
-        CommentLayout { width: WIDTH, height: 0.0, body, replies, draft: None, controls: false }.sized()
+        CommentLayout { width: WIDTH, height: 0.0, body, replies, draft: None, controls: false, content_h: 0.0 }.sized()
     }
 
     pub fn with_draft(mut self, draft: DraftLayout) -> Self {
@@ -92,7 +115,29 @@ impl CommentLayout {
         let gaps = blocks.saturating_sub(1);
         let controls = if self.controls { CONTROL_H } else { 0.0 };
         self.height = 2.0 * PAD + lines as f32 * LINE + gaps as f32 * GAP + controls;
+        let content_blocks = blocks - usize::from(self.controls);
+        self.content_h = lines as f32 * LINE + content_blocks.saturating_sub(1) as f32 * GAP;
         self
+    }
+
+    /// The bubble's size when it may be no taller than `max_h`. The buttons
+    /// always stay inside. Text that does not fit is shown a whole number of
+    /// lines tall and moved up so the line being written stays in view.
+    pub fn fit(&self, max_h: f32) -> Fit {
+        let controls = if self.controls { CONTROL_H + if self.content_h > 0.0 { GAP } else { 0.0 } } else { 0.0 };
+        let chrome = 2.0 * PAD + controls;
+        let avail = max_h - chrome;
+        if self.content_h <= avail {
+            return Fit { height: self.height, body_h: self.content_h, offset: 0.0 };
+        }
+        let body_h = ((avail / LINE).floor().max(1.0)) * LINE;
+        let mut offset = 0.0;
+        if let Some(d) = &self.draft {
+            let top = self.content_h - d.lines.len() as f32 * LINE;
+            let caret_bottom = top + (d.caret_line + 1) as f32 * LINE;
+            offset = (caret_bottom - body_h).clamp(0.0, self.content_h - body_h);
+        }
+        Fit { height: chrome + body_h, body_h, offset }
     }
 }
 
@@ -265,6 +310,50 @@ mod tests {
         // A new comment has no body yet, so there is no gap above the field.
         let fresh = CommentLayout::new(Vec::new(), Vec::new()).with_draft(draft);
         assert_eq!(fresh.height, 2.0 * PAD + 2.0 * LINE);
+    }
+
+    #[test]
+    fn a_short_comment_keeps_its_natural_height() {
+        let l = CommentLayout::new(vec!["a".into()], vec![vec!["b".into()]]).with_controls();
+        let f = l.fit(MAX_HEIGHT);
+        assert_eq!(f.height, l.height);
+        assert_eq!(f.body_h, l.content_h);
+        assert_eq!(f.offset, 0.0);
+    }
+
+    #[test]
+    fn a_long_comment_stops_at_the_maximum_with_the_buttons_inside() {
+        let lines: Vec<String> = (0..40).map(|i| i.to_string()).collect();
+        let l = CommentLayout::new(lines, vec![vec!["r".into()]]).with_controls();
+        let f = l.fit(MAX_HEIGHT);
+        assert!(f.height <= MAX_HEIGHT && f.height > MAX_HEIGHT - LINE);
+        assert_eq!(f.height, 2.0 * PAD + f.body_h + GAP + CONTROL_H);
+        assert_eq!(f.body_h % LINE, 0.0);
+        assert_eq!(f.offset, 0.0);
+        // Even a tiny maximum leaves one line and the buttons.
+        let tiny = l.fit(10.0);
+        assert_eq!(tiny.body_h, LINE);
+        assert_eq!(tiny.height, 2.0 * PAD + LINE + GAP + CONTROL_H);
+    }
+
+    #[test]
+    fn a_long_draft_scrolls_to_keep_the_caret_line_in_view() {
+        let lines = |n: usize| vec![String::new(); n];
+        let draft = |caret_line| DraftLayout { lines: lines(30), placeholder: false, caret_line, caret_x: 0.0 };
+        let at_end = CommentLayout::new(Vec::new(), Vec::new()).with_draft(draft(29));
+        let f = at_end.fit(MAX_HEIGHT);
+        assert_eq!(f.height, 2.0 * PAD + f.body_h);
+        assert_eq!(f.offset, at_end.content_h - f.body_h);
+        let at_start = CommentLayout::new(Vec::new(), Vec::new()).with_draft(draft(0));
+        assert_eq!(at_start.fit(MAX_HEIGHT).offset, 0.0);
+        let middle = CommentLayout::new(Vec::new(), Vec::new()).with_draft(draft(20));
+        let f = middle.fit(MAX_HEIGHT);
+        assert!(f.offset <= 20.0 * LINE && 21.0 * LINE <= f.offset + f.body_h);
+    }
+
+    #[test]
+    fn wrapped_lines_are_narrower_than_the_text_area() {
+        assert!(wrap_width() < text_width());
     }
 
     #[test]

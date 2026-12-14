@@ -19,6 +19,9 @@ pub struct Theme {
     /// The face of a comment bubble, and the text on it.
     pub comment: Hsla,
     pub comment_text: Hsla,
+    /// The glossy gradient of a comment bubble, from its top to its bottom.
+    pub comment_top: Hsla,
+    pub comment_bottom: Hsla,
 }
 
 impl Theme {
@@ -51,6 +54,8 @@ impl Theme {
                 bar: h(rgb(0x786df0)),
                 comment: h(rgb(0x5c4c0e)),
                 comment_text: h(rgb(0xfff4cc)),
+                comment_top: h(rgb(0x75611a)),
+                comment_bottom: h(rgb(0x4a3b0c)),
             }
         } else {
             Theme {
@@ -65,6 +70,8 @@ impl Theme {
                 bar: h(rgb(0x2e22e8)),
                 comment: h(rgb(0xffe680)),
                 comment_text: h(rgb(0x1d1d1f)),
+                comment_top: h(rgb(0xfff5bd)),
+                comment_bottom: h(rgb(0xffd94f)),
             }
         }
     }
@@ -102,6 +109,10 @@ mod tests {
             let theme = Theme::for_appearance(appearance);
             let ratio = contrast(theme.comment_text, theme.comment);
             assert!(ratio >= 4.5, "{appearance:?}: comment text contrast {ratio:.2} is below 4.5");
+            for end in [theme.comment_top, theme.comment_bottom] {
+                let ratio = contrast(theme.comment_text, end);
+                assert!(ratio >= 4.5, "{appearance:?}: comment text contrast {ratio:.2} on the gradient is below 4.5");
+            }
         }
     }
 

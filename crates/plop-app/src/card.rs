@@ -69,8 +69,8 @@ pub fn layout(title: &str, passage: &str, max_height: f32) -> Layout {
 /// something is being written there is a field below them, and otherwise a
 /// row of buttons.
 pub fn comment_layout(card: &crate::bubbles::CommentCard) -> plop_app::bubble_shape::CommentLayout {
-    use plop_app::bubble_shape::{caret_position, text_width, wrap_draft, CommentLayout, DraftLayout, TEXT_PT};
-    let width = text_width();
+    use plop_app::bubble_shape::{caret_position, wrap_width, wrap_draft, CommentLayout, DraftLayout, TEXT_PT};
+    let width = wrap_width();
     let wrap = |text: &str, weight: Weight| plop_app::popover::wrap_lines(text, width, &|s| glass::text_width(s, TEXT_PT, weight));
     let body = if card.body.is_empty() { Vec::new() } else { wrap(&card.body, Weight::Semibold) };
     let replies = card.replies.iter().map(|r| wrap(r, Weight::Regular)).collect();

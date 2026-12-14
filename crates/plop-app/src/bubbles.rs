@@ -898,7 +898,7 @@ impl BubbleHub {
                 changed = true;
             }
             let (card_w, card_h) = match &b.comment {
-                Some(face) => (face.layout.width, face.layout.height.min(self.card_max_height)),
+                Some(face) => (face.layout.width, face.layout.fit(self.card_max_height.min(bubble_shape::MAX_HEIGHT)).height),
                 None => (b.layout.width, b.layout.height),
             };
             b.open_rect = expanded(b.side, b.mode, &b.rect, card_w, card_h, &screen);
@@ -1097,7 +1097,8 @@ impl BubbleView {
             window.request_animation_frame();
         }
         if let Some(face) = comment {
-            return self.build_comment(window, theme, &face, p, (rect, open_rect, frame, native), (scale, opacity), hub);
+            let max_h = hub.read(cx).card_max_height.min(bubble_shape::MAX_HEIGHT);
+            return self.build_comment(window, theme, &face, max_h, p, (rect, open_rect, frame, native), (scale, opacity), hub);
         }
         if populated {
             let key = GlassKey::new(theme.dark, reduce_transparency, window.scale_factor());
@@ -1223,6 +1224,7 @@ impl BubbleView {
         window: &mut gpui::Window,
         theme: Theme,
         face: &CommentFace,
+        max_h: f32,
         p: f32,
         (rect, open_rect, frame, native): (Rect, Rect, Rect, Option<NsWindow>),
         (scale, opacity): (f32, f32),
@@ -1249,9 +1251,17 @@ impl BubbleView {
         let (hover_hub, reply_hub, resolve_hub) = (hub.clone(), hub.clone(), hub.clone());
         let scroll_hub = hub;
         let line = |text: &String| {
-            div().h(px(bubble_shape::LINE)).text_size(px(bubble_shape::TEXT_PT)).line_height(px(bubble_shape::LINE)).whitespace_nowrap().child(text.clone())
+            div()
+                .w(px(bubble_shape::text_width()))
+                .h(px(bubble_shape::LINE))
+                .overflow_hidden()
+                .text_size(px(bubble_shape::TEXT_PT))
+                .line_height(px(bubble_shape::LINE))
+                .whitespace_nowrap()
+                .child(text.clone())
         };
         let layout = &face.layout;
+        let fit = layout.fit(max_h);
         // The comment is heavier than its replies, and they are set apart by space alone.
         // A comment that is still being written has no text of its own yet.
         let body = (!layout.body.is_empty()).then(|| div().font_weight(FontWeight::MEDIUM).children(layout.body.iter().map(line)));
@@ -1312,26 +1322,66 @@ impl BubbleView {
                     resolve_hub.update(cx, |h, cx| h.resolve(index, cx));
                 }))
         });
-        let text = div()
+        // The text sits in an area of its own that clips it, moved up when it is
+        // longer than the area. The buttons are below that area, inside the bubble.
+        let scrolled = div()
             .absolute()
-            .left(px(bubble_shape::PAD))
-            .top(px(bubble_shape::PAD))
+            .left_0()
+            .top(px(-fit.offset))
             .w(px(bubble_shape::text_width()))
             .flex()
             .flex_col()
             .gap(px(bubble_shape::GAP))
-            .opacity(look.text)
             .children(body)
             .children(layout.replies.iter().map(|reply| div().children(reply.iter().map(line))))
-            .children(field)
-            .children(controls);
+            .children(field);
+        let area = div()
+            .absolute()
+            .left(px(bubble_shape::PAD))
+            .top(px(bubble_shape::PAD))
+            .w(px(bubble_shape::text_width()))
+            .h(px(fit.body_h))
+            .overflow_hidden()
+            .child(scrolled);
+        let controls = controls.map(|c| {
+            div()
+                .absolute()
+                .left(px(bubble_shape::PAD))
+                .top(px(bubble_shape::PAD + fit.body_h + if fit.body_h > 0.0 { bubble_shape::GAP } else { 0.0 }))
+                .w(px(bubble_shape::text_width()))
+                .child(c)
+        });
+        let text = div().absolute().size_full().opacity(look.text).child(area).children(controls);
+        // Glossy glass in yellow: a soft gradient, a bright band along the top
+        // and a light rim. With Reduce Transparency it is one solid color.
+        let solid = platform::reduce_transparency();
+        let sheen = |a: f32| gpui::hsla(0.0, 0.0, 1.0, if theme.dark { a * 0.45 } else { a });
+        let face_fill: gpui::Background = if solid {
+            theme.comment.into()
+        } else {
+            let (top, bottom) = (theme.comment_top, theme.comment_bottom);
+            gpui::linear_gradient(180.0, gpui::linear_color_stop(top.opacity(0.94), 0.0), gpui::linear_color_stop(bottom.opacity(0.9), 1.0))
+        };
+        let gloss = (!solid).then(|| {
+            div()
+                .absolute()
+                .left(px(1.0))
+                .top(px(1.0))
+                .w(px((fw - 2.0).max(0.0)))
+                .h(px(((fh - 2.0) * 0.45).max(0.0)))
+                .rounded_tl(px((r.top_left - 1.0).max(0.0)))
+                .rounded_tr(px((r.top_right - 1.0).max(0.0)))
+                .bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(sheen(0.7), 0.0), gpui::linear_color_stop(sheen(0.08), 1.0)))
+        });
         let card = div()
             .absolute()
             .left(px(fx))
             .top(px(fy))
             .w(px(fw))
             .h(px(fh))
-            .bg(theme.comment)
+            .bg(face_fill)
+            .border_1()
+            .border_color(sheen(if solid { 0.25 } else { 0.55 }))
             .rounded_tl(px(r.top_left))
             .rounded_tr(px(r.top_right))
             .rounded_br(px(r.bottom_right))
@@ -1339,6 +1389,7 @@ impl BubbleView {
             .shadow_md()
             .overflow_hidden()
             .opacity(opacity)
+            .children(gloss)
             .children((look.text > 0.0).then_some(text));
         div()
             .id(("bubble", index))
