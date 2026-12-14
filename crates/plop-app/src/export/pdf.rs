@@ -28,8 +28,6 @@ use crate::tags::Rgb;
 /// Space around the text on every side, in points. 72 points are one inch.
 const MARGIN: f64 = 72.0;
 const BODY_SIZE: f64 = 12.0;
-/// Space between paragraphs, in the editor's proportion to its text size.
-const GAP: f64 = BODY_SIZE * 12.0 / 17.0;
 /// The editor's text color in light appearance.
 const TEXT_COLOR: Rgb = Rgb(0x1d, 0x1d, 0x1f);
 
@@ -163,6 +161,12 @@ fn wrap(block: &Block, size: f64, width: f64) -> Vec<(CFRetained<CTLine>, f64, f
     lines
 }
 
+/// The space between two paragraphs, in the editor's proportion to its text
+/// size (12 of 17). Items of one kind of list sit closer.
+fn gap_between(above: ListKind, below: ListKind) -> f64 {
+    f64::from(lists::gap_after(above, Some(below), 12.0)) * BODY_SIZE / 17.0
+}
+
 /// Puts the wrapped lines on pages. A heading is not left at the foot of a
 /// page without the line after it. There is always at least one page.
 fn paginate(blocks: &[Block], paper: Paper) -> Vec<Vec<Placed>> {
@@ -178,12 +182,12 @@ fn paginate(blocks: &[Block], paper: Paper) -> Vec<Vec<Placed>> {
     let mut y = 0.0;
     for (i, block) in blocks.iter().enumerate() {
         if i > 0 && y > 0.0 {
-            y += GAP;
+            y += gap_between(blocks[i - 1].list, block.list);
         }
         let empty_height = size(block) * f64::from(LINE_HEIGHT);
         if block.heading > 0 && y > 0.0 {
             let own: f64 = wrapped[i].iter().map(|l| l.1).sum();
-            let next = wrapped.get(i + 1).and_then(|l| l.first()).map_or(0.0, |l| GAP + l.1);
+            let next = wrapped.get(i + 1).and_then(|l| l.first()).map_or(0.0, |l| gap_between(block.list, blocks[i + 1].list) + l.1);
             if y + own + next > height {
                 pages.push(Vec::new());
                 y = 0.0;
@@ -282,6 +286,23 @@ mod tests {
                 }
             }
             out
+        })
+    }
+
+    /// Every character of the first page with its box, for text that is plain ASCII.
+    fn glyphs(bytes: &[u8]) -> Vec<(char, (f64, f64, f64, f64))> {
+        autoreleasepool(|_| {
+            let data = NSData::with_bytes(bytes);
+            let doc = unsafe { PDFDocument::initWithData(PDFDocument::alloc(), &data) }.expect("a PDF");
+            let page = unsafe { doc.pageAtIndex(0) }.unwrap();
+            let text = unsafe { page.string() }.map(|s| s.to_string()).unwrap_or_default();
+            text.chars()
+                .enumerate()
+                .map(|(at, c)| {
+                    let r = unsafe { page.characterBoundsAtIndex(at as isize) };
+                    (c, (r.origin.x, r.origin.y, r.size.width, r.size.height))
+                })
+                .collect()
         })
     }
 
@@ -399,7 +420,18 @@ mod tests {
         let marker: Vec<_> = found.iter().filter(|b| b.0 < text_left).collect();
         assert_eq!(text.len(), 4, "{found:?}");
         assert!(!marker.is_empty(), "{found:?}");
-        // PDFKit adds a box for the space after the marker, so only starts are checked.
-        assert!(marker.iter().all(|b| b.0 >= MARGIN - 1.0), "{found:?}");
+        // PDFKit also reports a box for the space after the marker, so that is
+        // left out: the last visible box of the marker must end before the text.
+        let glyphs = glyphs(&bytes);
+        let visible: Vec<_> = glyphs.iter().filter(|(c, _)| !c.is_whitespace()).collect();
+        let marker_right = visible
+            .iter()
+            .filter(|(_, b)| b.0 < text_left)
+            .map(|(_, b)| b.0 + b.2)
+            .fold(f64::MIN, f64::max);
+        let text_start = visible.iter().map(|(_, b)| b.0).filter(|x| *x >= text_left).fold(f64::MAX, f64::min);
+        assert!(marker_right > MARGIN, "{glyphs:?}");
+        assert!(marker_right <= text_start, "marker {marker_right} runs into text at {text_start}: {glyphs:?}");
+        assert!(marker_right <= MARGIN + lists::indent(ListKind::Number, BODY_SIZE as f32) as f64, "{glyphs:?}");
     }
 }

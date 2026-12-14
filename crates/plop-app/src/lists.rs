@@ -65,9 +65,22 @@ pub fn marker(kind: ListKind, number: usize) -> Option<String> {
 }
 
 /// How far the text of an item is pushed in, in units of the text size.
-pub const INDENT_EM: f32 = 1.8;
+pub const INDENT_EM: f32 = 2.2;
 /// The least space between the end of a marker and the text, in text sizes.
 pub const GAP_EM: f32 = 0.4;
+
+/// The space between two items of the same kind of list, in pixels.
+pub const ITEM_GAP: f32 = 4.0;
+
+/// The space below a paragraph, given the full gap between paragraphs. Two
+/// items next to each other in the same kind of list sit closer together.
+pub fn gap_after(kind: ListKind, next: Option<ListKind>, full: f32) -> f32 {
+    if kind != ListKind::None && next == Some(kind) {
+        ITEM_GAP.min(full)
+    } else {
+        full
+    }
+}
 
 /// The indent of the text of a list item at this text size. Paragraphs that
 /// are not list items are not indented.
@@ -182,6 +195,32 @@ mod tests {
         let at = marker_x(30.6, 10.0, 17.0);
         assert!((at + 10.0 + 17.0 * GAP_EM - 30.6).abs() < 1e-4);
         assert_eq!(marker_x(30.6, 40.0, 17.0), 0.0);
+    }
+
+    #[test]
+    fn a_three_digit_marker_fits_in_the_indent_at_body_size() {
+        let size = 17.0;
+        let indent = indent(Number, size);
+        // Digits at 0.6 em and the dot at 0.3 em, about as wide as a system font makes them.
+        let wide = (3.0 * 0.6 + 0.3) * size;
+        assert!(wide <= indent, "{wide} in {indent}");
+        // The marker then starts at the edge or after it and ends before the text.
+        assert!(marker_x(indent, wide, size) + wide <= indent);
+        // At 0.5 em and 0.25 em the whole gap fits as well.
+        let narrow = (3.0 * 0.5 + 0.25) * size;
+        let at = marker_x(indent, narrow, size);
+        assert!(at > 0.0 && (at + narrow + size * GAP_EM - indent).abs() < 1e-3);
+    }
+
+    #[test]
+    fn items_of_the_same_list_kind_sit_close_and_anything_else_has_the_full_gap() {
+        assert_eq!(gap_after(Bullet, Some(Bullet), 12.0), ITEM_GAP);
+        assert_eq!(gap_after(Number, Some(Number), 12.0), ITEM_GAP);
+        assert_eq!(gap_after(Bullet, Some(Number), 12.0), 12.0);
+        assert_eq!(gap_after(Number, Some(None), 12.0), 12.0);
+        assert_eq!(gap_after(None, Some(None), 12.0), 12.0);
+        assert_eq!(gap_after(Bullet, Option::None, 12.0), 12.0);
+        assert_eq!(gap_after(Bullet, Some(Bullet), 2.0), 2.0);
     }
 
     #[test]

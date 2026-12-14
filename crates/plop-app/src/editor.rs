@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gpui::{
     actions, div, fill, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context,
     DispatchPhase, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, FontStyle, FontWeight, GlobalElementId, Hsla, KeyBinding, LayoutId,
+    Focusable, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hsla, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
     ScrollEvent, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
@@ -1104,7 +1104,8 @@ impl Element for EditorElement {
             .is_some_and(|l| Arc::ptr_eq(&l.doc, &doc) && l.key == key);
         let new_layout = (!cached).then(|| {
             let paragraphs = doc.paragraphs();
-            let numbers = lists::numbers(&paragraphs.iter().map(|p| p.list).collect::<Vec<_>>());
+            let kinds: Vec<ListKind> = paragraphs.iter().map(|p| p.list).collect();
+            let numbers = lists::numbers(&kinds);
             let marked = &key.marked;
             // Shape each paragraph, wrapped to the width of the view.
             let mut paras = Vec::new();
@@ -1162,6 +1163,8 @@ impl Element for EditorElement {
                 // The marker hangs in the indent, ending a gap before the text.
                 let marker = lists::marker(p.list, numbers[n]).map(|m| {
                     let mut f = text_style.font();
+                    // Digits of one width, so numbers line up on their dots.
+                    f.features = FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
                     if weight {
                         f.weight = FontWeight::BOLD;
                     }
@@ -1172,8 +1175,9 @@ impl Element for EditorElement {
                     let x = px(lists::marker_x(indent.into(), shaped.width().into(), font_size.into()));
                     (shaped, x)
                 });
+                let p_kind = p.list;
                 paras.push(ParaLayout { vis: p.vis, indent, marker, top, height, line_height, line });
-                top += height + px(PARAGRAPH_GAP);
+                top += height + px(lists::gap_after(p_kind, kinds.get(n + 1).copied(), PARAGRAPH_GAP));
             }
             Layout { doc, key, paras, bounds, content_height: top, rows: rows.into(), drawn: 0..0 }
         });
