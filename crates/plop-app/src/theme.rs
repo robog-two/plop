@@ -22,6 +22,11 @@ pub struct Theme {
     /// The glossy gradient of a comment bubble, from its top to its bottom.
     pub comment_top: Hsla,
     pub comment_bottom: Hsla,
+    /// The same for an extracted bubble, which is a clear violet.
+    pub idea: Hsla,
+    pub idea_text: Hsla,
+    pub idea_top: Hsla,
+    pub idea_bottom: Hsla,
 }
 
 impl Theme {
@@ -56,6 +61,10 @@ impl Theme {
                 comment_text: h(rgb(0xfff4cc)),
                 comment_top: h(rgb(0x624f12)),
                 comment_bottom: h(rgb(0x4a3b0c)),
+                idea: h(rgb(0x4c2a7a)),
+                idea_text: h(rgb(0xf3e8ff)),
+                idea_top: h(rgb(0x56318a)),
+                idea_bottom: h(rgb(0x3f2266)),
             }
         } else {
             Theme {
@@ -72,6 +81,10 @@ impl Theme {
                 comment_text: h(rgb(0x1d1d1f)),
                 comment_top: h(rgb(0xfff5bd)),
                 comment_bottom: h(rgb(0xffd94f)),
+                idea: h(rgb(0xe0c0ff)),
+                idea_text: h(rgb(0x1d1d1f)),
+                idea_top: h(rgb(0xefdcff)),
+                idea_bottom: h(rgb(0xd2a8ff)),
             }
         }
     }
@@ -133,6 +146,43 @@ mod tests {
                 let ratio = contrast(theme.comment_text, composite(white, alpha, stop));
                 assert!(ratio >= 4.5, "{appearance:?}: comment text contrast {ratio:.2} under the gloss is below 4.5");
             }
+        }
+    }
+
+    #[test]
+    fn idea_text_is_readable_on_the_idea_face_and_gradient_in_both_themes() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let theme = Theme::for_appearance(appearance);
+            for face in [theme.idea, theme.idea_top, theme.idea_bottom] {
+                let ratio = contrast(theme.idea_text, face);
+                assert!(ratio >= 4.5, "{appearance:?}: idea text contrast {ratio:.2} is below 4.5");
+            }
+        }
+    }
+
+    #[test]
+    fn idea_text_is_readable_under_the_gloss_band_in_both_themes() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let theme = Theme::for_appearance(appearance);
+            let alpha = plop_app::bubble_shape::max_gloss_alpha(theme.dark);
+            let white: Hsla = rgb(0xffffff).into();
+            for stop in [theme.idea_top, theme.idea_bottom, theme.idea] {
+                let ratio = contrast(theme.idea_text, composite(white, alpha, stop));
+                assert!(ratio >= 4.5, "{appearance:?}: idea text contrast {ratio:.2} under the gloss is below 4.5");
+            }
+        }
+    }
+
+    #[test]
+    fn the_idea_color_is_a_violet_apart_from_the_blue_selection_and_the_yellow_comment() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let theme = Theme::for_appearance(appearance);
+            // Hue in turns: blue is about 0.65 to 0.70, violet about 0.75 to 0.80.
+            for face in [theme.idea, theme.idea_top, theme.idea_bottom] {
+                assert!((0.72..=0.83).contains(&face.h), "{appearance:?}: hue {:.3} is not violet", face.h);
+            }
+            assert!((theme.idea.h - theme.selection.h).abs() > 0.03, "{appearance:?}: too close to the selection blue");
+            assert!((theme.idea.h - theme.comment.h).abs() > 0.3, "{appearance:?}: too close to the comment yellow");
         }
     }
 

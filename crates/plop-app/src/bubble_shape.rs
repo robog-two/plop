@@ -73,7 +73,14 @@ pub fn comment_radii(w: f32, h: f32, usual: f32) -> Radii {
     Radii { top_left: usual, top_right: usual, bottom_right: usual, bottom_left: CINCH.min(usual) }
 }
 
-/// The height of the row with the Reply and Resolve buttons.
+/// The corner radii of a bubble of `w` by `h` points with the usual look: the
+/// same radius on all four corners, never more than half of the shorter side.
+pub fn plain_radii(w: f32, h: f32, usual: f32) -> Radii {
+    let usual = usual.clamp(0.0, (w.min(h) / 2.0).max(0.0));
+    Radii { top_left: usual, top_right: usual, bottom_right: usual, bottom_left: usual }
+}
+
+/// The height of the row with the buttons (Reply and Resolve, or Copy and Dismiss).
 pub const CONTROL_H: f32 = 22.0;
 
 /// The text field at the bottom of a comment while it is being written.
@@ -252,6 +259,16 @@ mod tests {
         assert_eq!(r.bottom_left, CINCH);
         let r = comment_radii(220.0, 90.0, 10.0);
         assert_eq!((r.top_left, r.top_right, r.bottom_right, r.bottom_left), (10.0, 10.0, 10.0, CINCH));
+    }
+
+    #[test]
+    fn a_plain_bubble_has_the_same_radius_on_every_corner() {
+        let r = plain_radii(220.0, 100.0, 14.0);
+        assert_eq!([r.top_left, r.top_right, r.bottom_right, r.bottom_left], [14.0; 4]);
+        let small = plain_radii(40.0, 40.0, 20.0);
+        assert_eq!(small.bottom_left, 20.0);
+        assert_eq!(plain_radii(10.0, 100.0, 14.0).bottom_left, 5.0);
+        assert_ne!(plain_radii(220.0, 100.0, 14.0).bottom_left, comment_radii(220.0, 100.0, 14.0).bottom_left);
     }
 
     #[test]
