@@ -233,6 +233,8 @@ pub fn context_menu(c: ContextState) -> Vec<Entry> {
         item("edit.cut", Command::Cut, None, state),
         item("edit.copy", Command::Copy, None, state),
         item("edit.paste", Command::Paste, None, state),
+        Entry::Separator,
+        item("comments.add", Command::AddComment, None, state),
     ];
     for e in &mut entries {
         if let Entry::Item(i) = e {
@@ -594,7 +596,7 @@ mod tests {
             labels,
             vec![
                 "menu.bold", "menu.italic", "", "menu.heading_1", "menu.heading_2", "menu.heading_3", "menu.text", "",
-                "edit.cut", "edit.copy", "edit.paste"
+                "edit.cut", "edit.copy", "edit.paste", "", "comments.add"
             ]
         );
     }
@@ -607,6 +609,16 @@ mod tests {
         assert_eq!(enabled(false, false), vec![false, false, false]);
         assert_eq!(enabled(true, false), vec![true, true, false]);
         assert_eq!(enabled(false, true), vec![false, false, true]);
+    }
+
+    #[test]
+    fn the_context_menu_has_add_comment_that_needs_a_selection() {
+        let find_add = |sel: bool| {
+            let state = State { document_open: true, format: Format { selection: sel, ..OPEN.format } };
+            context(sel, true, state).into_iter().find(|i| i.command == Command::AddComment).unwrap().enabled
+        };
+        assert!(find_add(true));
+        assert!(!find_add(false));
     }
 
     #[test]
