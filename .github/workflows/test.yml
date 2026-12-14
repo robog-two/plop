@@ -1,9 +1,18 @@
 name: Test
 
+# Branches are tested through their pull request, so pushes only run on main.
+# Doc-only changes cannot affect the tests.
 on:
   push:
-    branches: ['**']
+    branches: [main]
+    paths-ignore: ['docs/**', '**.md']
   pull_request:
+    paths-ignore: ['docs/**', '**.md']
+
+# A newer push to the same branch or pull request replaces the older run.
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -18,7 +27,7 @@ env:
 jobs:
   test:
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -35,6 +44,17 @@ jobs:
 
       - name: Fetch the embedding model
         run: sh scripts/fetch-model.sh
+
+      - name: Cache Cargo downloads and build output
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
 
       - name: Run tests
         run: |

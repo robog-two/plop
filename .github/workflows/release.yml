@@ -24,6 +24,7 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
       released: ${{ steps.release.outputs.released }}
@@ -117,6 +118,18 @@ jobs:
       - name: Fetch the embedding model
         if: steps.again.outputs.go == 'true'
         run: sh scripts/fetch-model.sh
+
+      # Downloads only. The release build itself starts from a clean target.
+      - name: Cache Cargo downloads
+        if: steps.again.outputs.go == 'true'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-dl-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-dl-${{ runner.os }}-
 
       - name: Run tests
         if: steps.again.outputs.go == 'true'
