@@ -671,9 +671,11 @@ impl Editor {
         }
     }
 
-    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// Scrolls the document. The window calls this for scrolling anywhere over
+    /// the document area, its side margins included.
+    pub fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(window.line_height());
-        self.scroll_y = (self.scroll_y - delta.y).max(px(0.));
+        self.scroll_y = scrolled(self.scroll_y, delta.y);
         cx.notify();
     }
 
@@ -1142,14 +1144,26 @@ impl Render for Editor {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll(cx.listener(Self::on_scroll))
             .child(EditorElement { editor: cx.entity() })
     }
 }
 
+/// The scroll position after a scroll step. It stops at the top here, and the
+/// next layout stops it at the bottom.
+fn scrolled(scroll_y: Pixels, delta_y: Pixels) -> Pixels {
+    (scroll_y - delta_y).max(px(0.))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{click_target, Anchor, Anchors, Arc};
+    use super::{click_target, px, scrolled, Anchor, Anchors, Arc};
+
+    #[test]
+    fn a_scroll_step_moves_the_document_and_stops_at_the_top() {
+        assert_eq!(scrolled(px(100.), px(-30.)), px(130.));
+        assert_eq!(scrolled(px(100.), px(30.)), px(70.));
+        assert_eq!(scrolled(px(10.), px(30.)), px(0.));
+    }
 
     #[test]
     fn a_click_inside_the_selection_keeps_it() {

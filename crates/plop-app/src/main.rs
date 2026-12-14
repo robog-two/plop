@@ -1057,6 +1057,10 @@ impl Render for Root {
                     .min_h_0()
                     .px(px(72.))
                     .when(self.history.is_some(), |doc| doc.pr(px(history_popup::PANEL_WIDTH + 24.)))
+                    // Here and not on the editor, so the side margins scroll too.
+                    .on_scroll(cx.listener(|this, event, window, cx| {
+                        this.editor.update(cx, |editor, cx| editor.on_scroll(event, window, cx));
+                    }))
                     .child(self.editor.clone()),
             )
             .children(self.status_line().map(|text| {
