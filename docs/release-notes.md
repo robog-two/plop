@@ -1,3 +1,7 @@
+## 0.3.6
+
+Comments now have a glossy yellow look, keep their text inside the bubble and scroll when they get long, and Add Comment is in the right-click menu. The status message while sources are processed now floats in the bottom center on a soft glow instead of taking a whole strip, and Bold and Italic keep the right-click menu open so you can combine them.
+
 ## 0.3.5
 
 Comments are here. Select text and choose Edit > Add Comment to leave a yellow note beside it, then reply to it or resolve it, and find resolved ones again in View > Resolved Comments. The Beginning and End bars now match the height of the title bar and sit at an even distance from the text.
