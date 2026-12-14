@@ -14,6 +14,7 @@ pub mod lens;
 pub mod decor;
 pub mod export;
 pub mod links;
+pub mod lists;
 pub mod menu;
 pub mod open_one;
 pub mod opening;
