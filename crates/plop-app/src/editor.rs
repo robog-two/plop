@@ -13,6 +13,7 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use plop_app::hit::{self, Row};
 use plop_app::menu::{ContextState, Format, State};
 use plop_app::pending::{self, Event as PendingEvent};
 use plop_app::styling::{self, Inline, Pending};
@@ -614,7 +615,25 @@ impl Editor {
         let at = self.cursor();
         let Some((p, line_height)) = self.point_of(at) else { return at };
         let goal = *self.goal_x.get_or_insert(p.x);
-        let y = if direction < 0.0 { p.y - px(1.) } else { p.y + line_height + px(1.) };
+        let Some(layout) = &self.layout else { return at };
+        let Some(i) = layout.paras.iter().position(|p| at >= p.vis.start && at <= p.vis.end) else { return at };
+        let para = &layout.paras[i];
+        // A height inside the line above or below, which may be in the next paragraph.
+        let y = if direction < 0.0 {
+            if p.y - px(1.) >= para.top {
+                p.y - px(1.)
+            } else if i > 0 {
+                layout.paras[i - 1].top + layout.paras[i - 1].height - px(1.)
+            } else {
+                return 0;
+            }
+        } else if p.y + line_height + px(1.) < para.top + para.height {
+            p.y + line_height + px(1.)
+        } else if let Some(next) = layout.paras.get(i + 1) {
+            next.top + px(1.)
+        } else {
+            return self.doc.vis.len();
+        };
         self.index_at_content(point(goal, y))
     }
 
@@ -700,21 +719,21 @@ impl Editor {
         self.index_at_content(local)
     }
 
-    /// Finds the visible offset at a point measured from the top left of the
-    /// unscrolled content.
+    /// Finds the visible offset nearest to a point measured from the top left
+    /// of the unscrolled content.
     fn index_at_content(&self, local: Point<Pixels>) -> usize {
         let Some(layout) = &self.layout else { return 0 };
-        let Some(last) = layout.paras.last() else { return 0 };
-        let para = layout
-            .paras
-            .iter()
-            .find(|p| local.y < p.top + p.height + px(PARAGRAPH_GAP))
-            .unwrap_or(last);
-        let Some(line) = &para.line else { return para.vis.start };
-        let inside = point(local.x, (local.y - para.top).max(px(0.)));
-        let index = match line.closest_index_for_position(inside, para.line_height) {
-            Ok(i) | Err(i) => i,
+        let span = |p: &ParaLayout| (p.top.into(), (p.top + p.height).into());
+        let para = match hit::row_at(&layout.paras, local.y.into(), span) {
+            Row::Above => return 0,
+            Row::Below => return self.doc.vis.len(),
+            Row::At(i) => &layout.paras[i],
         };
+        let Some(line) = &para.line else { return para.vis.start };
+        let lines = stops_of(line);
+        // The height may be just outside the paragraph, in the gap beside it.
+        let row = (f32::from(local.y - para.top) / f32::from(para.line_height)).max(0.) as usize;
+        let index = hit::closest_stop(&lines[row.min(lines.len() - 1)], local.x.into());
         para.vis.start + index.min(para.vis.len())
     }
 
@@ -867,6 +886,14 @@ impl EntityInputHandler for Editor {
     fn character_index_for_point(&mut self, p: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
         Some(self.offset_to_utf16(self.index_at_window(p)))
     }
+}
+
+/// The character boundaries on each wrapped line of a shaped paragraph.
+fn stops_of(line: &WrappedLine) -> Vec<Vec<hit::Stop>> {
+    let layout = &line.unwrapped_layout;
+    let wraps: Vec<usize> = line.wrap_boundaries().iter().map(|w| layout.runs[w.run_ix].glyphs[w.glyph_ix].index).collect();
+    let glyphs = layout.runs.iter().flat_map(|run| run.glyphs.iter()).map(|g| (g.index, f32::from(g.position.x)));
+    hit::line_stops(glyphs, &wraps, layout.len, layout.width.into())
 }
 
 struct EditorElement {
