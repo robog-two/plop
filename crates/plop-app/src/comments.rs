@@ -183,7 +183,10 @@ pub fn covers(anchor: &Range<usize>, at: &Range<usize>) -> bool {
     !anchor.is_empty() && anchor.start <= at.start && at.end <= anchor.end
 }
 
-fn adjust(anchor: &Range<usize>, start: usize, removed: usize, inserted: usize) -> Range<usize> {
+/// Where an anchor lies after an edit that replaced `removed` bytes at
+/// `start` with `inserted` new ones. Shared with the other things that sit on
+/// the text, such as extracted bubbles.
+pub fn adjust(anchor: &Range<usize>, start: usize, removed: usize, inserted: usize) -> Range<usize> {
     let end = start + removed;
     // The edit covers the whole anchored text: collapse to the edit point.
     if removed > 0 && anchor.start >= start && anchor.end <= end {
@@ -219,7 +222,8 @@ fn adjust(anchor: &Range<usize>, start: usize, removed: usize, inserted: usize) 
     s..e.max(s)
 }
 
-fn escape(text: &str) -> String {
+/// Makes text safe to keep on one line of a package file.
+pub fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
@@ -232,7 +236,8 @@ fn escape(text: &str) -> String {
     out
 }
 
-fn unescape(text: &str) -> String {
+/// Undoes `escape`.
+pub fn unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {
