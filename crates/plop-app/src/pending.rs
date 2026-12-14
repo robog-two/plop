@@ -77,6 +77,7 @@ pub fn format_for(state: StyleState, pending: Pending, caret: bool, reveal: bool
             None => state.heading,
         },
         selection: false,
+        in_comment: false,
     }
 }
 

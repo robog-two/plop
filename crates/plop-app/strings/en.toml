@@ -93,6 +93,8 @@ resize_window = "Resize window"
 [comments]
 bubble = "Comment"
 add = "Add Comment"
+reply_menu = "Reply to Comment"
+resolve_menu = "Resolve Comment"
 placeholder = "Add a comment"
 reply_placeholder = "Write a reply"
 reply = "Reply"

@@ -13,6 +13,7 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use plop_app::comments;
 use plop_app::edges;
 use plop_app::highlight;
 use plop_app::hit::{self, Row};
@@ -276,13 +277,15 @@ impl Editor {
             );
         }
         let shown = pending::format_for(styling::style_state(&self.doc, &self.sel), self.pending, self.sel.is_empty(), false);
-        Format { selection: !self.sel.is_empty(), ..shown }
+        let in_comment = self.comment_marks.iter().any(|m| comments::covers(m, &self.sel));
+        Format { selection: !self.sel.is_empty(), in_comment, ..shown }
     }
 
     /// Sets the text ranges to mark as commented on.
     pub fn set_comment_marks(&mut self, marks: Vec<Range<usize>>, cx: &mut Context<Self>) {
         if self.comment_marks != marks {
             self.comment_marks = marks;
+            self.announce_format(cx);
             cx.notify();
         }
     }

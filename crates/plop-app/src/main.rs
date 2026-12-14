@@ -49,7 +49,7 @@ use plop_store::{Store, StoreError};
 use plop_app::strings::{t, tf};
 use theme::Theme;
 
-actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, ResolvedComments, Open, ExportMarkdown, ExportPdf, Sources, Undo, Redo, AddComment]);
+actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, ResolvedComments, Open, ExportMarkdown, ExportPdf, Sources, Undo, Redo, AddComment, ReplyToComment, ResolveComment]);
 
 /// A period belongs to this undo step and leaves no step open for the next key.
 fn extend_typing(burst: &mut Option<(Instant, usize)>, span: Option<editor::TypingSpan>, now: Instant) -> bool {
@@ -824,6 +824,21 @@ impl Root {
         self.push_comments(cx);
     }
 
+    /// The open comment the caret or selection is inside, for the Edit menu
+    /// commands. None while codes are revealed, or when its bubble is not on
+    /// screen to show a reply field. With several, the most recently created.
+    fn comment_at_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<u64> {
+        // Anything being written is posted first, and may change the offsets.
+        self.end_draft(true, window, cx);
+        if self.editor.read(cx).is_revealed() {
+            return None;
+        }
+        self.sync_comments(cx);
+        let id = self.comments.at(&self.editor.read(cx).selection())?;
+        let row = comments::row_of(self.editor.read(cx).visible_text(), self.comments.get(id)?.anchor.start);
+        self.anchors.visible.contains(&row).then_some(id)
+    }
+
     /// The Reply button of a comment bubble: a field for the reply opens below the replies.
     fn start_reply(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.end_draft(true, window, cx);
@@ -1217,6 +1232,16 @@ impl Render for Root {
                 if !sample_mode() && !this.moving { this.prompt_move(cx); }
             }))
             .on_action(cx.listener(|this, _: &AddComment, window, cx| this.add_comment(window, cx)))
+            .on_action(cx.listener(|this, _: &ReplyToComment, window, cx| {
+                if let Some(id) = this.comment_at_caret(window, cx) {
+                    this.start_reply(id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ResolveComment, window, cx| {
+                if let Some(id) = this.comment_at_caret(window, cx) {
+                    this.resolve_comment(id, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &Checkpoint, window, cx| this.checkpoint(window, cx)))
             .on_action(cx.listener(|this, _: &DocumentHistory, window, cx| this.show_history(window, cx)))
             .on_action(cx.listener(|this, _: &ResolvedComments, window, cx| this.show_resolved(window, cx)))
@@ -1294,6 +1319,8 @@ fn action_for(command: Command) -> Box<dyn Action> {
         Command::Bold => Box::new(editor::Bold),
         Command::Italic => Box::new(editor::Italic),
         Command::AddComment => Box::new(AddComment),
+        Command::ReplyToComment => Box::new(ReplyToComment),
+        Command::ResolveComment => Box::new(ResolveComment),
         Command::Heading(1) => Box::new(editor::Heading1),
         Command::Heading(2) => Box::new(editor::Heading2),
         Command::Heading(_) => Box::new(editor::Heading3),
