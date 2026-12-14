@@ -31,6 +31,7 @@ pub enum Command {
     AddComment,
     ReplyToComment,
     ResolveComment,
+    ExtractToBubble,
     /// Heading 1 to 3.
     Heading(u8),
     /// Body text, which is heading level 0.
@@ -77,7 +78,8 @@ pub struct Format {
     pub heading: Option<u8>,
     /// The kind of list the lines are in, None when the lines differ.
     pub list: Option<ListKind>,
-    /// Something is selected, which a comment needs to be about.
+    /// Something is selected, which a comment needs to be about and
+    /// Extract to Bubble needs to take out.
     pub selection: bool,
     /// The caret or selection lies inside the text of an open comment.
     pub in_comment: bool,
@@ -134,6 +136,7 @@ pub fn keeps_menu_open(command: Command) -> bool {
         | Command::AddComment
         | Command::ReplyToComment
         | Command::ResolveComment
+        | Command::ExtractToBubble
         | Command::Heading(_)
         | Command::BodyText => false,
     }
@@ -151,7 +154,7 @@ fn item(label: &'static str, command: Command, shortcut: Option<&'static str>, s
     if is_format(command) {
         enabled &= state.format.enabled;
     }
-    if command == Command::AddComment {
+    if matches!(command, Command::AddComment | Command::ExtractToBubble) {
         enabled &= state.format.selection;
     }
     if matches!(command, Command::ReplyToComment | Command::ResolveComment) {
@@ -222,6 +225,8 @@ pub fn menus(state: State) -> Vec<Menu> {
                 item("comments.add", Command::AddComment, Some("cmd-alt-m"), state),
                 item("comments.reply_menu", Command::ReplyToComment, None, state),
                 item("comments.resolve_menu", Command::ResolveComment, None, state),
+                Entry::Separator,
+                item("menu.extract", Command::ExtractToBubble, None, state),
             ],
         },
         Menu {
@@ -290,6 +295,7 @@ pub fn context_menu(c: ContextState) -> Vec<Entry> {
         item("edit.paste", Command::Paste, None, state),
         Entry::Separator,
         item("comments.add", Command::AddComment, None, state),
+        item("menu.extract", Command::ExtractToBubble, None, state),
     ];
     for e in &mut entries {
         if let Entry::Item(i) = e {
@@ -359,6 +365,7 @@ mod tests {
             Command::Copy,
             Command::Paste,
             Command::AddComment,
+            Command::ExtractToBubble,
         ] {
             assert!(!keeps_menu_open(c), "{c:?}");
         }
@@ -414,7 +421,7 @@ mod tests {
     #[test]
     fn the_edit_menu_has_the_standard_items() {
         let labels: Vec<_> = items(&menus(OPEN)[2]).iter().map(|i| i.label).collect();
-        assert_eq!(labels, vec!["edit.undo", "edit.redo", "history.title", "edit.cut", "edit.copy", "edit.paste", "edit.select_all", "comments.add", "comments.reply_menu", "comments.resolve_menu"]);
+        assert_eq!(labels, vec!["edit.undo", "edit.redo", "history.title", "edit.cut", "edit.copy", "edit.paste", "edit.select_all", "comments.add", "comments.reply_menu", "comments.resolve_menu", "menu.extract"]);
     }
 
     #[test]
@@ -454,7 +461,7 @@ mod tests {
         // Document History is deliberately in both the Edit and View menus.
         assert_eq!(commands.len(), unique.len() + 1);
         assert_eq!(commands.iter().filter(|c| **c == Command::DocumentHistory).count(), 2);
-        assert_eq!(commands.len(), 32);
+        assert_eq!(commands.len(), 33);
     }
 
     #[test]
@@ -535,11 +542,40 @@ mod tests {
     }
 
     #[test]
+    fn extract_to_bubble_is_last_in_the_edit_menu_without_a_shortcut_and_needs_a_selection() {
+        let m = menus(OPEN);
+        let last = items(&m[2]).into_iter().last().unwrap();
+        assert_eq!((last.label, last.command, last.shortcut), ("menu.extract", Command::ExtractToBubble, None));
+        assert!(!find(&m, Command::ExtractToBubble).enabled);
+        let selected = State { document_open: true, format: Format { selection: true, ..OPEN.format } };
+        assert!(find(&menus(selected), Command::ExtractToBubble).enabled);
+        let no_document = State { document_open: false, format: Format { selection: true, ..NONE.format } };
+        assert!(!find(&menus(no_document), Command::ExtractToBubble).enabled);
+        // A comment at the caret does not make it available.
+        let caret = State { document_open: true, format: Format { in_comment: true, ..OPEN.format } };
+        assert!(!find(&menus(caret), Command::ExtractToBubble).enabled);
+    }
+
+    #[test]
+    fn the_context_menu_has_extract_to_bubble_after_add_comment_that_needs_a_selection() {
+        let find_extract = |sel: bool| {
+            let state = State { document_open: true, format: Format { selection: sel, ..OPEN.format } };
+            let all = context(sel, true, state);
+            assert_eq!(all[all.len() - 2].command, Command::AddComment);
+            let last = all.last().unwrap();
+            assert_eq!(last.command, Command::ExtractToBubble);
+            last.enabled
+        };
+        assert!(find_extract(true));
+        assert!(!find_extract(false));
+    }
+
+    #[test]
     fn reply_and_resolve_are_in_the_edit_menu_without_shortcuts_and_need_a_comment_at_the_caret() {
         let m = menus(OPEN);
         let edit: Vec<_> = items(&m[2]).iter().map(|i| (i.label, i.command, i.shortcut)).collect();
         assert_eq!(
-            edit[edit.len() - 2..],
+            edit[edit.len() - 3..edit.len() - 1],
             [
                 ("comments.reply_menu", Command::ReplyToComment, None),
                 ("comments.resolve_menu", Command::ResolveComment, None),
@@ -690,7 +726,7 @@ mod tests {
             labels,
             vec![
                 "menu.bold", "menu.italic", "", "menu.heading_1", "menu.heading_2", "menu.heading_3", "menu.text", "",
-                "menu.bulleted_list", "menu.numbered_list", "", "edit.cut", "edit.copy", "edit.paste", "", "comments.add"
+                "menu.bulleted_list", "menu.numbered_list", "", "edit.cut", "edit.copy", "edit.paste", "", "comments.add", "menu.extract"
             ]
         );
     }
@@ -726,8 +762,8 @@ mod tests {
     fn style_items_are_disabled_while_codes_are_revealed_but_clipboard_items_stay() {
         let state = State { document_open: true, format: Format { enabled: false, bold: true, italic: true, heading: Some(1), list: Some(ListKind::None), selection: false, in_comment: false } };
         for i in context(true, true, state) {
-            // Add Comment needs a selection in the state, which this one lacks.
-            let style = matches!(i.command, Command::Bold | Command::Italic | Command::Heading(_) | Command::BodyText | Command::BulletedList | Command::NumberedList | Command::AddComment);
+            // Add Comment and Extract to Bubble need a selection in the state, which this one lacks.
+            let style = matches!(i.command, Command::Bold | Command::Italic | Command::Heading(_) | Command::BodyText | Command::BulletedList | Command::NumberedList | Command::AddComment | Command::ExtractToBubble);
             assert_eq!(i.enabled, !style, "{:?}", i.command);
             assert!(!i.checked || !style);
         }

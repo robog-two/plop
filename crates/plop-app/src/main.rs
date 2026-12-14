@@ -50,7 +50,7 @@ use plop_store::{Store, StoreError};
 use plop_app::strings::{t, tf};
 use theme::Theme;
 
-actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, ResolvedComments, Open, ExportMarkdown, ExportPdf, Sources, Undo, Redo, AddComment, ReplyToComment, ResolveComment]);
+actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, ResolvedComments, Open, ExportMarkdown, ExportPdf, Sources, Undo, Redo, AddComment, ReplyToComment, ResolveComment, ExtractToBubble]);
 
 /// A period belongs to this undo step and leaves no step open for the next key.
 fn extend_typing(burst: &mut Option<(Instant, usize)>, span: Option<editor::TypingSpan>, now: Instant) -> bool {
@@ -1392,6 +1392,7 @@ impl Render for Root {
                 if !sample_mode() && !this.moving { this.prompt_move(cx); }
             }))
             .on_action(cx.listener(|this, _: &AddComment, window, cx| this.add_comment(window, cx)))
+            .on_action(cx.listener(|this, _: &ExtractToBubble, window, cx| this.extract_to_bubble(window, cx)))
             .on_action(cx.listener(|this, _: &ReplyToComment, window, cx| {
                 if let Some(id) = this.comment_at_caret(window, cx) {
                     this.start_reply(id, window, cx);
@@ -1479,6 +1480,7 @@ fn action_for(command: Command) -> Box<dyn Action> {
         Command::AddComment => Box::new(AddComment),
         Command::ReplyToComment => Box::new(ReplyToComment),
         Command::ResolveComment => Box::new(ResolveComment),
+        Command::ExtractToBubble => Box::new(ExtractToBubble),
         Command::Heading(1) => Box::new(editor::Heading1),
         Command::Heading(2) => Box::new(editor::Heading2),
         Command::Heading(_) => Box::new(editor::Heading3),
