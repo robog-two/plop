@@ -1,3 +1,4 @@
+mod bubble_cache;
 mod bubbles;
 mod card;
 mod decor_window;

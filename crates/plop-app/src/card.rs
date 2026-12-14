@@ -35,6 +35,7 @@ impl LayoutCache {
     }
 }
 
+#[derive(Clone)]
 pub struct CardPictures {
     pub face: Arc<RenderImage>,
     pub content: Arc<RenderImage>,

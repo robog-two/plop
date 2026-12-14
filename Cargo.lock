@@ -4183,6 +4183,7 @@ name = "plop-app"
 version = "0.2.2"
 dependencies = [
  "anyhow",
+ "flate2",
  "futures",
  "gpui",
  "gpui_platform",
@@ -4197,6 +4198,8 @@ dependencies = [
  "plop-index",
  "plop-store",
  "raw-window-handle",
+ "rusqlite",
+ "sha2",
  "tempfile",
  "toml 0.9.12+spec-1.1.0",
  "unicode-segmentation",

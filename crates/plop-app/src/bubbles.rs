@@ -27,7 +27,7 @@ use plop_index::Searcher;
 use plop_app::typing::{TypingGate, RETURN_DELAY};
 
 use crate::editor::Anchor;
-use crate::card::{self, CardPictures};
+use crate::{bubble_cache, card};
 use crate::glass::{self, Block};
 use crate::platform::{self, NsWindow};
 use crate::theme::Theme;
@@ -87,7 +87,7 @@ pub struct Bubble {
     pub dismissed: bool,
     /// Whether the popover is wanted open.
     pub expanded: bool,
-    /// Whether the bubble's paragraph is on screen and the typing gate is open.
+    /// Whether the bubble is ready, anchored on screen and allowed by the typing gate.
     pub shown: bool,
     pub mode: Mode,
     /// Where the droplet sits. The open or closed size is kept apart from
@@ -109,12 +109,17 @@ pub struct Bubble {
     pub frozen: Option<f32>,
     /// The open popover, worked out once at its final size.
     pub layout: Arc<Layout>,
+    ready_revision: Option<u64>,
     visible: bool,
     window: Option<NsWindow>,
     pub handle: Option<WindowHandle<BubbleView>>,
 }
 
 impl Bubble {
+    fn pictures_ready(&self) -> bool {
+        self.ready_revision == Some(self.revision)
+    }
+
     pub fn window(&self) -> Option<NsWindow> {
         self.window
     }
@@ -140,8 +145,6 @@ pub struct BubbleHub {
     pub one: OpenOne,
     /// The bubble whose window was last put in front.
     raised: Option<usize>,
-    // Dropping the task cancels a pass across a droplet before any resize.
-    pending_hover: Option<(usize, gpui::Task<()>)>,
 }
 
 /// What the motion was last told, so it is only woken by real changes.
@@ -204,13 +207,14 @@ impl BubbleHub {
                     anim: Transition::default(),
                     frozen: None,
                     layout,
+                    ready_revision: None,
                     visible: false,
                     window: None,
                     handle: None,
                 }
             })
             .collect();
-        BubbleHub { bubbles, parent: None, anchors: Vec::new(), gate: TypingGate::default(), started: Instant::now(), sample, searcher: None, dismissed_here: HashSet::new(), motion: Motion::new(BUBBLE_COUNT), card_max_height: POPOVER_MAX_HEIGHT, glue: Glue::default(), one: OpenOne::default(), raised: None, pending_hover: None }
+        BubbleHub { bubbles, parent: None, anchors: Vec::new(), gate: TypingGate::default(), started: Instant::now(), sample, searcher: None, dismissed_here: HashSet::new(), motion: Motion::new(BUBBLE_COUNT), card_max_height: POPOVER_MAX_HEIGHT, glue: Glue::default(), one: OpenOne::default(), raised: None }
     }
 
     /// Opens the eight bubble windows and attaches them to the document window.
@@ -243,7 +247,7 @@ impl BubbleHub {
                     window_background: WindowBackgroundAppearance::Transparent,
                     ..Default::default()
                 },
-                move |_, cx| cx.new(|_| BubbleView { hub: view_hub, index, revision: 0, key: None, glass: None, card: None, pictures_task: None }),
+                move |_, cx| cx.new(|_| BubbleView { hub: view_hub, index, revision: 0, key: None, pictures: None, pictures_task: None }),
             );
             let hub = hub.clone();
             cx.spawn(async move |cx| {
@@ -394,36 +398,13 @@ impl BubbleHub {
         self.apply(cx);
     }
 
-    fn pointer_hover(&mut self, index: usize, hovered: bool, cx: &mut Context<Self>) {
-        if hovered || self.pending_hover.as_ref().is_some_and(|(i, _)| *i == index) {
-            self.pending_hover = None;
-        }
-        let b = &self.bubbles[index];
-        if !hovered || b.expanded || b.anim.active(self.now_ms()) {
-            // Re-entry during a close reverses immediately.
-            self.set_hover(index, hovered, cx);
-            return;
-        }
-        let revision = b.revision;
-        let task = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(45)).await;
-            this.update(cx, |hub, cx| {
-                let b = &hub.bubbles[index];
-                if b.shown && b.revision == revision {
-                    hub.set_hover(index, true, cx);
-                }
-            }).ok();
-        });
-        self.pending_hover = Some((index, task));
-    }
-
     /// The pointer came over or left a bubble. Leaving is only counted after a
     /// short grace, so the popover does not close under a pointer that is
     /// heading for Copy or wobbling at the edge.
     pub fn set_hover(&mut self, index: usize, hovered: bool, cx: &mut Context<Self>) {
         let now = self.now_ms();
         // A bubble that has shrunk too far at the edge does not react.
-        if hovered && !self.bubbles[index].expanded && !self.motion.accepts_pointer(index) {
+        if hovered && (!self.bubbles[index].shown || (!self.bubbles[index].expanded && !self.motion.accepts_pointer(index))) {
             return;
         }
         let opening = self.bubbles[index].expanded && self.progress(index) < 0.5;
@@ -639,7 +620,7 @@ impl BubbleHub {
             }
             for (&i, placement) in members.iter().zip(placed) {
                 let b = &mut self.bubbles[i];
-                b.shown = open;
+                b.shown = open && b.pictures_ready();
                 b.mode = placement.mode;
                 b.rect = placement.rect;
                 member[i] = true;
@@ -743,8 +724,7 @@ pub struct BubbleView {
     revision: u64,
     /// Appearance and scale of the requested pictures.
     key: Option<GlassKey>,
-    glass: Option<Arc<RenderImage>>,
-    card: Option<CardPictures>,
+    pictures: Option<bubble_cache::Pictures>,
     pictures_task: Option<gpui::Task<()>>,
 }
 
@@ -811,30 +791,47 @@ impl BubbleView {
         let text = passage.text.clone();
         let layout = layout.clone();
 
-        // Prepare both pictures while the bubble is at rest. Publish the
-        // droplet independently so it can appear while the larger card renders.
-        let glass = cx.background_executor().spawn(async move { Self::raster_droplet(key, &text) });
-        let card = cx.background_executor().spawn(async move {
-            let started = Instant::now();
-            let pictures = card::build(&layout, &theme, key.scale())?;
-            CARD_NANOS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            CARD_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // A scale or appearance change also invalidates both pictures.
+        let index = self.index;
+        if self.pictures.take().is_some() {
+            self.hub.update(cx, |hub, cx| {
+                hub.bubbles[index].ready_revision = None;
+                hub.apply(cx);
+            });
+        }
+        let executor = cx.background_executor().clone();
+        let prepared = cx.background_executor().spawn(async move {
+            let cache_key = bubble_cache::key(&text, &layout, key);
+            if let Some(pictures) = bubble_cache::lookup(cache_key) {
+                return Some(pictures);
+            }
+            let glass = executor.spawn(async move { Self::raster_droplet(key, &text) });
+            let card = executor.spawn(async move {
+                let started = Instant::now();
+                let pictures = card::build(&layout, &theme, key.scale())?;
+                CARD_NANOS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                CARD_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(pictures)
+            });
+            let pictures = (glass.await?, card.await?);
+            bubble_cache::store(cache_key, pictures.clone(), &executor);
             Some(pictures)
         });
         self.pictures_task = Some(cx.spawn(async move |this, cx| {
-            let glass = glass.await;
+            let Some(pictures) = prepared.await else { return };
             this.update(cx, |view, cx| {
-                if view.revision == revision && view.key == Some(key) {
-                    view.glass = glass;
-                    cx.notify();
+                if view.revision != revision || view.key != Some(key) {
+                    return;
                 }
-            }).ok();
-            let card = card.await;
-            this.update(cx, |view, cx| {
-                if view.revision == revision && view.key == Some(key) {
-                    view.card = card;
-                    cx.notify();
-                }
+                view.hub.update(cx, |hub, cx| {
+                    let bubble = &mut hub.bubbles[index];
+                    if bubble.revision == revision && bubble.active {
+                        view.pictures = Some(pictures);
+                        bubble.ready_revision = Some(revision);
+                        hub.apply(cx);
+                    }
+                });
+                cx.notify();
             }).ok();
         }));
     }
@@ -857,8 +854,7 @@ impl BubbleView {
             if self.revision != b.revision {
                 self.revision = b.revision;
                 self.key = None;
-                self.glass = None;
-                self.card = None;
+                self.pictures = None;
                 self.pictures_task = None;
             }
             let active = b.frozen.is_none() && b.anim.active(h.now_ms());
@@ -880,9 +876,6 @@ impl BubbleView {
             || (viewport.height - px(frame.h)).abs() > px(1.);
         let frame = native.filter(|_| resizing).map_or(frame, platform::frame);
         let p = if viewport.width <= px(rect.w + 2.0 * m + 1.0) { 0.0 } else { p };
-        // A hover can arrive before a newly assigned passage has its card.
-        // Keep the droplet visible until the crossfade has both pictures.
-        let p = if self.card.is_some() { p } else { 0.0 };
         let look = transition::look(p, reduce_motion);
 
         // Everything is placed in the window's own points. The popover is laid
@@ -907,7 +900,7 @@ impl BubbleView {
             .w(px(dw))
             .h(px(dh))
             .opacity(look.droplet * opacity)
-            .children(self.glass.as_ref().filter(|_| look.droplet > 0.0).map(|image| img(image.clone()).size_full()));
+            .children(self.pictures.as_ref().filter(|_| look.droplet > 0.0).map(|(image, _)| img(image.clone()).size_full()));
 
         // The finished popover's pictures, scaled as a whole: face, shadow,
         // buttons and text together. Fill the interpolated bounds even when
@@ -924,8 +917,8 @@ impl BubbleView {
                 .child(img(image).object_fit(ObjectFit::Fill).size_full())
         };
         let live = look.text > 0.0 && p >= 1.0;
-        let (face, content) = match &self.card {
-            Some(c) => (
+        let (face, content) = match &self.pictures {
+            Some((_, c)) => (
                 Some(picture(c.face.clone(), look.surface)),
                 // The picture of the text stands in until the live text is
                 // there, which is only at full size.
@@ -954,7 +947,7 @@ impl BubbleView {
                     .w(px(visible.w))
                     .h(px(visible.h))
                     .on_hover(move |hovered, _, cx| {
-                        hover_hub.update(cx, |h, cx| h.pointer_hover(index, *hovered, cx));
+                        hover_hub.update(cx, |h, cx| h.set_hover(index, *hovered, cx));
                     }),
             )
             .child(droplet)
@@ -1041,6 +1034,17 @@ impl BubbleView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reused_bubble_waits_for_its_own_pictures() {
+        let mut hub = BubbleHub::new();
+        let bubble = &mut hub.bubbles[0];
+        assert!(!bubble.pictures_ready());
+        bubble.ready_revision = Some(bubble.revision);
+        assert!(bubble.pictures_ready());
+        bubble.revision += 1;
+        assert!(!bubble.pictures_ready());
+    }
 
     #[test]
     fn scrolling_is_the_move_of_the_first_paragraph_on_screen() {
