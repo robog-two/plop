@@ -1271,7 +1271,7 @@ impl BubbleView {
                 .h(px(bubble_shape::LINE - 2.0))
                 .bg(theme.comment_text);
             let lines = div()
-                .when(draft.placeholder, |s| s.opacity(0.6))
+                .when(draft.placeholder, |s| s.opacity(0.7))
                 .children(draft.lines.iter().map(|text| line(&if draft.placeholder { hint.clone() } else { text.clone() })));
             div()
                 .id(("draft", index))
