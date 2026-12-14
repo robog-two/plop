@@ -1503,20 +1503,26 @@ fn show_context_menu(window: gpui::AnyWindowHandle, context: menu::ContextState,
             // Escape or a click elsewhere ends it with no choice.
             let Some(tag) = platform::pop_up(&entries, Some(at)) else { return };
             let Some(command) = usize::try_from(tag).ok().and_then(|i| commands.get(i).copied()) else { return };
+            let keep_open = menu::keeps_menu_open(command);
+            let (sender, done) = futures::channel::oneshot::channel();
             cx.update(|cx| {
                 // A window closed during tracking just fails to update.
                 window.update(cx, |_, window, cx| window.dispatch_action(action_for(command), cx)).ok();
+                if keep_open {
+                    // The window runs the action in a deferred step. This one is queued
+                    // after it, so it reads the state once the action has completed.
+                    cx.defer(move |cx| {
+                        let next = window
+                            .downcast::<Root>()
+                            .and_then(|w| w.read(cx).ok().map(|root| root.editor.read(cx).context_state(cx)));
+                        sender.send(next).ok();
+                    });
+                }
             });
-            if !menu::keeps_menu_open(command) {
+            if !keep_open {
                 return;
             }
-            // The action runs after the update above. Wait for it, then show the new state.
-            cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
-            let next = cx.update(|cx| {
-                window
-                    .downcast::<Root>()
-                    .and_then(|w| w.read(cx).ok().map(|root| root.editor.read(cx).context_state(cx)))
-            });
+            let next = done.await.ok().flatten();
             match next {
                 Some(next) => context = next,
                 None => return,
