@@ -1087,7 +1087,8 @@ impl Element for EditorElement {
                 let layout = e.layout.as_mut().unwrap();
                 layout.bounds = bounds;
                 let content_height = layout.content_height;
-                let max = px(edges::edges((content_height - px(edges::text_top())).into(), bounds.size.height.into()).max_scroll);
+                let (top_inset, bottom_inset) = window_insets(bounds, window);
+                let max = px(edges::edges((content_height - px(edges::text_top())).into(), bounds.size.height.into(), top_inset, bottom_inset).max_scroll);
                 if e.keep_cursor_visible {
                     e.keep_cursor_visible = false;
                     if let Some((p, lh)) = e.point_of(cursor_at, caret_below) {
@@ -1209,27 +1210,27 @@ impl Element for EditorElement {
 }
 
 impl EditorElement {
-    /// The Beginning and End bars, drawn across the text column.
+    /// The Beginning and End bars: no text, the full width of the window and
+    /// flush with its top and bottom edges.
     fn paint_bars(&self, bounds: Bounds<Pixels>, scroll_y: Pixels, content_height: Pixels, window: &mut Window, cx: &mut App) {
         let theme = self.editor.read(cx).theme;
         let view: f32 = bounds.size.height.into();
-        let e = edges::edges((content_height - px(edges::text_top())).into(), view);
-        let font = window.text_style().font();
-        for (bar, key) in [(e.begin, "edges.beginning"), (e.end, "edges.end")] {
-            let Some(top) = edges::on_screen(bar, scroll_y.into(), view) else { continue };
-            let rect = Bounds::new(point(bounds.left(), bounds.top() + px(top)), size(bounds.size.width, px(bar.height)));
+        let (top_inset, bottom_inset) = window_insets(bounds, window);
+        let e = edges::edges((content_height - px(edges::text_top())).into(), view, top_inset, bottom_inset);
+        let width = window.viewport_size().width;
+        for bar in [e.begin, e.end] {
+            let Some(top) = edges::on_screen(bar, scroll_y.into(), view, top_inset, bottom_inset) else { continue };
+            let rect = Bounds::new(point(px(0.), bounds.top() + px(top)), size(width, px(bar.height)));
             window.paint_quad(fill(rect, theme.bar));
-            let label = SharedString::from(plop_app::strings::t(key));
-            let run = TextRun {
-                len: label.len(), font: font.clone(), color: gpui::white(),
-                background_color: None, underline: None, strikethrough: None,
-            };
-            let line = window.text_system().shape_line(label, px(14.), &[run], None);
-            let line_height = px(18.);
-            let origin = point(rect.left() + px(12.), rect.top() + (rect.size.height - line_height) / 2.);
-            line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx).ok();
         }
     }
+}
+
+/// How far the editor is from the window's top and bottom edges.
+fn window_insets(bounds: Bounds<Pixels>, window: &Window) -> (f32, f32) {
+    let top: f32 = bounds.top().into();
+    let bottom: f32 = (window.viewport_size().height - bounds.bottom()).into();
+    (top.max(0.0), bottom.max(0.0))
 }
 
 impl Render for Editor {

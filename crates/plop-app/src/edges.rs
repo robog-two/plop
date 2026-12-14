@@ -1,12 +1,16 @@
 //! The Beginning and End bars: where they sit, given the content height,
-//! the window height and the scroll position. Pure, so it needs no window.
+//! the editor's height, its insets from the window edges and the scroll
+//! position. The bars carry no text and sit flush with the window edges, so
+//! they reach under the title bar and past the editor's side margins. Pure,
+//! so it needs no window.
 
 /// Height of each bar, about a regular macOS title bar.
 pub const BAR_HEIGHT: f32 = 30.0;
 /// Space between a bar and the text next to it.
 pub const BAR_GAP: f32 = 12.0;
 
-/// A bar's top edge and height, in document coordinates (unscrolled).
+/// A bar's top edge and height, in editor coordinates (unscrolled). The top
+/// is negative for the Beginning bar when the editor starts below the window top.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bar {
     pub top: f32,
@@ -27,61 +31,84 @@ pub fn text_top() -> f32 {
 }
 
 /// `content_height` is the bottom of the last paragraph plus its gap, measured
-/// from the text top. A short document puts the End bar at the window bottom.
-pub fn edges(content_height: f32, view_height: f32) -> Edges {
-    let begin = Bar { top: 0.0, height: BAR_HEIGHT };
-    let end_top = (text_top() + content_height).max(view_height - BAR_HEIGHT);
+/// from the text top. `top_inset` and `bottom_inset` are how far the editor is
+/// from the window's top and bottom edges. A short document puts the End bar
+/// at the window bottom.
+pub fn edges(content_height: f32, view_height: f32, top_inset: f32, bottom_inset: f32) -> Edges {
+    let begin = Bar { top: -top_inset, height: BAR_HEIGHT };
+    let window_bottom = view_height + bottom_inset;
+    let end_top = (text_top() + content_height).max(window_bottom - BAR_HEIGHT);
     let end = Bar { top: end_top, height: BAR_HEIGHT };
-    let max_scroll = (end_top + BAR_HEIGHT - view_height).max(0.0);
+    let max_scroll = (end_top + BAR_HEIGHT - window_bottom).max(0.0);
     Edges { begin, end, max_scroll }
 }
 
-/// A bar's top in the window for a scroll position, or None when it is
-/// entirely out of view.
-pub fn on_screen(bar: Bar, scroll: f32, view_height: f32) -> Option<f32> {
+/// A bar's top (editor coordinates) for a scroll position, or None when it is
+/// entirely outside the window.
+pub fn on_screen(bar: Bar, scroll: f32, view_height: f32, top_inset: f32, bottom_inset: f32) -> Option<f32> {
     let top = bar.top - scroll;
-    (top + bar.height > 0.0 && top < view_height).then_some(top)
+    (top + bar.height > -top_inset && top < view_height + bottom_inset).then_some(top)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const V: f32 = 800.0;
+    const TOP: f32 = 28.0;
+    const BOTTOM: f32 = 0.0;
+
     #[test]
     fn short_document_pins_bars_to_top_and_bottom() {
-        let e = edges(100.0, 800.0);
-        assert_eq!(e.begin.top, 0.0);
-        assert_eq!(e.end.top + e.end.height, 800.0);
+        let e = edges(100.0, V, TOP, BOTTOM);
+        assert_eq!(on_screen(e.begin, 0.0, V, TOP, BOTTOM).unwrap() + TOP, 0.0);
+        assert_eq!(e.end.top + e.end.height, V + BOTTOM);
         assert_eq!(e.max_scroll, 0.0);
     }
 
     #[test]
     fn tall_document_puts_end_bar_after_the_text() {
-        let e = edges(2000.0, 800.0);
+        let e = edges(2000.0, V, TOP, BOTTOM);
         assert_eq!(e.end.top, text_top() + 2000.0);
-        assert_eq!(e.max_scroll, text_top() + 2000.0 + BAR_HEIGHT - 800.0);
+        assert_eq!(e.max_scroll, text_top() + 2000.0 + BAR_HEIGHT - V);
     }
 
     #[test]
     fn scrolled_to_the_top_shows_begin_only() {
-        let e = edges(2000.0, 800.0);
-        assert_eq!(on_screen(e.begin, 0.0, 800.0), Some(0.0));
-        assert_eq!(on_screen(e.end, 0.0, 800.0), None);
+        let e = edges(2000.0, V, TOP, BOTTOM);
+        assert!(on_screen(e.begin, 0.0, V, TOP, BOTTOM).is_some());
+        assert_eq!(on_screen(e.end, 0.0, V, TOP, BOTTOM), None);
     }
 
     #[test]
     fn scrolled_to_the_bottom_shows_end_flush_with_the_window() {
-        let e = edges(2000.0, 800.0);
-        assert_eq!(on_screen(e.begin, e.max_scroll, 800.0), None);
-        let top = on_screen(e.end, e.max_scroll, 800.0).unwrap();
-        assert!((top + e.end.height - 800.0).abs() < 1e-3);
+        let e = edges(2000.0, V, TOP, 10.0);
+        assert_eq!(on_screen(e.begin, e.max_scroll, V, TOP, 10.0), None);
+        let top = on_screen(e.end, e.max_scroll, V, TOP, 10.0).unwrap();
+        assert!((top + e.end.height - (V + 10.0)).abs() < 1e-3);
     }
 
     #[test]
     fn a_document_just_over_the_window_scrolls_a_little() {
-        let e = edges(760.0, 800.0);
+        let e = edges(760.0, V, TOP, BOTTOM);
         assert!(e.max_scroll > 0.0);
-        assert!(on_screen(e.begin, 0.0, 800.0).is_some());
-        assert!(on_screen(e.end, e.max_scroll, 800.0).is_some());
+        assert!(on_screen(e.begin, 0.0, V, TOP, BOTTOM).is_some());
+        assert!(on_screen(e.end, e.max_scroll, V, TOP, BOTTOM).is_some());
+    }
+
+    #[test]
+    fn bars_touch_the_window_edges_with_no_gap() {
+        for inset in [0.0, TOP] {
+            for bottom in [0.0, 28.0] {
+                // Window y is editor y plus the top inset.
+                let e = edges(2000.0, V, inset, bottom);
+                let top = on_screen(e.begin, 0.0, V, inset, bottom).unwrap();
+                assert_eq!(top + inset, 0.0);
+                let top = on_screen(e.end, e.max_scroll, V, inset, bottom).unwrap();
+                assert!((top + BAR_HEIGHT + inset - (V + inset + bottom)).abs() < 1e-3);
+                let e = edges(50.0, V, inset, bottom);
+                assert_eq!(e.end.top + e.end.height + inset, V + inset + bottom);
+            }
+        }
     }
 }

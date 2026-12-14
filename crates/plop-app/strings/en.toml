@@ -85,10 +85,6 @@ type_name = "Plop Document"
 [drop]
 link = "Received link {url}"
 
-[edges]
-beginning = "Beginning"
-end = "End"
-
 [accessibility]
 document = "Document"
 bubble = "Related passage"
