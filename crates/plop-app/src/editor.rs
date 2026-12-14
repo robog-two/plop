@@ -115,6 +115,8 @@ pub struct Editor {
     /// Bold, italic and heading choices made with only a caret, used by the next typed text.
     pending: Pending,
     last_format: Option<Format>,
+    // Adjacent insertions may share an undo step. Other edits are independent.
+    pub typing_span: Option<(usize, usize)>,
     pub theme: Theme,
 }
 
@@ -136,6 +138,7 @@ impl Editor {
             last_anchors: Vec::new(),
             pending: Pending::default(),
             last_format: None,
+            typing_span: None,
             theme,
         }
     }
@@ -153,8 +156,13 @@ impl Editor {
     /// Puts a whole new text in the editor, as when another document opens.
     /// It does not count as an edit.
     pub fn set_raw(&mut self, raw: &str, cx: &mut Context<Self>) {
-        self.doc = tags::parse(&tags::normalize(raw));
-        self.sel = 0..0;
+        self.load_doc(tags::parse(&tags::normalize(raw)), 0..0, cx);
+    }
+
+    fn load_doc(&mut self, doc: Doc, selection: Range<usize>, cx: &mut Context<Self>) {
+        self.doc = doc;
+        self.sel = selection;
+        self.typing_span = None;
         self.reversed = false;
         self.marked = None;
         self.goal_x = None;
@@ -164,6 +172,22 @@ impl Editor {
         self.pending = pending::after(self.pending, PendingEvent::Reset);
         self.announce_format(cx);
         cx.notify();
+    }
+
+    /// Place the caret at the end of the changed range, even for edits in the middle.
+    pub fn restore(&mut self, raw: &str, window: &Window, cx: &mut Context<Self>) {
+        let doc = Doc::new(raw, self.doc.reveal);
+        let selection = if self.doc.vis == doc.vis {
+            // A formatting-only undo should leave the styled text selected.
+            self.sel.clone()
+        } else {
+            let suffix: usize = self.doc.vis.chars().rev().zip(doc.vis.chars().rev())
+                .take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum();
+            let at = doc.vis.len() - suffix;
+            at..at
+        };
+        self.load_doc(doc, selection, cx);
+        window.notify_text_input_changed(&self.focus);
     }
 
     /// What the Format menu shows for the caret or selection.
@@ -313,6 +337,8 @@ impl Editor {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.typing_span = (matches!(event, PendingEvent::Typed { .. }) && self.sel.is_empty())
+            .then_some((self.sel.start, caret));
         self.doc = Doc::new(&raw, self.doc.reveal);
         let caret = caret.min(self.doc.vis.len());
         self.sel = caret..caret;
@@ -333,6 +359,7 @@ impl Editor {
     fn apply_style(&mut self, raw: String, cx: &mut Context<Self>) {
         if raw != self.doc.raw {
             self.doc = Doc::new(&raw, self.doc.reveal);
+            self.typing_span = None;
             cx.emit(EditorEvent::Key);
         }
         self.announce_format(cx);

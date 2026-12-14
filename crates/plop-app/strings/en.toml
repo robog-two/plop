@@ -8,7 +8,8 @@ email = "sam@robog.net"
 contact = "Contact: {email}"
 
 [file]
-save = "Save"
+checkpoint = "Mark Checkpoint"
+move_to = "Move To…"
 open = "Open"
 export = "Export"
 export_markdown = "Markdown"
@@ -91,8 +92,8 @@ resize_window = "Resize window"
 
 [save]
 failed = "Couldn't save {name}. {problem} Your text is still in the window"
-move_failed = "Couldn't save as {name}. {problem}"
-panel_failed = "Couldn't show the save panel"
+move_failed = "Couldn't move to {name}. {problem}"
+panel_failed = "Couldn't show the Move To panel"
 
 [open]
 failed = "Couldn't open {name}. {problem}"
@@ -111,3 +112,12 @@ damaged = "{name} is damaged."
 too_new = "{name} was made by a newer version of Plop."
 exists = "{name} already exists"
 disk = "The disk reported a problem. {detail}"
+
+
+[history]
+title = "Document History"
+close = "Close"
+current = "Current"
+version = "Version {id}"
+checkpoint = "Checkpoint"
+failed = "Couldn't update document history. {problem}"

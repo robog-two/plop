@@ -10,7 +10,8 @@ use plop_store::{Store, StoreError};
 use crate::strings::tf;
 
 enum Job {
-    Save(String, Sender<Result<i64, StoreError>>),
+    Edit(String, bool, Sender<Result<i64, StoreError>>),
+    History(Box<dyn FnOnce(&mut Store) + Send>),
     Move(PathBuf, bool, Sender<Result<(), StoreError>>),
     Run(Box<dyn FnOnce() + Send>),
 }
@@ -20,15 +21,20 @@ pub struct Writer {
     thread: Option<JoinHandle<()>>,
 }
 
+pub fn disconnected() -> StoreError {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Document writer stopped").into()
+}
+
 impl Writer {
     pub fn start(mut store: Store) -> Writer {
         let (tx, rx) = channel::<Job>();
         let thread = std::thread::spawn(move || {
             while let Ok(job) = rx.recv() {
                 match job {
-                    Job::Save(text, reply) => {
-                        reply.send(store.save_text(&text)).ok();
+                    Job::Edit(text, extend, reply) => {
+                        reply.send(store.save_edit(&text, extend)).ok();
                     }
+                    Job::History(work) => work(&mut store),
                     Job::Move(target, replace, reply) => {
                         reply.send(store.move_to(&target, replace)).ok();
                     }
@@ -41,11 +47,31 @@ impl Writer {
 
     /// Queues a save and returns where the answer will arrive.
     pub fn save(&self, text: String) -> Receiver<Result<i64, StoreError>> {
+        self.edit(text, false)
+    }
+
+    pub fn edit(&self, text: String, extend: bool) -> Receiver<Result<i64, StoreError>> {
         let (tx, rx) = channel();
         if let Some(jobs) = &self.jobs {
-            jobs.send(Job::Save(text, tx)).ok();
+            jobs.send(Job::Edit(text, extend, tx)).ok();
         }
         rx
+    }
+
+    /// Serialize history reads and checkouts with writes and package moves.
+    pub fn history<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Store) -> plop_store::Result<T> + Send + 'static,
+    ) -> plop_store::Result<T> {
+        let (tx, rx) = channel();
+        if let Some(jobs) = &self.jobs {
+            jobs.send(Job::History(Box::new(move |store| {
+                tx.send(work(store)).ok();
+            }))).map_err(|_| disconnected())?;
+        } else {
+            return Err(disconnected());
+        }
+        rx.recv().map_err(|_| disconnected())?
     }
 
     /// Runs `work` after the jobs queued so far and before those queued later.

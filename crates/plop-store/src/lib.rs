@@ -1,19 +1,20 @@
 //! A Plop document is a folder ending in .plop. It holds plop.db and a
 //! sources folder. This crate owns the document text and the package folder.
 //! Other crates open the same plop.db through their own connections, so this
-//! one uses WAL and a busy timeout, creates its tables only if missing, and
-//! keeps its version in store_meta rather than in the SQLite user_version.
+//! one uses WAL and a busy timeout and tracks migrations in store_meta.
+//! Version 2 stores the selected revision separately from its ancestry.
+//! Each revision holds the complete tagged text. Sources stay package-wide.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior};
 
 pub const DB_FILE: &str = "plop.db";
 pub const SOURCES_FOLDER: &str = "sources";
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -35,29 +36,117 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HistoryRevision {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub text: String,
+    /// Seconds since the Unix epoch.
+    pub created_at: i64,
+    pub checkpoint: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HistorySummary {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    /// Seconds since the Unix epoch.
+    pub created_at: i64,
+    pub checkpoint: bool,
+}
+
+impl HistoryRevision {
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            parent_id: row.get(1)?,
+            text: row.get(2)?,
+            created_at: row.get(3)?,
+            checkpoint: row.get(4)?,
+        })
+    }
+}
+
 pub struct Store {
     conn: Option<Connection>,
+    // Only this connection's latest edit may still belong to a typing burst.
+    editable_leaf: Option<i64>,
     path: PathBuf,
 }
 
 fn connect(db: &Path, flags: OpenFlags) -> Result<Connection> {
     let conn = Connection::open_with_flags(db, flags)?;
     conn.busy_timeout(Duration::from_secs(5))?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
     Ok(conn)
 }
 
-fn create_tables(conn: &Connection) -> rusqlite::Result<()> {
+fn create_history(conn: &Connection, root_id: i64, text: &str) -> rusqlite::Result<()> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS store_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-         CREATE TABLE IF NOT EXISTS document(
-             id INTEGER PRIMARY KEY CHECK(id=1), text TEXT NOT NULL, revision INTEGER NOT NULL);
-         INSERT OR IGNORE INTO document(id, text, revision) VALUES (1, '', 0);",
+        "CREATE TABLE document_revision(
+             id INTEGER PRIMARY KEY CHECK(id >= 0),
+             parent_id INTEGER REFERENCES document_revision(id) CHECK(parent_id < id),
+             text TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             UNIQUE(parent_id, id));
+         CREATE UNIQUE INDEX document_single_root
+             ON document_revision((1)) WHERE parent_id IS NULL;
+         CREATE TABLE document(
+             id INTEGER PRIMARY KEY CHECK(id=1),
+             head_id INTEGER NOT NULL REFERENCES document_revision(id));
+         CREATE TABLE document_redo(
+             parent_id INTEGER PRIMARY KEY,
+             child_id INTEGER NOT NULL,
+             FOREIGN KEY(parent_id, child_id) REFERENCES document_revision(parent_id, id));
+         CREATE TABLE document_checkpoint(
+             revision_id INTEGER PRIMARY KEY REFERENCES document_revision(id));",
     )?;
     conn.execute(
-        "INSERT OR IGNORE INTO store_meta(key, value) VALUES ('store_version', ?1)",
+        "INSERT INTO document_revision(id, text, created_at) VALUES (?1, ?2, unixepoch())",
+        (root_id, text),
+    )?;
+    conn.execute("INSERT INTO document(id, head_id) VALUES (1, ?1)", [root_id])?;
+    conn.execute(
+        "INSERT INTO store_meta(key, value) VALUES ('store_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         [SCHEMA_VERSION.to_string()],
     )?;
     Ok(())
+}
+
+fn history_head(conn: &Connection) -> rusqlite::Result<HistoryRevision> {
+    conn.query_row(
+        "SELECT r.id, r.parent_id, r.text, r.created_at, c.revision_id IS NOT NULL
+         FROM document d JOIN document_revision r ON r.id=d.head_id
+         LEFT JOIN document_checkpoint c ON c.revision_id=r.id
+         WHERE d.id=1",
+        [],
+        HistoryRevision::read,
+    )
+}
+
+fn prefer_child(conn: &Connection, parent_id: i64, child_id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO document_redo(parent_id, child_id) VALUES (?1, ?2)
+         ON CONFLICT(parent_id) DO UPDATE SET child_id=excluded.child_id",
+        (parent_id, child_id),
+    )?;
+    Ok(())
+}
+
+fn select_revision(conn: &Connection, id: i64) -> rusqlite::Result<HistoryRevision> {
+    let revision = conn.query_row(
+        "SELECT r.id, r.parent_id, r.text, r.created_at, c.revision_id IS NOT NULL
+         FROM document_revision r LEFT JOIN document_checkpoint c ON c.revision_id=r.id
+         WHERE r.id=?1",
+        [id],
+        HistoryRevision::read,
+    )?;
+    conn.execute("UPDATE document SET head_id=?1 WHERE id=1", [id])?;
+    if let Some(parent_id) = revision.parent_id {
+        prefer_child(conn, parent_id, id)?;
+    }
+    Ok(revision)
 }
 
 impl Store {
@@ -72,16 +161,19 @@ impl Store {
         fs::create_dir(path)?;
         let made = (|| -> Result<Connection> {
             fs::create_dir(path.join(SOURCES_FOLDER))?;
-            let conn = connect(
+            let mut conn = connect(
                 &path.join(DB_FILE),
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
             )?;
             conn.pragma_update(None, "journal_mode", "WAL")?;
-            create_tables(&conn)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("CREATE TABLE store_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)", [])?;
+            create_history(&tx, 0, "")?;
+            tx.commit()?;
             Ok(conn)
         })();
         match made {
-            Ok(conn) => Ok(Store { conn: Some(conn), path: path.to_path_buf() }),
+            Ok(conn) => Ok(Store { conn: Some(conn), editable_leaf: None, path: path.to_path_buf() }),
             Err(e) => {
                 // Only this call's own new folder is removed.
                 let _ = fs::remove_dir_all(path);
@@ -100,33 +192,38 @@ impl Store {
             return Err(StoreError::NotAPackage(path.to_path_buf()));
         }
         let corrupt = |_| StoreError::Corrupt(path.to_path_buf());
-        let conn = connect(&db, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|_| StoreError::Corrupt(path.to_path_buf()))?;
-        let has_meta: i64 = conn
+        let mut conn = connect(&db, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|_| StoreError::Corrupt(path.to_path_buf()))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(corrupt)?;
+        let has_meta: i64 = tx
             .query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('store_meta','document')", [], |r| r.get(0))
             .map_err(corrupt)?;
         if has_meta != 2 {
             return Err(StoreError::NotAPackage(path.to_path_buf()));
         }
-        let version: Option<String> = conn
+        let version: Option<String> = tx
             .query_row("SELECT value FROM store_meta WHERE key='store_version'", [], |r| r.get(0))
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                e => Err(e),
-            })
+            .optional()
             .map_err(corrupt)?;
         match version.and_then(|v| v.parse::<i64>().ok()) {
-            None => return Err(StoreError::Corrupt(path.to_path_buf())),
             Some(v) if v > SCHEMA_VERSION => return Err(StoreError::TooNew(path.to_path_buf())),
-            Some(_) => {}
+            Some(1) => {
+                let (text, revision): (String, i64) = tx.query_row(
+                    "SELECT text, revision FROM document WHERE id=1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                ).map_err(corrupt)?;
+                tx.execute("DROP TABLE document", []).map_err(corrupt)?;
+                create_history(&tx, revision, &text).map_err(corrupt)?;
+            }
+            Some(SCHEMA_VERSION) => {}
+            _ => return Err(StoreError::Corrupt(path.to_path_buf())),
         }
-        let rows: i64 = conn.query_row("SELECT count(*) FROM document WHERE id=1", [], |r| r.get(0)).map_err(corrupt)?;
-        if rows != 1 {
-            return Err(StoreError::Corrupt(path.to_path_buf()));
-        }
+        history_head(&tx).map_err(corrupt)?;
+        tx.commit()?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         let _ = fs::create_dir_all(path.join(SOURCES_FOLDER));
-        Ok(Store { conn: Some(conn), path: path.to_path_buf() })
+        Ok(Store { conn: Some(conn), editable_leaf: None, path: path.to_path_buf() })
     }
 
     pub fn path(&self) -> &Path {
@@ -142,21 +239,140 @@ impl Store {
     }
 
     pub fn load_text(&self) -> Result<String> {
-        Ok(self.conn().query_row("SELECT text FROM document WHERE id=1", [], |r| r.get(0))?)
+        Ok(self.history_head()?.text)
     }
 
+    /// The largest assigned revision ID, including when viewing an older revision.
     pub fn revision(&self) -> Result<i64> {
-        Ok(self.conn().query_row("SELECT revision FROM document WHERE id=1", [], |r| r.get(0))?)
+        Ok(self.conn().query_row("SELECT max(id) FROM document_revision", [], |r| r.get(0))?)
     }
 
-    /// Writes the text in one transaction and returns the new revision.
+    /// Appends a new revision to the current history.
     pub fn save_text(&mut self, text: &str) -> Result<i64> {
+        self.save_revision(text, false, false)
+    }
+
+    /// Saves a distinct edit, extending the current leaf when it belongs to the same typing burst.
+    pub fn save_edit(&mut self, text: &str, extend: bool) -> Result<i64> {
+        self.save_revision(text, extend, true)
+    }
+
+    fn save_revision(&mut self, text: &str, extend: bool, skip_duplicate: bool) -> Result<i64> {
+        // If this write fails, the next one must start a fresh undo step.
+        let previous = self.editable_leaf.take();
         let conn = self.conn.as_mut().expect("the connection is only absent inside move_to");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("UPDATE document SET text=?1, revision=revision+1 WHERE id=1", [text])?;
-        let revision = tx.query_row("SELECT revision FROM document WHERE id=1", [], |r| r.get(0))?;
+        let head = history_head(&tx)?;
+        if skip_duplicate && head.text == text {
+            self.editable_leaf = previous;
+            return Ok(head.id);
+        }
+        if extend && previous == Some(head.id) && head.parent_id.is_some() && !head.checkpoint {
+            let updated = tx.execute(
+                "UPDATE document_revision SET text=?1, created_at=unixepoch()
+                 WHERE id=?2 AND NOT EXISTS (SELECT 1 FROM document_revision WHERE parent_id=?2)",
+                (text, head.id),
+            )?;
+            if updated == 1 {
+                tx.commit()?;
+                self.editable_leaf = previous;
+                return Ok(head.id);
+            }
+        }
+        let revision = tx.query_row(
+            "INSERT INTO document_revision(parent_id, text, created_at) VALUES (?1, ?2, unixepoch())
+             RETURNING id",
+            (head.id, text),
+            |r| r.get(0),
+        )?;
+        tx.execute("UPDATE document SET head_id=?1 WHERE id=1", [revision])?;
+        prefer_child(&tx, head.id, revision)?;
+        tx.commit()?;
+        self.editable_leaf = skip_duplicate.then_some(revision);
+        Ok(revision)
+    }
+
+    pub fn history_head(&self) -> Result<HistoryRevision> {
+        Ok(history_head(self.conn())?)
+    }
+
+    pub fn history(&self) -> Result<Vec<HistoryRevision>> {
+        let mut statement = self.conn().prepare(
+            "SELECT r.id, r.parent_id, r.text, r.created_at, c.revision_id IS NOT NULL
+             FROM document_revision r LEFT JOIN document_checkpoint c ON c.revision_id=r.id
+             ORDER BY r.id",
+        )?;
+        let revisions = statement.query_map([], HistoryRevision::read)?;
+        Ok(revisions.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Lists the history in revision order without reading snapshot text.
+    pub fn history_summary(&self) -> Result<Vec<HistorySummary>> {
+        let mut statement = self.conn().prepare(
+            "SELECT r.id, r.parent_id, r.created_at, c.revision_id IS NOT NULL
+             FROM document_revision r LEFT JOIN document_checkpoint c ON c.revision_id=r.id
+             ORDER BY r.id",
+        )?;
+        let revisions = statement.query_map([], |row| {
+            Ok(HistorySummary {
+                id: row.get(0)?,
+                parent_id: row.get(1)?,
+                created_at: row.get(2)?,
+                checkpoint: row.get(3)?,
+            })
+        })?;
+        Ok(revisions.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn checkout_revision(&mut self, id: i64) -> Result<HistoryRevision> {
+        self.editable_leaf = None;
+        let conn = self.conn.as_mut().expect("the connection is only absent inside move_to");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let revision = select_revision(&tx, id)?;
         tx.commit()?;
         Ok(revision)
+    }
+
+    /// Marks the current revision as a checkpoint, keeping it as a distinct revision.
+    pub fn checkpoint(&mut self) -> Result<()> {
+        self.editable_leaf = None;
+        self.conn().execute(
+            "INSERT OR IGNORE INTO document_checkpoint(revision_id)
+             SELECT head_id FROM document WHERE id=1",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn undo(&mut self) -> Result<Option<HistoryRevision>> {
+        self.editable_leaf = None;
+        let conn = self.conn.as_mut().expect("the connection is only absent inside move_to");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let head = history_head(&tx)?;
+        let Some(parent_id) = head.parent_id else { return Ok(None) };
+        prefer_child(&tx, parent_id, head.id)?;
+        let revision = select_revision(&tx, parent_id)?;
+        tx.commit()?;
+        Ok(Some(revision))
+    }
+
+    pub fn redo(&mut self) -> Result<Option<HistoryRevision>> {
+        self.editable_leaf = None;
+        let conn = self.conn.as_mut().expect("the connection is only absent inside move_to");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let child = tx.query_row(
+            "SELECT r.id FROM document d
+             JOIN document_revision r ON r.parent_id=d.head_id
+             LEFT JOIN document_redo redo ON redo.parent_id=d.head_id
+             WHERE d.id=1
+             ORDER BY (r.id=redo.child_id) DESC, r.id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        ).optional()?;
+        let Some(child) = child else { return Ok(None) };
+        let revision = select_revision(&tx, child)?;
+        tx.commit()?;
+        Ok(Some(revision))
     }
 
     /// Moves or renames the package. The connection is closed first and the WAL
@@ -271,6 +487,101 @@ mod tests {
     }
 
     #[test]
+    fn branching_preserves_both_paths_and_the_preferred_redo_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("A.plop");
+        let mut store = Store::create(&path).unwrap();
+        let first = store.save_edit("first", false).unwrap();
+        let second = store.save_edit("second", false).unwrap();
+        assert_eq!(store.undo().unwrap().unwrap().id, first);
+        let alternative = store.save_edit("alternative", false).unwrap();
+        assert_eq!(store.undo().unwrap().unwrap().id, first);
+        assert_eq!(store.redo().unwrap().unwrap().id, alternative);
+        assert_eq!(store.checkout_revision(second).unwrap().text, "second");
+        assert_eq!(store.undo().unwrap().unwrap().id, first);
+        drop(store);
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.history_head().unwrap().id, first);
+        assert_eq!(store.redo().unwrap().unwrap().id, second);
+        assert!(store.redo().unwrap().is_none());
+        assert_eq!(store.revision().unwrap(), alternative);
+        let revisions = store.history().unwrap();
+        assert_eq!(
+            revisions.iter().map(|r| (r.id, r.parent_id)).collect::<Vec<_>>(),
+            vec![(0, None), (first, Some(0)), (second, Some(first)), (alternative, Some(first))]
+        );
+        assert_eq!(revisions[3].text, "alternative");
+    }
+
+    #[test]
+    fn edits_extend_only_unmarked_leaves_and_checkpoints_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("A.plop");
+        let mut store = Store::create(&path).unwrap();
+        assert_eq!(store.save_edit("", true).unwrap(), 0);
+        let first = store.save_edit("one", true).unwrap();
+        assert_eq!(first, 1);
+        assert_eq!(store.save_edit("one", false).unwrap(), first);
+        assert_eq!(store.save_edit("one two", true).unwrap(), first);
+        store.checkpoint().unwrap();
+        store.checkpoint().unwrap();
+        let second = store.save_edit("one two three", true).unwrap();
+        assert_eq!(second, 2);
+        store.checkout_revision(0).unwrap();
+        let sibling = store.save_edit("another branch", true).unwrap();
+        assert_eq!(sibling, 3);
+        drop(store);
+
+        let mut store = Store::open(&path).unwrap();
+        let checkpoint = store.checkout_revision(first).unwrap();
+        assert!(checkpoint.checkpoint);
+        assert_eq!(checkpoint.text, "one two");
+        assert_eq!(store.redo().unwrap().unwrap().id, second);
+        let summary = store.history_summary().unwrap();
+        assert_eq!(summary.len(), 4);
+        assert_eq!(
+            summary[1],
+            HistorySummary {
+                id: checkpoint.id,
+                parent_id: checkpoint.parent_id,
+                created_at: checkpoint.created_at,
+                checkpoint: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_restored_or_reopened_leaf_cannot_be_coalesced_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("A.plop");
+        let mut store = Store::create(&path).unwrap();
+        let first = store.save_edit("one", false).unwrap();
+        store.undo().unwrap();
+        store.redo().unwrap();
+        let second = store.save_edit("two", true).unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        store.save_edit("three", true).unwrap();
+        assert_eq!(store.checkout_revision(first).unwrap().text, "one");
+        assert_eq!(store.checkout_revision(second).unwrap().text, "two");
+    }
+
+    #[test]
+    fn trying_to_extend_a_nonleaf_creates_a_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(&dir.path().join("A.plop")).unwrap();
+        let first = store.save_edit("first", false).unwrap();
+        let second = store.save_edit("second", false).unwrap();
+        store.checkout_revision(first).unwrap();
+        let third = store.save_edit("third", true).unwrap();
+        assert_eq!(store.history_head().unwrap().parent_id, Some(first));
+        assert_eq!(store.checkout_revision(first).unwrap().text, "first");
+        assert_eq!(store.checkout_revision(second).unwrap().text, "second");
+        assert_eq!(store.checkout_revision(third).unwrap().text, "third");
+    }
+
+    #[test]
     fn create_refuses_an_existing_folder() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("A.plop");
@@ -309,7 +620,7 @@ mod tests {
         drop(s);
         assert!(matches!(Store::open(&path), Err(StoreError::TooNew(_))));
         let raw = Connection::open(path.join(DB_FILE)).unwrap();
-        let text: String = raw.query_row("SELECT text FROM document", [], |r| r.get(0)).unwrap();
+        let text = history_head(&raw).unwrap().text;
         assert_eq!(text, "keep");
     }
 

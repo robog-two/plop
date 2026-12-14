@@ -9,7 +9,9 @@ pub enum Command {
     Close,
     Minimize,
     Zoom,
-    Save,
+    Checkpoint,
+    MoveTo,
+    DocumentHistory,
     Open,
     ExportMarkdown,
     ExportPdf,
@@ -80,11 +82,6 @@ impl State {
     }
 }
 
-/// Commands that do not work yet. They are shown disabled.
-fn implemented(command: Command) -> bool {
-    !matches!(command, Command::Undo | Command::Redo)
-}
-
 /// Commands that act on the front document.
 fn needs_document(command: Command) -> bool {
     !matches!(command, Command::About | Command::Quit)
@@ -95,7 +92,7 @@ fn is_format(command: Command) -> bool {
 }
 
 fn item(label: &'static str, command: Command, shortcut: Option<&'static str>, state: State) -> Entry {
-    let mut enabled = implemented(command) && (state.document_open || !needs_document(command));
+    let mut enabled = state.document_open || !needs_document(command);
     if is_format(command) {
         enabled &= state.format.enabled;
     }
@@ -126,7 +123,8 @@ pub fn menus(state: State) -> Vec<Menu> {
             label: "menu.file",
             enabled: true,
             entries: vec![
-                item("file.save", Command::Save, Some("cmd-s"), state),
+                item("file.checkpoint", Command::Checkpoint, Some("cmd-s"), state),
+                item("file.move_to", Command::MoveTo, None, state),
                 item("file.open", Command::Open, Some("cmd-o"), state),
                 Entry::Submenu(Menu {
                     label: "file.export",
@@ -150,6 +148,8 @@ pub fn menus(state: State) -> Vec<Menu> {
             entries: vec![
                 item("edit.undo", Command::Undo, Some("cmd-z"), state),
                 item("edit.redo", Command::Redo, Some("cmd-shift-z"), state),
+                Entry::Separator,
+                item("history.title", Command::DocumentHistory, None, state),
                 Entry::Separator,
                 item("edit.cut", Command::Cut, Some("cmd-x"), state),
                 item("edit.copy", Command::Copy, Some("cmd-c"), state),
@@ -292,20 +292,20 @@ mod tests {
                 Entry::Separator => None,
             })
             .collect();
-        assert_eq!(labels, vec!["file.save", "file.open", "file.export", "file.open_recent", "file.sources", "file.close"]);
+        assert_eq!(labels, vec!["file.checkpoint", "file.move_to", "file.open", "file.export", "file.open_recent", "file.sources", "file.close"]);
     }
 
     #[test]
     fn the_edit_menu_has_the_standard_items() {
         let labels: Vec<_> = items(&menus(OPEN)[2]).iter().map(|i| i.label).collect();
-        assert_eq!(labels, vec!["edit.undo", "edit.redo", "edit.cut", "edit.copy", "edit.paste", "edit.select_all"]);
+        assert_eq!(labels, vec!["edit.undo", "edit.redo", "history.title", "edit.cut", "edit.copy", "edit.paste", "edit.select_all"]);
     }
 
     #[test]
     fn standard_shortcuts_are_used() {
         let m = menus(OPEN);
         for (command, key) in [
-            (Command::Save, "cmd-s"),
+            (Command::Checkpoint, "cmd-s"),
             (Command::Open, "cmd-o"),
             (Command::Undo, "cmd-z"),
             (Command::Redo, "cmd-shift-z"),
@@ -335,16 +335,16 @@ mod tests {
         let commands: Vec<_> = m.iter().flat_map(items).map(|i| i.command).collect();
         let unique: HashSet<_> = commands.iter().collect();
         assert_eq!(commands.len(), unique.len());
-        assert_eq!(commands.len(), 23);
+        assert_eq!(commands.len(), 25);
     }
 
     #[test]
-    fn save_open_and_sources_work() {
+    fn checkpoint_open_and_sources_work() {
         let m = menus(OPEN);
-        for c in [Command::Save, Command::Open, Command::Sources] {
+        for c in [Command::Checkpoint, Command::MoveTo, Command::Open, Command::Sources] {
             assert!(find(&m, c).enabled, "{c:?}");
         }
-        let open_recent = match &m[1].entries[4] {
+        let open_recent = match &m[1].entries[5] {
             Entry::Submenu(menu) => menu.clone(),
             other => panic!("{other:?}"),
         };
@@ -354,7 +354,7 @@ mod tests {
     #[test]
     fn export_offers_markdown_and_pdf_with_a_document() {
         for (state, on) in [(OPEN, true), (NONE, false)] {
-            let export = match &menus(state)[1].entries[2] {
+            let export = match &menus(state)[1].entries[3] {
                 Entry::Submenu(menu) => menu.clone(),
                 other => panic!("{other:?}"),
             };
@@ -371,10 +371,11 @@ mod tests {
     }
 
     #[test]
-    fn undo_and_redo_are_shown_disabled() {
+    fn history_commands_work_with_a_document() {
         let m = menus(OPEN);
-        assert!(!find(&m, Command::Undo).enabled);
-        assert!(!find(&m, Command::Redo).enabled);
+        assert!(find(&m, Command::DocumentHistory).enabled);
+        assert!(find(&m, Command::Undo).enabled);
+        assert!(find(&m, Command::Redo).enabled);
     }
 
     #[test]

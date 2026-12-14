@@ -6,6 +6,8 @@ mod exporting;
 #[cfg(all(test, feature = "snapshot"))]
 mod format_check;
 mod glass;
+mod history;
+mod history_popup;
 #[cfg(all(test, feature = "snapshot"))]
 mod key_events_check;
 mod platform;
@@ -41,7 +43,7 @@ use plop_store::{Store, StoreError};
 use plop_app::strings::{t, tf};
 use theme::Theme;
 
-actions!(plop, [About, Quit, Close, Minimize, Zoom, Save, Open, ExportMarkdown, ExportPdf, Sources, Undo, Redo]);
+actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, Open, ExportMarkdown, ExportPdf, Sources, Undo, Redo]);
 
 pub struct Root {
     id: gpui::EntityId,
@@ -59,6 +61,8 @@ pub struct Root {
     /// The text has changed since it was last sent to the writer.
     dirty: bool,
     edit_count: u64,
+    burst: Option<(Instant, Instant, usize)>,
+    history: Option<history_popup::HistoryPopup>,
     pending: Vec<Receiver<Result<i64, StoreError>>>,
     shown_title: String,
     close_warned: bool,
@@ -372,6 +376,8 @@ impl Root {
             writer,
             dirty: false,
             edit_count: 0,
+            burst: None,
+            history: None,
             pending: Vec::new(),
             shown_title: String::new(),
             close_warned: false,
@@ -660,12 +666,23 @@ impl Root {
         cx.notify();
     }
 
-    /// The text changed. A write follows one second after the last edit.
+    /// Persist each edit, grouping contiguous typing for up to five seconds.
     fn edited(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
         self.edit_count += 1;
         self.close_warned = false;
-        self.schedule_write(cx);
+        let now = Instant::now();
+        let mut extend = false;
+        self.burst = self.editor.read(cx).typing_span.map(|(start, end)| {
+            if let Some((first, last, caret)) = self.burst {
+                if start == caret && now - last < Duration::from_secs(1) && now - first < Duration::from_secs(5) {
+                    extend = true;
+                    return (first, now, end);
+                }
+            }
+            (now, now, end)
+        });
+        self.send_text(extend, cx);
         // Bubbles return one second after the last edit, with passages found
         // for the new text.
         self.last_key = Some(Instant::now());
@@ -673,13 +690,13 @@ impl Root {
         self.schedule_search(RETURN_DELAY + Duration::from_millis(50), cx);
     }
 
-    fn schedule_write(&self, cx: &mut Context<Self>) {
+    fn schedule_retry(&self, cx: &mut Context<Self>) {
         let seen = self.edit_count;
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(AUTOSAVE_DELAY).await;
+            cx.background_executor().timer(RETRY_DELAY).await;
             this.update(cx, |this, cx| {
                 if this.edit_count == seen {
-                    this.send_text(cx);
+                    this.send_text(false, cx);
                 }
             })
             .ok();
@@ -688,12 +705,12 @@ impl Root {
     }
 
     /// Hands the text to the writer thread without waiting for the disk.
-    fn send_text(&mut self, cx: &mut Context<Self>) {
+    fn send_text(&mut self, extend: bool, cx: &mut Context<Self>) {
         if !self.dirty {
             return;
         }
         let Some(writer) = &self.writer else { return };
-        let answer = writer.save(self.editor.read(cx).raw().to_string());
+        let answer = writer.edit(self.editor.read(cx).raw().to_string(), extend);
         self.pending.push(answer);
         self.dirty = false;
     }
@@ -711,14 +728,17 @@ impl Root {
                 false
             }
             Err(TryRecvError::Empty) => true,
-            Err(TryRecvError::Disconnected) => false,
+            Err(TryRecvError::Disconnected) => {
+                failure = Some(plop_app::writer::disconnected());
+                false
+            }
         });
         if let Some(error) = failure {
             // The text stays in the window, and the write is tried again.
             self.dirty = true;
             self.show_failure(&error, cx);
             self.edit_count += 1;
-            self.schedule_write(cx);
+            self.schedule_retry(cx);
         } else if saved && self.save_failed && self.pending.is_empty() && !self.dirty {
             self.status = None;
             self.save_failed = false;
@@ -732,21 +752,20 @@ impl Root {
             return true;
         }
         for answer in std::mem::take(&mut self.pending) {
-            if let Ok(Err(_)) = answer.recv() {
+            if !matches!(answer.recv(), Ok(Ok(_))) {
                 self.dirty = true;
             }
         }
-        self.send_text(cx);
+        self.send_text(false, cx);
         let mut ok = true;
         for answer in std::mem::take(&mut self.pending) {
-            match answer.recv() {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
+            match answer.recv().unwrap_or_else(|_| Err(plop_app::writer::disconnected())) {
+                Ok(_) => {}
+                Err(error) => {
                     self.dirty = true;
                     self.show_failure(&error, cx);
                     ok = false;
                 }
-                Err(_) => {}
             }
         }
         if ok && self.save_failed {
@@ -757,23 +776,11 @@ impl Root {
         ok
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
-        if sample_mode() {
-            return;
-        }
-        if self.writer.is_none() || session::is_untitled(&self.package, &self.support) {
-            self.save_as(cx);
-        } else {
-            self.dirty = true;
-            self.flush(cx);
-        }
-    }
-
-    fn save_as(&mut self, cx: &mut Context<Self>) {
+    fn prompt_move(&mut self, cx: &mut Context<Self>) {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         let documents = home.join("Documents");
         let folder = if documents.is_dir() { documents } else { home };
-        let suggested = format!("{}.plop", t("document.untitled"));
+        let suggested = format!("{}.plop", self.title());
         let answer = cx.prompt_for_new_path(&folder, Some(&suggested));
         cx.spawn(async move |this, cx| {
             let chosen = match answer.await {
@@ -947,6 +954,8 @@ impl Root {
         if let Some(old) = self.writer.take() {
             old.close();
         }
+        self.burst = None;
+        self.history = None;
         self.writer = Some(Writer::start(store));
         self.set_package(path, cx);
         self.dirty = false;
@@ -997,8 +1006,18 @@ impl Render for Root {
             .font(plop_app::fonts::default_font())
             .text_color(theme.text)
             .on_action(cx.listener(|this, _: &Sources, _, cx| this.open_sources(cx)))
-            .on_action(cx.listener(|this, _: &Save, _, cx| this.save(cx)))
-            .on_action(cx.listener(|this, _: &Open, _, cx| this.open(cx)))
+            .relative()
+            .on_action(cx.listener(|this, _: &MoveTo, _, cx| {
+                if !sample_mode() && !this.moving { this.prompt_move(cx); }
+            }))
+            .on_action(cx.listener(|this, _: &Checkpoint, window, cx| this.checkpoint(window, cx)))
+            .on_action(cx.listener(|this, _: &DocumentHistory, window, cx| this.show_history(window, cx)))
+            .on_action(cx.listener(|this, _: &Undo, window, cx| this.navigate(Store::undo, window, cx)))
+            .on_action(cx.listener(|this, _: &Redo, window, cx| this.navigate(Store::redo, window, cx)))
+            .on_action(cx.listener(|this, _: &Open, window, cx| {
+                if this.history.is_some() { this.close_history(window, cx); }
+                this.open(cx);
+            }))
             .on_action(cx.listener(|this, _: &ExportMarkdown, _, cx| this.export(Kind::Markdown, cx)))
             .on_action(cx.listener(|this, _: &ExportPdf, _, cx| this.export(Kind::Pdf, cx)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_sources(paths.paths().to_vec(), cx)))
@@ -1013,15 +1032,17 @@ impl Render for Root {
                     .flex_1()
                     .min_h_0()
                     .px(px(72.))
+                    .when(self.history.is_some(), |doc| doc.pr(px(history_popup::PANEL_WIDTH + 24.)))
                     .child(self.editor.clone()),
             )
             .children(self.status_line().map(|text| {
                 div().h(px(28.)).px(px(72.)).flex().items_center().text_size(px(12.)).text_color(theme.muted).child(text)
             }))
+            .children(self.history_popup(theme, cx))
     }
 }
 
-const AUTOSAVE_DELAY: Duration = Duration::from_secs(1);
+const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 pub const TITLE_BAR_HEIGHT: f32 = 38.0;
 
@@ -1032,7 +1053,9 @@ fn action_for(command: Command) -> Box<dyn Action> {
         Command::Close => Box::new(Close),
         Command::Minimize => Box::new(Minimize),
         Command::Zoom => Box::new(Zoom),
-        Command::Save => Box::new(Save),
+        Command::Checkpoint => Box::new(Checkpoint),
+        Command::MoveTo => Box::new(MoveTo),
+        Command::DocumentHistory => Box::new(DocumentHistory),
         Command::Open => Box::new(Open),
         Command::ExportMarkdown => Box::new(ExportMarkdown),
         Command::ExportPdf => Box::new(ExportPdf),
