@@ -83,14 +83,27 @@ pub struct Anchor {
 
 impl Anchors {
     fn viewport(rows: &Arc<[Anchor]>, scroll: f32, height: f32, top: f32) -> Self {
-        let first = rows.partition_point(|p| p.bottom <= scroll);
-        let end = rows.partition_point(|p| p.top < scroll + height);
-        Self { visible: first..end.max(first), origin: top - scroll, rows: rows.clone() }
+        Self { visible: rows_between(rows, scroll, scroll + height), origin: top - scroll, rows: rows.clone() }
     }
 
     pub fn body_rows(&self, range: Range<usize>) -> impl Iterator<Item = usize> + '_ {
         range.filter(|&i| !self.rows[i].heading && !self.rows[i].empty)
     }
+}
+
+/// The rows with any part between `top` and `bottom`, measured from the top of
+/// the unscrolled document.
+fn rows_between(rows: &[Anchor], top: f32, bottom: f32) -> Range<usize> {
+    let first = rows.partition_point(|p| p.bottom <= top);
+    let end = rows.partition_point(|p| p.top < bottom);
+    first..end.max(first)
+}
+
+/// The rows to draw. The document view starts `above` pixels below the top of
+/// the window and nothing clips it there, so text stays on screen under the
+/// title bar until it has left the window.
+fn drawn_rows(rows: &[Anchor], scroll: f32, height: f32, above: f32) -> Range<usize> {
+    rows_between(rows, scroll - above, scroll + height)
 }
 
 /// What a right-click at `at` should select: the current selection when the
@@ -132,7 +145,7 @@ struct Layout {
     content_height: Pixels,
     paras: Vec<ParaLayout>,
     rows: Arc<[Anchor]>,
-    visible: Range<usize>,
+    drawn: Range<usize>,
     bounds: Bounds<Pixels>,
 }
 
@@ -976,7 +989,7 @@ impl Element for EditorElement {
                 paras.push(ParaLayout { vis: p.vis, top, height, line_height, line });
                 top += height + px(PARAGRAPH_GAP);
             }
-            Layout { doc, key, paras, bounds, content_height: top, rows: rows.into(), visible: 0..0 }
+            Layout { doc, key, paras, bounds, content_height: top, rows: rows.into(), drawn: 0..0 }
         });
 
         // Store the layout, then work out scrolling and what to draw.
@@ -985,6 +998,7 @@ impl Element for EditorElement {
             (e.sel.clone(), e.cursor())
         };
         let focused = self.editor.read(cx).focus.is_focused(window);
+        let above = bounds.top() - window.content_mask().bounds.top();
         let scroll_y;
         {
             let editor = self.editor.clone();
@@ -1009,7 +1023,7 @@ impl Element for EditorElement {
                 e.scroll_y = e.scroll_y.clamp(px(0.), max);
                 let layout = e.layout.as_mut().unwrap();
                 let anchors = Anchors::viewport(&layout.rows, e.scroll_y.into(), bounds.size.height.into(), bounds.top().into());
-                layout.visible = anchors.visible.clone();
+                layout.drawn = drawn_rows(&layout.rows, e.scroll_y.into(), bounds.size.height.into(), above.into());
                 if !Arc::ptr_eq(&e.last_anchors.rows, &layout.rows)
                     || e.last_anchors.visible != anchors.visible || e.last_anchors.origin != anchors.origin
                 {
@@ -1025,7 +1039,7 @@ impl Element for EditorElement {
         let layout = editor.layout.as_ref().unwrap();
         let mut selection = Vec::new();
         let mut cursor = None;
-        for p in &layout.paras[layout.visible.clone()] {
+        for p in &layout.paras[layout.drawn.clone()] {
             let y0 = bounds.top() + p.top - scroll_y;
             let lo = sel.start.max(p.vis.start);
             let hi = sel.end.min(p.vis.end);
@@ -1090,7 +1104,7 @@ impl Element for EditorElement {
         // Take the layout out while drawing so the editor is not borrowed.
         let (scroll_y, layout) = self.editor.update(cx, |e, _| (e.scroll_y, e.layout.take()));
         if let Some(layout) = &layout {
-            for p in &layout.paras[layout.visible.clone()] {
+            for p in &layout.paras[layout.drawn.clone()] {
                 let origin = point(bounds.left(), bounds.top() + p.top - scroll_y);
                 if let Some(line) = &p.line {
                     line.paint(origin, p.line_height, gpui::TextAlign::Left, Some(bounds), window, cx).ok();
@@ -1156,7 +1170,21 @@ fn scrolled(scroll_y: Pixels, delta_y: Pixels) -> Pixels {
 
 #[cfg(test)]
 mod tests {
-    use super::{click_target, px, scrolled, Anchor, Anchors, Arc};
+    use super::{click_target, drawn_rows, px, scrolled, Anchor, Anchors, Arc};
+
+    #[test]
+    fn a_paragraph_is_drawn_until_it_has_left_the_window() {
+        let rows: Vec<Anchor> = (0..4).map(|i| Anchor {
+            top: i as f32 * 100., bottom: i as f32 * 100. + 80., heading: false, empty: false,
+        }).collect();
+        // The first paragraph is above the view but still under the title bar.
+        assert_eq!(drawn_rows(&rows, 90., 200., 38.), 0..3);
+        // Its bottom has now passed the top of the window.
+        assert_eq!(drawn_rows(&rows, 118., 200., 38.), 1..4);
+        // A paragraph is drawn as soon as its top enters at the bottom.
+        assert_eq!(drawn_rows(&rows, 0., 100., 38.), 0..1);
+        assert_eq!(drawn_rows(&rows, 1., 100., 38.), 0..2);
+    }
 
     #[test]
     fn a_scroll_step_moves_the_document_and_stops_at_the_top() {
