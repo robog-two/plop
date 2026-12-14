@@ -146,7 +146,11 @@ impl CommentLayout {
         if self.content_h <= avail {
             return Fit { height: self.height, body_h: self.content_h, offset: 0.0 };
         }
-        let body_h = ((avail / LINE).floor().max(1.0)) * LINE;
+        // Whole lines when at least one fits. Otherwise what is left, never
+        // more than max_h; only when there is no room even for the padding and
+        // the buttons does the bubble take its minimal height, one line.
+        let whole = (avail / LINE).floor() * LINE;
+        let body_h = if whole >= LINE { whole } else if avail >= 0.0 { avail } else { LINE };
         let mut offset = 0.0;
         if let Some(d) = &self.draft {
             let top = self.content_h - d.lines.len() as f32 * LINE;
@@ -350,6 +354,13 @@ mod tests {
         let tiny = l.fit(10.0);
         assert_eq!(tiny.body_h, LINE);
         assert_eq!(tiny.height, 2.0 * PAD + LINE + GAP + CONTROL_H);
+        // A maximum with room for the padding and buttons but less than a line is kept.
+        let chrome = 2.0 * PAD + GAP + CONTROL_H;
+        for room in [0.0, 5.0, LINE - 1.0] {
+            let f = l.fit(chrome + room);
+            assert!(f.height <= chrome + room + 0.001, "{room}: {f:?}");
+            assert_eq!(f.body_h, room);
+        }
     }
 
     #[test]

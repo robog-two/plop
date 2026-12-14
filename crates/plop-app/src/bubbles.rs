@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, img, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, DispatchPhase, Entity, FontWeight,
-    ObjectFit, RenderImage, Role, ScrollEvent, StyledImage, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    ObjectFit, RenderImage, Role, ScrollEvent, ScrollHandle, StyledImage, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 use plop_app::decor;
 use plop_app::motion::{Motion, Shift, State, Vec2};
@@ -103,6 +103,8 @@ fn sample_mode() -> bool {
 const METRICS: Metrics = Metrics { size: 40.0, gap: 8.0, inset: 8.0, spacing: 8.0 };
 /// The size of the square the passage is first drawn flat on, in points.
 const DROPLET_CANVAS: f32 = 96.0;
+/// The height of the fade at the bottom of a comment's text that has more to show.
+const FADE_H: f32 = 10.0;
 
 /// Transparent room around what is seen, so shadows are not cut off. It is
 /// worked out from the shadow constants. The window is this much larger than
@@ -317,7 +319,7 @@ impl BubbleHub {
                     window_background: WindowBackgroundAppearance::Transparent,
                     ..Default::default()
                 },
-                move |_, cx| cx.new(|_| BubbleView { hub: view_hub, index, revision: 0, key: None, pictures: None, pictures_task: None }),
+                move |_, cx| cx.new(|_| BubbleView { hub: view_hub, index, revision: 0, key: None, pictures: None, pictures_task: None, comment_scroll: ScrollHandle::new(), comment_seen: std::cell::Cell::new((u64::MAX, 0)) }),
             );
             let hub = hub.clone();
             cx.spawn(async move |cx| {
@@ -963,6 +965,10 @@ pub struct BubbleView {
     key: Option<GlassKey>,
     pictures: Option<bubble_cache::Pictures>,
     pictures_task: Option<gpui::Task<()>>,
+    /// The scroll position of the text of an open comment, and the comment and
+    /// number of replies it was last drawn for.
+    comment_scroll: ScrollHandle,
+    comment_seen: std::cell::Cell<(u64, usize)>,
 }
 
 impl Render for BubbleView {
@@ -1322,27 +1328,58 @@ impl BubbleView {
                     resolve_hub.update(cx, |h, cx| h.resolve(index, cx));
                 }))
         });
-        // The text sits in an area of its own that clips it, moved up when it is
-        // longer than the area. The buttons are below that area, inside the bubble.
+        // The text sits in an area of its own that scrolls when it is longer than
+        // the area. The buttons are below that area, inside the bubble. A short
+        // fade at the bottom shows that there is more.
+        let overflows = layout.content_h > fit.body_h + 0.5;
+        let (text_scrolls, body_h) = (overflows && look.text > 0.0, fit.body_h);
+        let scroll = self.comment_scroll.clone();
+        let seen = self.comment_seen.get();
+        let replies = layout.replies.len();
+        if seen.0 != face.card.id {
+            scroll.set_offset(point(px(0.0), px(0.0)));
+        } else if replies > seen.1 {
+            scroll.scroll_to_bottom();
+        }
+        self.comment_seen.set((face.card.id, replies));
+        if layout.draft.is_some() && overflows {
+            // The line being typed stays in view.
+            let furthest = layout.content_h + FADE_H - fit.body_h;
+            scroll.set_offset(point(px(0.0), px(-(fit.offset + FADE_H).min(furthest))));
+        }
         let scrolled = div()
-            .absolute()
-            .left_0()
-            .top(px(-fit.offset))
             .w(px(bubble_shape::text_width()))
             .flex()
             .flex_col()
             .gap(px(bubble_shape::GAP))
             .children(body)
             .children(layout.replies.iter().map(|reply| div().children(reply.iter().map(line))))
-            .children(field);
+            .children(field)
+            // Room under the last line, so the fade never covers it.
+            .when(overflows, |s| s.child(div().h(px(FADE_H)).flex_none()));
         let area = div()
+            .id(("comment-text", index))
             .absolute()
             .left(px(bubble_shape::PAD))
             .top(px(bubble_shape::PAD))
             .w(px(bubble_shape::text_width()))
             .h(px(fit.body_h))
-            .overflow_hidden()
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
             .child(scrolled);
+        let fade = overflows.then(|| {
+            div()
+                .absolute()
+                .left(px(bubble_shape::PAD))
+                .top(px(bubble_shape::PAD + fit.body_h - FADE_H))
+                .w(px(bubble_shape::text_width()))
+                .h(px(FADE_H))
+                .bg(gpui::linear_gradient(
+                    180.0,
+                    gpui::linear_color_stop(theme.comment.opacity(0.0), 0.0),
+                    gpui::linear_color_stop(theme.comment, 1.0),
+                ))
+        });
         let controls = controls.map(|c| {
             div()
                 .absolute()
@@ -1351,7 +1388,7 @@ impl BubbleView {
                 .w(px(bubble_shape::text_width()))
                 .child(c)
         });
-        let text = div().absolute().size_full().opacity(look.text).child(area).children(controls);
+        let text = div().absolute().size_full().opacity(look.text).child(area).children(fade).children(controls);
         // Glossy glass in yellow: a soft gradient, a bright band along the top
         // and a light rim. With Reduce Transparency it is one solid color.
         let solid = platform::reduce_transparency();
@@ -1414,7 +1451,15 @@ impl BubbleView {
                     |_, _, _| (),
                     move |_, _, window, _| {
                         window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
-                            if phase == DispatchPhase::Bubble {
+                            // Text with more to show keeps the scroll over its area.
+                            let (x, y): (f32, f32) = (event.position.x.into(), event.position.y.into());
+                            let (left, top) = (fx + bubble_shape::PAD, fy + bubble_shape::PAD);
+                            let over_text = text_scrolls
+                                && x >= left
+                                && x < left + bubble_shape::text_width()
+                                && y >= top
+                                && y < top + body_h;
+                            if phase == DispatchPhase::Bubble && !over_text {
                                 scroll_hub.update(cx, |h, cx| h.scroll_document(event, cx));
                             }
                         });
