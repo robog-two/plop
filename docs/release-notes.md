@@ -1,3 +1,7 @@
+## 0.3.4
+
+The Beginning and End bars now have no label and run edge to edge at the very top and bottom of the window. Document History is now in the View menu as well as the Edit menu.
+
 ## 0.3.3
 
 Documents now show a purple Beginning bar at the top and an End bar at the bottom. In a short document they sit at the top and bottom of the window.
