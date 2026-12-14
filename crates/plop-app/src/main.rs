@@ -831,7 +831,7 @@ impl Root {
     /// The Resolve button of a comment bubble. The comment stays in the set.
     fn resolve_comment(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.end_draft(true, window, cx);
-        if self.comments.resolve(id) {
+        if self.comments.resolve(id, unix_seconds()) {
             self.comments_dirty = true;
             self.save_comments(cx);
         }

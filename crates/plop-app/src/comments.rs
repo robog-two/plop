@@ -33,6 +33,9 @@ pub struct Comment {
     pub body: String,
     pub replies: Vec<Reply>,
     pub resolved: bool,
+    /// Unix seconds. When it was resolved, if known: comments resolved
+    /// before this was stored have none.
+    pub resolved_at: Option<i64>,
     /// Unix seconds.
     pub created: i64,
 }
@@ -58,6 +61,7 @@ impl CommentSet {
             body: body.to_string(),
             replies: Vec::new(),
             resolved: false,
+            resolved_at: None,
             created: now,
         });
         id
@@ -94,18 +98,24 @@ impl CommentSet {
         }
     }
 
-    pub fn resolve(&mut self, id: u64) -> bool {
-        self.set_resolved(id, true)
-    }
-
-    pub fn reopen(&mut self, id: u64) -> bool {
-        self.set_resolved(id, false)
-    }
-
-    fn set_resolved(&mut self, id: u64, resolved: bool) -> bool {
+    /// Marks a comment resolved as of `now`. Returns false when there is no such comment.
+    pub fn resolve(&mut self, id: u64, now: i64) -> bool {
         match self.get_mut(id) {
             Some(c) => {
-                c.resolved = resolved;
+                c.resolved = true;
+                c.resolved_at = Some(now);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Returns a comment to the open ones. Returns false when there is no such comment.
+    pub fn reopen(&mut self, id: u64) -> bool {
+        match self.get_mut(id) {
+            Some(c) => {
+                c.resolved = false;
+                c.resolved_at = None;
                 true
             }
             None => false,
@@ -134,6 +144,14 @@ impl CommentSet {
     /// Resolved comments, in the order they were added.
     pub fn resolved(&self) -> Vec<&Comment> {
         self.comments.iter().filter(|c| c.resolved).collect()
+    }
+
+    /// Resolved comments, the most recently resolved first. Ones with no
+    /// stored time come last, the later added first.
+    pub fn resolved_newest_first(&self) -> Vec<&Comment> {
+        let mut list = self.resolved();
+        list.sort_by_key(|c| std::cmp::Reverse((c.resolved_at, c.id)));
+        list
     }
 
     /// Keeps anchors on their text after an edit that replaced `removed_len`
@@ -216,6 +234,7 @@ fn unescape(text: &str) -> String {
 
 /// One line per comment or reply; replies follow their comment:
 ///   c <id> <start> <end> <resolved 0|1> <created> <body>
+///   t <resolved at>      (optional, right after the comment it belongs to)
 ///   r <created> <body>
 pub fn serialize(set: &CommentSet) -> String {
     let mut out = format!("{HEADER}\nnext {}\n", set.next_id.max(1));
@@ -229,6 +248,9 @@ pub fn serialize(set: &CommentSet) -> String {
             c.created,
             escape(&c.body)
         ));
+        if let Some(at) = c.resolved_at.filter(|_| c.resolved) {
+            out.push_str(&format!("t {at}\n"));
+        }
         for r in &c.replies {
             out.push_str(&format!("r {} {}\n", r.created, escape(&r.body)));
         }
@@ -266,8 +288,15 @@ pub fn parse(text: &str) -> Option<CommentSet> {
                     body,
                     replies: Vec::new(),
                     resolved,
+                    resolved_at: None,
                     created,
                 });
+            }
+        } else if let Some(rest) = line.strip_prefix("t ") {
+            if let (Ok(at), Some(last)) = (rest.trim().parse::<i64>(), set.comments.last_mut()) {
+                if last.resolved {
+                    last.resolved_at = Some(at);
+                }
             }
         } else if let Some(rest) = line.strip_prefix("r ") {
             let mut parts = rest.splitn(2, ' ');
@@ -303,6 +332,18 @@ pub fn save(package: &Path, set: &CommentSet) -> io::Result<()> {
         f.sync_all()?;
     }
     fs::rename(temp, target)
+}
+
+/// A short quote of the text a comment is about: whitespace runs become one
+/// space and the result is cut to `max` characters, with an ellipsis only
+/// when something was cut. Empty when the text has no visible characters.
+pub fn quote(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let cut: String = flat.chars().take(max.saturating_sub(1)).collect();
+    format!("{}\u{2026}", cut.trim_end())
 }
 
 /// The paragraph (line) of `text` that holds byte `offset`.
@@ -367,12 +408,77 @@ mod tests {
         let mut s = CommentSet::new();
         let a = s.add(0..3, "q", 1);
         let b = s.add(5..8, "r", 2);
-        assert!(s.resolve(a));
+        assert!(s.resolve(a, 5));
         assert_eq!(s.active().iter().map(|c| c.id).collect::<Vec<_>>(), vec![b]);
         assert_eq!(s.resolved().iter().map(|c| c.id).collect::<Vec<_>>(), vec![a]);
         assert!(s.reopen(a));
         assert_eq!(s.active().len(), 2);
         assert!(s.resolved().is_empty());
+    }
+
+    #[test]
+    fn resolving_stores_when_and_reopening_clears_it() {
+        let mut s = CommentSet::new();
+        let a = s.add(0..3, "q", 1);
+        assert_eq!(s.get(a).unwrap().resolved_at, None);
+        assert!(s.resolve(a, 40));
+        assert_eq!(s.get(a).unwrap().resolved_at, Some(40));
+        assert!(!s.resolve(9, 41));
+        assert!(s.reopen(a));
+        assert_eq!(s.get(a).unwrap().resolved_at, None);
+        assert!(!s.reopen(9));
+    }
+
+    #[test]
+    fn resolved_comments_come_newest_first_with_untimed_ones_last() {
+        let mut s = CommentSet::new();
+        let a = s.add(0..1, "a", 1);
+        let b = s.add(0..1, "b", 2);
+        let c = s.add(0..1, "c", 3);
+        let d = s.add(0..1, "d", 4);
+        s.resolve(b, 50);
+        s.resolve(a, 90);
+        s.resolve(c, 70);
+        // Resolved in an older version, with no time stored.
+        s.comments[3].resolved = true;
+        let ids: Vec<_> = s.resolved_newest_first().iter().map(|x| x.id).collect();
+        assert_eq!(ids, vec![a, c, b, d]);
+    }
+
+    #[test]
+    fn the_resolved_time_survives_saving_and_old_files_still_load() {
+        let mut s = CommentSet::new();
+        let a = s.add(0..3, "q", 1);
+        s.reply(a, "r", 2);
+        s.resolve(a, 77);
+        let text = serialize(&s);
+        assert!(text.contains("\nt 77\n"));
+        assert_eq!(parse(&text).unwrap(), s);
+        // A file written before the time was stored: resolved, no time.
+        let old = format!("{HEADER}\nnext 3\nc 1 0 3 1 5 old\nr 6 reply\nc 2 0 1 0 5 open\n");
+        let back = parse(&old).unwrap();
+        assert!(back.get(1).unwrap().resolved);
+        assert_eq!(back.get(1).unwrap().resolved_at, None);
+        assert_eq!(back.get(1).unwrap().replies.len(), 1);
+        // A time line on an open comment, or with no comment, is ignored.
+        let odd = format!("{HEADER}\nt 9\nc 1 0 1 0 5 x\nt 9\n");
+        assert_eq!(parse(&odd).unwrap().get(1).unwrap().resolved_at, None);
+        // Reopening drops the time from the file too.
+        let mut s = back;
+        s.resolve(2, 9);
+        s.reopen(2);
+        assert!(!serialize(&s).contains("t 9"));
+    }
+
+    #[test]
+    fn a_quote_is_cut_with_an_ellipsis_only_when_needed() {
+        assert_eq!(quote("short words", 20), "short words");
+        assert_eq!(quote("exactly ten", 11), "exactly ten");
+        assert_eq!(quote("  two\n\nlines\there  ", 40), "two lines here");
+        assert_eq!(quote("one two three four", 10), "one two t\u{2026}");
+        assert_eq!(quote("abcdefghij", 5), "abcd\u{2026}");
+        assert_eq!(quote("  \n ", 5), "");
+        assert_eq!(quote("\u{e9}\u{e9}\u{e9}\u{e9}", 3), "\u{e9}\u{e9}\u{2026}");
     }
 
     fn one(range: Range<usize>) -> CommentSet {
@@ -474,7 +580,7 @@ mod tests {
         s.add(0..0, "", 101);
         s.reply(a, "reply\nwith lines", 102);
         s.reply(a, "", 103);
-        s.resolve(a);
+        s.resolve(a, 150);
         let text = serialize(&s);
         let back = parse(&text).unwrap();
         assert_eq!(back, s);
@@ -498,7 +604,7 @@ mod tests {
         let mut s = CommentSet::new();
         let a = s.add(1..4, "keep me", 7);
         save(&dir, &s).unwrap();
-        s.resolve(a);
+        s.resolve(a, 8);
         save(&dir, &s).unwrap();
         let back = load(&dir);
         assert_eq!(back, s);
