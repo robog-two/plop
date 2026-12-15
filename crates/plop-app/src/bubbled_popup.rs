@@ -87,7 +87,7 @@ impl BubbledPopup {
             .w_full()
             .px(px(10.))
             .border_l(px(3.))
-            .border_color(theme.idea)
+            .border_color(theme.idea_edge)
             .pl(px(10.))
             .flex()
             .flex_col()
