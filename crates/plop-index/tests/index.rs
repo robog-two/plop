@@ -208,3 +208,43 @@ fn a_text_file_over_the_size_limit_is_refused() {
     drop(indexer);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Stands in for the earlier model: same math, another id.
+struct OldModel(FakeEmbedder);
+
+impl Embedder for OldModel {
+    fn model_id(&self) -> &str {
+        "granite-embedding-small-english-r2-q8-cls-v1"
+    }
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Vector>, EmbedError> {
+        // Vectors that would be wrong for the new model, so using them would show.
+        Ok(self.0.embed(texts)?.into_iter().map(|v| v.into_iter().rev().collect()).collect())
+    }
+}
+
+#[test]
+fn vectors_of_another_model_id_are_not_used_and_everything_is_embedded_again() {
+    let dir = temp("newmodel");
+    let file = write(&dir, "in/coffee.txt", COFFEE);
+    let old = Arc::new(OldModel(FakeEmbedder::new()));
+    {
+        let (ix, _rx) = start(&dir, old.clone());
+        ix.add_file(&file);
+        ix.wait_idle();
+    }
+    let conn = db::open(&db_path(&dir)).unwrap();
+    let new = Arc::new(FakeEmbedder::new());
+    assert_eq!(db::pending_count(&conn, old.model_id()).unwrap(), 0);
+    let waiting = db::pending_count(&conn, new.model_id()).unwrap();
+    assert!(waiting >= 2, "{waiting}");
+    drop(conn);
+    // The old vectors answer nothing for the new model.
+    let s = Searcher::open(&db_path(&dir), Arc::new(FakeEmbedder::new())).unwrap().with_min_score(0.3);
+    let coffee = [Query::new("does coffee caffeine improve alertness")];
+    assert!(s.search(&coffee, 5).unwrap().is_empty());
+    let (ix, _rx) = start(&dir, new.clone());
+    ix.wait_idle();
+    assert_eq!(new.texts_embedded(), waiting);
+    assert!(!s.search(&coffee, 5).unwrap().is_empty());
+    assert_eq!(db::pending_count(&db::open(&db_path(&dir)).unwrap(), new.model_id()).unwrap(), 0);
+}
