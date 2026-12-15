@@ -61,8 +61,60 @@ pub const DARK: Palette = Palette {
     text: [0.91, 0.91, 0.91],
 };
 
+/// Yellow glass for a comment.
+pub const YELLOW_LIGHT: Palette = Palette {
+    body: [1.0, 0.93, 0.58],
+    edge: [0.88, 0.66, 0.0],
+    glow: [1.0, 0.95, 0.66],
+    ..LIGHT
+};
+
+pub const YELLOW_DARK: Palette = Palette {
+    body: [0.26, 0.20, 0.02],
+    edge: [0.66, 0.52, 0.06],
+    glow: [0.85, 0.70, 0.22],
+    text: [1.0, 0.96, 0.80],
+    ..DARK
+};
+
+/// Violet glass for an extracted bubble.
+pub const VIOLET_LIGHT: Palette = Palette {
+    body: [0.89, 0.77, 1.0],
+    edge: [0.66, 0.42, 0.88],
+    glow: [0.95, 0.88, 1.0],
+    ..LIGHT
+};
+
+pub const VIOLET_DARK: Palette = Palette {
+    body: [0.22, 0.11, 0.38],
+    edge: [0.50, 0.30, 0.80],
+    glow: [0.71, 0.55, 0.94],
+    text: [0.95, 0.91, 1.0],
+    ..DARK
+};
+
+/// The color of the glass: blue for related text, yellow for a comment and
+/// violet for an extracted bubble.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tint {
+    Blue,
+    Yellow,
+    Violet,
+}
+
 pub fn palette(dark: bool, reduce_transparency: bool) -> Palette {
-    let mut p = if dark { DARK } else { LIGHT };
+    tinted(Tint::Blue, dark, reduce_transparency)
+}
+
+pub fn tinted(tint: Tint, dark: bool, reduce_transparency: bool) -> Palette {
+    let mut p = match (tint, dark) {
+        (Tint::Blue, false) => LIGHT,
+        (Tint::Blue, true) => DARK,
+        (Tint::Yellow, false) => YELLOW_LIGHT,
+        (Tint::Yellow, true) => YELLOW_DARK,
+        (Tint::Violet, false) => VIOLET_LIGHT,
+        (Tint::Violet, true) => VIOLET_DARK,
+    };
     if reduce_transparency {
         p.body_alpha = 1.0;
         p.edge_alpha = 1.0;
@@ -206,7 +258,14 @@ mod tests {
     fn text_keeps_its_contrast_in_light_and_dark_over_any_backdrop() {
         // Where the text sits: inside the circle, from the middle to the upper
         // part where the highlight is strongest.
-        for (p, name) in [(LIGHT, "light"), (DARK, "dark")] {
+        for (p, name) in [
+            (LIGHT, "light"),
+            (DARK, "dark"),
+            (YELLOW_LIGHT, "yellow light"),
+            (YELLOW_DARK, "yellow dark"),
+            (VIOLET_LIGHT, "violet light"),
+            (VIOLET_DARK, "violet dark"),
+        ] {
             for backdrop in [[0.0; 3], [1.0; 3], [0.5; 3]] {
                 for (x, y) in [(0.0, 0.0), (0.0, -0.5), (0.3, -0.4), (-0.4, 0.3), (0.0, 0.5), (0.5, 0.0)] {
                     let ratio = contrast(p.text, glass_over(x, y, &p, backdrop));
@@ -214,6 +273,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_tint_is_solid_with_reduced_transparency_and_see_through_otherwise() {
+        for tint in [Tint::Blue, Tint::Yellow, Tint::Violet] {
+            for dark in [false, true] {
+                assert_eq!(body(0.0, -0.1, AA, &tinted(tint, dark, true))[3], 1.0);
+                assert!(body(0.0, -0.1, AA, &tinted(tint, dark, false))[3] < 1.0);
+            }
+        }
+        assert_eq!(tinted(Tint::Blue, false, false), LIGHT);
+        assert_ne!(tinted(Tint::Yellow, false, false).body, LIGHT.body);
     }
 
     #[test]
