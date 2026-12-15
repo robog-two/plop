@@ -12,6 +12,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use image::{Frame, RgbaImage};
+
 use gpui::{
     div, img, point, prelude::*, px, size, App, Bounds, Context, CursorStyle, DragMoveEvent, Entity, Hsla,
     MouseButton, ObjectFit, Render, RenderImage, Role, Subscription, Window, WindowBackgroundAppearance,
@@ -22,15 +24,30 @@ use objc2::{class, msg_send};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use plop_app::bubble_layout::Rect;
 use plop_app::decor::{self, Point};
+use plop_app::decor_raster;
 use plop_app::strings::t;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 type NsWindow = *mut AnyObject;
 
 const SVG: &[u8] = include_bytes!("../assets/windowdecor.svg");
-/// The artwork is drawn from the SVG at this multiple of its natural size, so
-/// it stays sharp on Retina displays.
+/// The artwork is drawn from the SVG at this many times the display's pixels,
+/// then averaged down in decor_raster.rs, which is what smooths its edges.
 const RENDER_SCALE: f32 = 4.0;
+
+/// The handle's picture for a display with this many pixels to the point: the
+/// artwork with its soft outline, exactly as many pixels as the handle's window
+/// has, so nothing is resampled when it is drawn.
+fn build_image(cx: &App, scale: f32) -> Option<Arc<RenderImage>> {
+    let art = cx.svg_renderer().render_single_frame(SVG, scale * RENDER_SCALE).ok()?;
+    let size = art.size(0);
+    let (art_w, art_h) = (size.width.0 as usize, size.height.0 as usize);
+    let factor = decor_raster::supersample_factor(art_w, decor::art_size().0, scale);
+    let (w, h) = decor::handle_size();
+    let (px_w, px_h, bytes) = decor_raster::compose(art.as_bytes(0)?, art_w, art_h, factor, w, h, scale);
+    let image = RgbaImage::from_raw(px_w as u32, px_h as u32, bytes)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
+}
 
 const NS_WINDOW_ABOVE: isize = 1;
 const NS_NORMAL_WINDOW_LEVEL: isize = 0;
@@ -176,6 +193,8 @@ struct ResizeDrag;
 
 struct Handle {
     image: Arc<RenderImage>,
+    /// The display scale `image` was made for.
+    scale: f32,
     parent: usize,
     handle: Rc<Cell<usize>>,
     drag: Option<Drag>,
@@ -203,9 +222,15 @@ impl Handle {
 }
 
 impl Render for Handle {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (art_w, art_h) = decor::art_size();
-        let (win_w, _) = decor::handle_size();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Moving to a display with another scale needs a picture made for it.
+        let scale = window.scale_factor();
+        if scale != self.scale {
+            if let Some(image) = build_image(cx, scale) {
+                self.image = image;
+                self.scale = scale;
+            }
+        }
         div()
             .id("resize_handle")
             .role(Role::Button)
@@ -219,8 +244,9 @@ impl Render for Handle {
             .on_drag(ResizeDrag, |_, _, _, cx| cx.new(|_| DragPreview))
             .on_drag_move(cx.listener(|this, _: &DragMoveEvent<ResizeDrag>, _, _| this.step()))
             .child(
-                // The artwork sits at the top right, so its pointed corner is the window's corner.
-                div().absolute().top_0().left(px(win_w - art_w)).w(px(art_w)).h(px(art_h)).child(
+                // The picture is the whole handle, artwork at the top right, so its
+                // pointed corner is the window's corner.
+                div().absolute().top_0().left_0().size_full().child(
                     img(self.image.clone()).object_fit(ObjectFit::Fill).size_full(),
                 ),
             )
@@ -251,12 +277,10 @@ pub fn check_handle() -> Option<(NsWindow, gpui::AnyWindowHandle)> {
 /// Adds the handle to a document window. Call once for each document window.
 pub fn attach<V: 'static + Render>(document: WindowHandle<V>, cx: &mut App) {
     let Some(parent) = document.update(cx, |_, window, _| ns_window(window)).ok().flatten() else { return };
-    let image = match cx.svg_renderer().render_single_frame(SVG, RENDER_SCALE) {
-        Ok(image) => image,
-        Err(error) => {
-            eprintln!("window decor artwork failed to load: {error}");
-            return;
-        }
+    let scale = document.update(cx, |_, window, _| window.scale_factor()).unwrap_or(2.0);
+    let Some(image) = build_image(cx, scale) else {
+        eprintln!("window decor artwork failed to load");
+        return;
     };
     let parent_ptr = parent as usize;
     let handle_cell = Rc::new(Cell::new(0usize));
@@ -279,7 +303,7 @@ pub fn attach<V: 'static + Render>(document: WindowHandle<V>, cx: &mut App) {
         {
             let handle_cell = handle_cell.clone();
             move |_, cx| {
-                cx.new(|_| Handle { image, parent: parent_ptr, handle: handle_cell, drag: None, _follower: None })
+                cx.new(|_| Handle { image, scale, parent: parent_ptr, handle: handle_cell, drag: None, _follower: None })
             }
         },
     );

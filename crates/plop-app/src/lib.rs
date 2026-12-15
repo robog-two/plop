@@ -13,6 +13,7 @@ pub mod highlight;
 pub mod hit;
 pub mod lens;
 pub mod decor;
+pub mod decor_raster;
 pub mod export;
 pub mod links;
 pub mod lists;
