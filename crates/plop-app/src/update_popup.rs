@@ -52,7 +52,7 @@ impl Root {
     /// Escape closes the notice from anywhere in the window, unless a panel
     /// or the comment field has its own use for the key.
     pub(crate) fn update_escape(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut gpui::Context<Self>) {
-        if event.keystroke.key == "escape" && self.update_notice.is_some() && self.history.is_none() && self.resolved.is_none() {
+        if event.keystroke.key == "escape" && self.update_notice.is_some() && self.history.is_none() && self.resolved.is_none() && self.bubbled_popup.is_none() {
             self.dismiss_update(window, cx);
             cx.stop_propagation();
         }
