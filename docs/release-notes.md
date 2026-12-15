@@ -1,19 +1,13 @@
-## 0.3.7
+## What's new in 0.4.0
 
-The Format menu now has Bulleted List and Numbered List, with the markers hanging in the margin, and Return and Backspace carry on or end a list the way you would expect. Lists have one level for now, they stay open in the right-click menu like Bold and Italic, and they come through in Markdown and PDF exports.
+Comments look different. They are now translucent yellow glass with a cinched corner, and minimizing one shrinks it into a glass droplet, the same as the other bubbles.
 
-## 0.3.6
+Text you pull out with Edit > Extract to Bubble now sits in a violet glass bubble that you can copy or dismiss. View > Bubbled Text keeps every bubble you have extracted, including the ones you dismissed, and you can restore a dismissed one from there.
 
-Comments now have a glossy yellow look, keep their text inside the bubble and scroll when they get long, and Add Comment is in the right-click menu. The status message while sources are processed now floats in the bottom center on a soft glow instead of taking a whole strip, and Bold and Italic keep the right-click menu open so you can combine them.
+Plop now tells you when a newer version is out. It checks once when it opens, and the notice reads "There's a new version of Plop! Check it out."
 
-## 0.3.5
+Plop now runs on Intel Macs as well as Apple silicon, from one download.
 
-Comments are here. Select text and choose Edit > Add Comment to leave a yellow note beside it, then reply to it or resolve it, and find resolved ones again in View > Resolved Comments. The Beginning and End bars now match the height of the title bar and sit at an even distance from the text.
+Plop has a new built-in search model. Your documents will be indexed again once after you update, so related text may take a little while to show up at first.
 
-## 0.3.4
-
-The Beginning and End bars now have no label and run edge to edge at the very top and bottom of the window. Document History is now in the View menu as well as the Edit menu.
-
-## 0.3.3
-
-Documents now show a purple Beginning bar at the top and an End bar at the bottom. In a short document they sit at the top and bottom of the window.
+Smaller fixes: the status message and the update notice stay out of the way of the side panels, a comment bubble can no longer be hidden under the corner resize handle, and the side rules on Resolved Comments and Bubbled Text are easier to see.
