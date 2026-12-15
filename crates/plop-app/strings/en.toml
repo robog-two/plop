@@ -113,16 +113,16 @@ reopen = "Reopen"
 reopen_label = "Reopen this comment"
 
 [bubbled]
-bubble = "Extracted idea"
-copy_label = "Copy the text of this idea"
-dismiss_label = "Dismiss this idea"
+bubble = "Extracted bubble"
+copy_label = "Copy the text of this bubble"
+dismiss_label = "Dismiss this bubble"
 title = "Bubbled Text"
 empty = "No bubbled text"
 empty_hint = "Text you extract to a bubble is kept here, even after you dismiss it."
 extracted_on = "Extracted {when}"
 dismissed = "Dismissed"
 restore = "Restore"
-restore_label = "Show this idea as a bubble again"
+restore_label = "Show this bubble in the margin again"
 
 [save]
 failed = "Couldn't save {name}. {problem} Your text is still in the window"
