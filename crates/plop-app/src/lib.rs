@@ -33,4 +33,5 @@ pub mod styling;
 pub mod tags;
 pub mod transition;
 pub mod typing;
+pub mod update;
 pub mod writer;

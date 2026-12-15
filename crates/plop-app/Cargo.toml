@@ -28,6 +28,11 @@ plop-embed = { path = "../plop-embed" }
 plop-index = { path = "../plop-index" }
 unicode-segmentation = "1"
 image = { version = "0.25", default-features = false }
+# The launch check for a newer release (see update.rs). ureq is already built
+# for ort's model download, with the same native-tls feature, so this adds no
+# crate to Cargo.lock; macOS verifies certificates with the system.
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+serde_json = "1"
 
 [features]
 # Lets the app draw its own window to a PNG file (PLOP_SNAPSHOT=path), using
