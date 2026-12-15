@@ -42,7 +42,7 @@ esac
 security find-identity -v -p codesigning | grep -qF "$identity" ||
   fail "no code signing identity $identity. Set PLOP_SIGN_IDENTITY"
 model="$root/models/granite-embedding-small-english-r2"
-for file in model_quantized.onnx model_quantized.onnx_data tokenizer.json; do
+for file in model.safetensors config.json tokenizer.json; do
   [ -f "$model/$file" ] || fail "$model/$file is missing. Run scripts/fetch-model.sh"
 done
 

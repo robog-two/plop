@@ -69,7 +69,7 @@ cp crates/plop-app/assets/icon/PlopDocument.icns "$app/Contents/Resources/PlopDo
 # The embedding model, which the app looks for in Resources/models first. It is
 # fetched by scripts/fetch-model.sh into models/ and is not in git.
 model=models/granite-embedding-small-english-r2
-if [ -f "$model/model_quantized.onnx" ] && [ -f "$model/tokenizer.json" ]; then
+if [ -f "$model/model.safetensors" ] && [ -f "$model/config.json" ] && [ -f "$model/tokenizer.json" ]; then
   mkdir -p "$app/Contents/Resources/models"
   cp -Rc "$model" "$app/Contents/Resources/models/" 2>/dev/null || cp -R "$model" "$app/Contents/Resources/models/"
 else

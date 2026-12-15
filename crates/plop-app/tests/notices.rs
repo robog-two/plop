@@ -9,7 +9,7 @@ fn root() -> PathBuf {
 }
 
 #[test]
-fn the_notices_name_the_crates_the_runtime_and_the_model() {
+fn the_notices_name_the_crates_and_the_model() {
     let out = std::env::temp_dir().join(format!("plop-notices-{}.txt", std::process::id()));
     let status = Command::new("sh").arg(root().join("scripts/make-notices.sh")).arg(&out).status().unwrap();
     assert!(status.success());
@@ -19,12 +19,13 @@ fn the_notices_name_the_crates_the_runtime_and_the_model() {
         "\ngpui 0.3.0\n",
         "\nrusqlite ",
         "IBM Granite Embedding Small English r2",
-        "ONNX Runtime: ThirdPartyNotices.txt",
         "onig_sys: oniguruma/COPYING",
         "Apache License",
     ] {
         assert!(notices.contains(expected), "missing {expected}");
     }
+    // The ONNX Runtime backend is gone, and so are its notices.
+    assert!(!notices.contains("ONNX Runtime"));
     // Only used while building. (tempfile is shipped: native-tls uses it on macOS.)
     assert!(!notices.contains("\nproc-macro2 "));
 }

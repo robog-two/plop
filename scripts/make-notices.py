@@ -4,8 +4,7 @@
 
 Every license text comes from a crate's own source folder or from licenses/.
 The script stops rather than leave something out: on a license that does not
-allow distribution, on a crate it has no text for, or on an ONNX Runtime
-version other than the one the stored texts belong to.
+allow distribution or on a crate it has no text for.
 """
 
 import json
@@ -151,15 +150,6 @@ def crate_entry(package, texts):
     return "\n".join(lines), missing
 
 
-def onnx_version(sys_crate, host):
-    """The ONNX Runtime version that ort-sys downloads for this machine."""
-    for line in read(sys_crate, "build", "download", "dist.tsv").splitlines():
-        match = re.search(r"/ms@([0-9.]+)/", line)
-        if line.startswith(host) and match:
-            return match.group(1)
-    raise SystemExit("ort-sys lists no ONNX Runtime download for %s" % host)
-
-
 def section(title):
     return "\n%s\n%s\n%s\n" % ("=" * 72, title, "=" * 72)
 
@@ -174,13 +164,6 @@ def main(metadata_path, linked_path, host, output):
     linked = sorted((packages[key] for key in wanted), key=lambda p: (p["name"], p["version"]))
     linked = [p for p in linked if p["id"] not in own]
     by_name = {p["name"]: p for p in linked}
-
-    stored = read(ROOT, "licenses", "onnxruntime", "VERSION").strip()
-    built = onnx_version(os.path.dirname(by_name["ort-sys"]["manifest_path"]), host)
-    if built != stored:
-        raise SystemExit(
-            "The app links ONNX Runtime %s but licenses/onnxruntime holds the texts "
-            "of %s. Replace them with the files from that release." % (built, stored))
 
     revision = re.search(r"^rev=([0-9a-f]+)$", read(ROOT, "scripts", "fetch-model.sh"), re.M)
     if not revision:
@@ -205,17 +188,14 @@ def main(metadata_path, linked_path, host, output):
                "  By the Granite Embedding Team, IBM\n"
                "  License: Apache-2.0 (%s)\n"
                "  Source: https://huggingface.co/ibm-granite/granite-embedding-small-english-r2\n"
-               "  ONNX conversion and quantization by onnx-community, unchanged by Plop:\n"
-               "  https://huggingface.co/onnx-community/granite-embedding-small-english-r2-ONNX\n"
+               "  The original weights, unchanged by Plop, run with Candle.\n"
                "  Revision: %s\n" % (apache, revision.group(1)))
 
     out.append(section("Native libraries"))
-    out.append("ONNX Runtime %s, Copyright (c) Microsoft Corporation, MIT license.\n"
-               "  Its license and its own third-party notices are at the end of this file.\n\n"
-               "SQLite, built from the source in libsqlite3-sys, is in the public domain.\n\n"
+    out.append("SQLite, built from the source in libsqlite3-sys, is in the public domain.\n\n"
                "Oniguruma is built from the source in onig_sys, listed below with its license.\n\n"
                "The Rust standard library, Copyright (c) The Rust Project Contributors,\n"
-               "  MIT or Apache-2.0. Its notices are at the end of this file.\n" % stored)
+               "  MIT or Apache-2.0. Its notices are at the end of this file.\n")
 
     out.append(section("Rust crates"))
     out.append("\n\n".join(entries) + "\n")
@@ -227,8 +207,6 @@ def main(metadata_path, linked_path, host, output):
     for title, parts in [
         ("Rust standard library: COPYRIGHT", ("rust-std", "COPYRIGHT")),
         ("Rust standard library: MIT license", ("rust-std", "LICENSE-MIT")),
-        ("ONNX Runtime: LICENSE", ("onnxruntime", "LICENSE")),
-        ("ONNX Runtime: ThirdPartyNotices.txt", ("onnxruntime", "ThirdPartyNotices.txt")),
     ]:
         out.append(section(title))
         out.append(read(ROOT, "licenses", *parts))

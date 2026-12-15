@@ -1,6 +1,7 @@
 #!/bin/sh
 # Downloads the embedding model into models/granite-embedding-small-english-r2
-# (gitignored). Pinned to one Hugging Face revision and checked by SHA-256.
+# (gitignored): the original IBM weights, which Candle reads. Pinned to one
+# Hugging Face revision and checked by SHA-256.
 # This is the only network use besides Cargo dependencies. Nothing is installed.
 #
 #   scripts/fetch-model.sh [target folder]
@@ -8,8 +9,8 @@ set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 dest="${1:-$root/models/granite-embedding-small-english-r2}"
-rev=1dc7835ba0cb9c76a3618d0bf0c427c97671b3c8
-base="https://huggingface.co/onnx-community/granite-embedding-small-english-r2-ONNX/resolve/$rev"
+rev=2ab6fa8ea2d674564defd37171ae19079b864b33
+base="https://huggingface.co/ibm-granite/granite-embedding-small-english-r2/resolve/$rev"
 
 mkdir -p "$dest"
 # path-in-repo  sha256
@@ -29,7 +30,7 @@ while read -r file sum; do
   mv "$out.part" "$out"
   echo "fetched $out"
 done <<LIST
-onnx/model_quantized.onnx a3fad524afc3f060216a8ddbb1ac89c9b6498fba8995b5718bde879076a2e9ba
-onnx/model_quantized.onnx_data 1f4cf47e4adec7f7ae09db03d071ba8667e07f9a4203142c7efa8d37fe453597
-tokenizer.json feeb83348dcb033bc6b9d2e1f7906ca9eb2d122845000c9416d894d7c2927149
+model.safetensors dcbfaf2ee50d358763cbc0c08e5b045ecbf6aeb02dc0e86ffb910029bf9ebb5f
+config.json 154518e6452854eb11123ce433d165f2773437aa0f36935d2204249b2c327198
+tokenizer.json 6c8aaa9a542084f2457eab775d4eeb51f92a70c0fd9de28d5edb0ddec3c08d30
 LIST

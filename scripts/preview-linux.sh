@@ -15,9 +15,6 @@
 # Needs: a Vulkan driver (Debian/Ubuntu: mesa-vulkan-drivers, whose lavapipe is a
 # CPU rasterizer), libxkbcommon-x11-dev, libxkbcommon-dev, libfontconfig1-dev,
 # libwayland-dev, libxcb1-dev, libx11-xcb-dev, and fonts-inter for the font.
-# The ort crate downloads ONNX Runtime while building. Where that host is
-# blocked, link a copy instead: ORT_LIB_LOCATION=<dir with libonnxruntime.so>
-# ORT_PREFER_DYNAMIC_LINK=1, and put that dir on LD_LIBRARY_PATH.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=${1:-/tmp/plop-preview}

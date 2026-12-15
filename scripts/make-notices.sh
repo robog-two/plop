@@ -1,6 +1,6 @@
 #!/bin/sh
 # Writes the license notices for everything shipped in the app: the Rust crates
-# linked into it, ONNX Runtime and the embedding model.
+# linked into it and the embedding model.
 #
 #   scripts/make-notices.sh OUTPUT_FILE
 #
