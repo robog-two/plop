@@ -6,6 +6,7 @@ pub mod bubble_shape;
 pub mod bubbled;
 pub mod comment_input;
 pub mod comments;
+pub mod count;
 pub mod droplet;
 pub mod edges;
 pub mod flight;

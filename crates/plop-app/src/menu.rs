@@ -27,6 +27,9 @@ pub enum Command {
     Paste,
     SelectAll,
     RevealCodes,
+    CountCharacters,
+    CountPages,
+    CountWords,
     Bold,
     Italic,
     AddComment,
@@ -135,6 +138,9 @@ pub fn keeps_menu_open(command: Command) -> bool {
         | Command::Paste
         | Command::SelectAll
         | Command::RevealCodes
+        | Command::CountCharacters
+        | Command::CountPages
+        | Command::CountWords
         | Command::AddComment
         | Command::ReplyToComment
         | Command::ResolveComment
@@ -252,6 +258,15 @@ pub fn menus(state: State) -> Vec<Menu> {
             enabled: true,
             entries: vec![
                 item("menu.reveal_codes", Command::RevealCodes, Some("cmd-shift-r"), state),
+                Entry::Submenu(Menu {
+                    label: "view.count",
+                    enabled: state.document_open,
+                    entries: vec![
+                        item("count.characters", Command::CountCharacters, None, state),
+                        item("count.pages", Command::CountPages, None, state),
+                        item("count.words", Command::CountWords, None, state),
+                    ],
+                }),
                 Entry::Separator,
                 item("history.title", Command::DocumentHistory, None, state),
                 item("comments.resolved_title", Command::ResolvedComments, None, state),
@@ -464,7 +479,7 @@ mod tests {
         // Document History is deliberately in both the Edit and View menus.
         assert_eq!(commands.len(), unique.len() + 1);
         assert_eq!(commands.iter().filter(|c| **c == Command::DocumentHistory).count(), 2);
-        assert_eq!(commands.len(), 34);
+        assert_eq!(commands.len(), 37);
     }
 
     #[test]
@@ -484,7 +499,7 @@ mod tests {
         let m = menus(OPEN);
         let view: Vec<_> = items(&m[4]).iter().map(|i| (i.label, i.command, i.shortcut, i.enabled)).collect();
         assert_eq!(
-            view[1..],
+            view[4..],
             [
                 ("history.title", Command::DocumentHistory, None, true),
                 ("comments.resolved_title", Command::ResolvedComments, None, true),
@@ -524,6 +539,34 @@ mod tests {
                     ("file.export_pdf", Command::ExportPdf, on),
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn count_submenu_sits_after_reveal_codes_and_needs_a_document() {
+        for (state, on) in [(OPEN, true), (NONE, false)] {
+            let view = &menus(state)[4];
+            assert_eq!(view.label, "menu.view");
+            assert!(matches!(&view.entries[0], Entry::Item(i) if i.command == Command::RevealCodes));
+            let count = match &view.entries[1] {
+                Entry::Submenu(menu) => menu.clone(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!((count.label, count.enabled), ("view.count", on));
+            let inside: Vec<_> = items(&count).iter().map(|i| (i.label, i.command, i.shortcut, i.enabled)).collect();
+            assert_eq!(
+                inside,
+                vec![
+                    ("count.characters", Command::CountCharacters, None, on),
+                    ("count.pages", Command::CountPages, None, on),
+                    ("count.words", Command::CountWords, None, on),
+                ]
+            );
+            assert_eq!(view.entries[2], Entry::Separator);
+            assert!(matches!(&view.entries[3], Entry::Item(i) if i.command == Command::DocumentHistory));
+        }
+        for c in [Command::CountCharacters, Command::CountPages, Command::CountWords] {
+            assert!(!keeps_menu_open(c));
         }
     }
 

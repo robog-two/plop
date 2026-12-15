@@ -14,6 +14,11 @@ pub mod pdf;
 use crate::lists::{self, ListKind};
 use crate::tags::{self, Rgb};
 
+/// Space around the text on every side of a PDF page, in points. 72 points are one inch.
+pub const PAGE_MARGIN: f64 = 72.0;
+/// The size of body text in a PDF, in points.
+pub const PAGE_BODY_SIZE: f64 = 12.0;
+
 /// A stretch of one line with one style.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {

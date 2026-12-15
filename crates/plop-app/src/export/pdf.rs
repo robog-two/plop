@@ -25,9 +25,7 @@ use crate::fonts::{face_name, heading_scale, Weight, LINE_HEIGHT};
 use crate::lists::{self, ListKind};
 use crate::tags::Rgb;
 
-/// Space around the text on every side, in points. 72 points are one inch.
-const MARGIN: f64 = 72.0;
-const BODY_SIZE: f64 = 12.0;
+use super::{PAGE_BODY_SIZE as BODY_SIZE, PAGE_MARGIN as MARGIN};
 /// The editor's text color in light appearance.
 const TEXT_COLOR: Rgb = Rgb(0x1d, 0x1d, 0x1f);
 

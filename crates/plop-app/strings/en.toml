@@ -135,6 +135,20 @@ panel_failed = "Couldn't show the open panel"
 start_failed = "Couldn't open {name}. {problem} A new document was started instead"
 create_failed = "Couldn't make a document on disk. {problem} Nothing you type will be saved"
 
+[view]
+count = "Count"
+
+[count]
+characters = "Characters"
+pages = "Pages"
+words = "Words"
+characters_one = "{count} character"
+characters_many = "{count} characters"
+words_one = "{count} word"
+words_many = "{count} words"
+pages_one = "About {count} page"
+pages_many = "About {count} pages"
+
 [export]
 failed = "Couldn't export {name}. {problem}"
 no_pdf = "The PDF could not be made."

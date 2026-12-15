@@ -42,6 +42,14 @@ impl Root {
         .detach();
     }
 
+    /// Says a count of the front document in the status line.
+    pub(crate) fn show_count(&mut self, say: fn(usize) -> String, count: impl FnOnce(&str) -> usize, cx: &mut Context<Self>) {
+        let n = count(self.editor.read(cx).raw());
+        self.status = Some(say(n));
+        self.save_failed = false;
+        cx.notify();
+    }
+
     fn export_done(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
         let id = self.id;
         let earlier = cx.default_global::<Problems>().0.remove(&id);
