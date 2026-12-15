@@ -16,6 +16,7 @@ use plop_app::motion::{Motion, Shift, State, Vec2};
 use plop_app::bubble_shape;
 use plop_app::bubble_layout::{expanded, place, Metrics, Mode, Rect, Side, max_popover_height, POPOVER_MAX_HEIGHT, POPOVER_WIDTH};
 use plop_app::droplet;
+use plop_app::flight;
 use plop_app::open_one::{Candidate, OpenOne};
 use plop_app::fonts::Weight;
 use plop_app::popover::{self, Layout, PASSAGE_LINE, PASSAGE_PT, TITLE_LINE, TITLE_PT};
@@ -240,6 +241,18 @@ pub struct BubbleHub {
     pub one: OpenOne,
     /// The bubble whose window was last put in front.
     raised: Option<usize>,
+    /// New extracted bubbles on their way from the text to the margin.
+    flights: Vec<Flight>,
+}
+
+/// One extracted bubble floating from the selection it was taken from to its
+/// place in the margin.
+struct Flight {
+    key: CardKey,
+    /// Where it starts, in the document window's points.
+    from: Vec2,
+    /// When it took off, in milliseconds. None until its bubble is on screen.
+    started: Option<f64>,
 }
 
 /// What the motion was last told, so it is only woken by real changes.
@@ -315,7 +328,7 @@ impl BubbleHub {
                 }
             })
             .collect();
-        BubbleHub { bubbles, parent: None, anchors: Anchors::default(), driver: None, tick_pending: false, gate: TypingGate::default(), started: Instant::now(), sample, searcher: None, dismissed_here: HashSet::new(), motion: Motion::new(total), comment_cards: Vec::new(), card_max_height: POPOVER_MAX_HEIGHT, glue: Glue::default(), one: OpenOne::default(), raised: None }
+        BubbleHub { bubbles, parent: None, anchors: Anchors::default(), driver: None, tick_pending: false, gate: TypingGate::default(), started: Instant::now(), sample, searcher: None, dismissed_here: HashSet::new(), motion: Motion::new(total), comment_cards: Vec::new(), card_max_height: POPOVER_MAX_HEIGHT, glue: Glue::default(), one: OpenOne::default(), raised: None, flights: Vec::new() }
     }
 
     /// Opens the eight bubble windows and attaches them to the document window.
@@ -405,7 +418,7 @@ impl BubbleHub {
 
     /// One display callback advances all springs without invalidating every view.
     fn schedule_tick(&mut self, cx: &mut Context<Self>) {
-        if self.tick_pending || self.motion.is_at_rest() {
+        if self.tick_pending || (self.motion.is_at_rest() && self.flights.is_empty()) {
             return;
         }
         let Some(driver) = self.driver else { return };
@@ -417,7 +430,7 @@ impl BubbleHub {
                 window.on_next_frame(move |_, cx| {
                     hub.update(cx, |h, cx| {
                         h.tick_pending = false;
-                        if h.driver.is_none() || h.motion.is_at_rest() {
+                        if h.driver.is_none() || (h.motion.is_at_rest() && h.flights.is_empty()) {
                             h.glue.last_step = None;
                             return;
                         }
@@ -426,7 +439,7 @@ impl BubbleHub {
                         h.poll_pointer();
                         h.motion.step(dt);
                         h.apply(cx);
-                        if h.motion.is_at_rest() {
+                        if h.motion.is_at_rest() && h.flights.is_empty() {
                             h.glue.last_step = None;
                         }
                     }).ok();
@@ -491,6 +504,20 @@ impl BubbleHub {
             this.update(cx, |hub, cx| hub.apply(cx)).ok();
         })
         .detach();
+    }
+
+    /// The extracted bubble `key` forms at the top left of `selection` (the
+    /// text it was taken from, in window points) and floats to its place in
+    /// the margin. Without a bubble for it, it just appears there.
+    pub fn start_flight(&mut self, key: CardKey, selection: Rect, cx: &mut Context<Self>) {
+        let held = self.bubbles.iter().any(|b| b.active && b.comment.as_ref().is_some_and(|f| f.card.key() == key));
+        if !held || platform::reduce_motion() {
+            return;
+        }
+        // Whether the corner is in view is settled once the window is known.
+        self.flights.retain(|f| f.key != key);
+        self.flights.push(Flight { key, from: Vec2::new(selection.x, selection.y), started: None });
+        self.apply(cx);
     }
 
     /// Closes the bubble windows, when the document window closes.
@@ -947,11 +974,41 @@ impl BubbleHub {
             self.one.release(i);
         }
 
+        // Where each floating bubble is now. A flight ends when it lands, when
+        // its bubble leaves the screen, or at once with Reduce Motion.
+        let mut flying: Vec<Option<Vec2>> = vec![None; self.bubbles.len()];
+        {
+            let (bubbles, motion) = (&self.bubbles, &self.motion);
+            let (dx, dy) = (window.x, window.y);
+            let view = Rect::new(document.x, document.y, document.w, document.h);
+            self.flights.retain_mut(|f| {
+                let Some(i) = bubbles.iter().position(|b| b.active && b.comment.as_ref().is_some_and(|c| c.card.key() == f.key)) else {
+                    return false;
+                };
+                if reduce_motion || !member[i] {
+                    return false;
+                }
+                let from = Vec2::new(f.from.x + dx, f.from.y + dy);
+                if flight::start_point(&Rect::new(from.x, from.y, 0.0, 0.0), &view).is_none() {
+                    return false;
+                }
+                if !bubbles[i].shown {
+                    // Waits for the bubble to be on screen.
+                    return true;
+                }
+                let t = ((now - *f.started.get_or_insert(now)) / 1000.0) as f32;
+                if flight::finished(t) {
+                    return false;
+                }
+                flying[i] = Some(flight::position(from, motion.position(i), t, f.key.1 as u32));
+                true
+            });
+        }
         let mut changed = false;
         let open_one = self.one.open();
         for (i, b) in self.bubbles.iter_mut().enumerate() {
             if member[i] {
-                let p = self.motion.position(i);
+                let p = flying[i].unwrap_or_else(|| self.motion.position(i));
                 b.rect = Rect::new(p.x, p.y, b.rect.w, b.rect.h);
                 b.scale = self.motion.scale(i);
                 b.opacity = self.motion.fade(i);

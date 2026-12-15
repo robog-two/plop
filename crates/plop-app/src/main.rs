@@ -295,12 +295,14 @@ impl Root {
                 }
                 return;
             }
-            if matches!(event, EditorEvent::Key) {
+            if matches!(event, EditorEvent::Key | EditorEvent::Extracted) {
                 this.edited(cx);
             }
             let Some(hub) = this.hub.clone() else { return };
             match event {
                 EditorEvent::Key => hub.update(cx, |h, cx| h.key_pressed(cx)),
+                // Nothing was typed, so the other bubbles stay as they are.
+                EditorEvent::Extracted => {}
                 EditorEvent::Anchors(anchors) => {
                     this.anchors = anchors.clone();
                     this.push_comments(cx);
@@ -899,15 +901,21 @@ impl Root {
         self.end_draft(true, window, cx);
         // Spots are brought up to date before the edit, so only this edit moves them.
         self.sync_comments(cx);
+        // Where the text is on screen, before it leaves, for the bubble to start from.
+        let corner = self.editor.read(cx).selection_rect();
         let Some((at, text)) = self.editor.update(cx, |editor, cx| editor.take_selection(window, cx)) else { return };
         // The editor's own notice of the edit comes later. Moving the spots now
         // puts the new bubble after the edit, so the notice finds nothing to do.
         self.sync_comments(cx);
-        self.bubbled.add(at..at, &text, unix_seconds());
+        let id = self.bubbled.add(at..at, &text, unix_seconds());
         self.bubbled_dirty = true;
         self.save_bubbled(cx);
         self.refresh_bubbled(cx);
         self.push_comments(cx);
+        // The new bubble floats over from the text it was taken from.
+        if let (Some(hub), Some((x, y, w, h))) = (self.hub.clone(), corner) {
+            hub.update(cx, |h_, cx| h_.start_flight((bubbles::CardKind::Idea, id), plop_app::bubble_layout::Rect::new(x, y, w, h), cx));
+        }
     }
 
     /// The Dismiss button of an extracted bubble. The bubble stays in the package.

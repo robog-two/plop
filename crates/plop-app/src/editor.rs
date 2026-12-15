@@ -64,6 +64,9 @@ pub enum EditorEvent {
     /// Paste. Moving the caret does not count, because the bubbles are hidden
     /// only while the writer is actively editing. Undo and redo will count too.
     Key,
+    /// Extract to Bubble took the selected text out. An edit like `Key`, but
+    /// the bubbles stay: nothing was typed, so they have no reason to hide.
+    Extracted,
     /// The paragraph positions changed.
     Anchors(Anchors),
     /// What the menu should show for the caret or selection changed.
@@ -199,6 +202,8 @@ pub struct Editor {
     comment_marks: Vec<Range<usize>>,
     // Adjacent insertions may share an undo step. Other edits are independent.
     pub typing_span: Option<TypingSpan>,
+    /// Set while Extract to Bubble edits, so the edit is told apart from typing.
+    extracting: bool,
     pub theme: Theme,
 }
 
@@ -230,6 +235,7 @@ impl Editor {
             last_format: None,
             comment_marks: Vec::new(),
             typing_span: None,
+            extracting: false,
             theme,
         }
     }
@@ -473,7 +479,7 @@ impl Editor {
         self.pending = pending::after(self.pending, event);
         self.announce_format(cx);
         window.notify_text_input_changed(&self.focus);
-        cx.emit(EditorEvent::Key);
+        cx.emit(if self.extracting { EditorEvent::Extracted } else { EditorEvent::Key });
         cx.notify();
     }
 
@@ -680,8 +686,28 @@ impl Editor {
         if text.is_empty() {
             return None;
         }
+        self.extracting = true;
         self.replace(range.clone(), "", false, PendingEvent::Deleted, window, cx);
+        self.extracting = false;
         Some((range.start.min(self.doc.vis.len()), text))
+    }
+
+    /// The first line of the selection in window points: where its text is on
+    /// screen right now, for the bubble that is about to leave it. None when
+    /// nothing is selected or that line is not in view.
+    pub fn selection_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        if self.sel.is_empty() {
+            return None;
+        }
+        let layout = self.layout.as_ref()?;
+        let (start, line_height) = self.point_of(self.sel.start, true)?;
+        let (end, _) = self.point_of(self.sel.end, false)?;
+        let x = f32::from(layout.bounds.left() + start.x);
+        let y = f32::from(layout.bounds.top() + start.y - self.scroll_y);
+        let width = if end.y == start.y { f32::from((end.x - start.x).max(px(2.))) } else { f32::from(layout.bounds.size.width) - x };
+        let (top, bottom) = (f32::from(layout.bounds.top()), f32::from(layout.bounds.bottom()));
+        let height = f32::from(line_height);
+        (y + height > top && y < bottom).then_some((x, y, width.max(2.0), height))
     }
 
     /// Shows or hides the tags, keeping the caret on the same character.

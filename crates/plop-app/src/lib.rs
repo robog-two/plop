@@ -8,6 +8,7 @@ pub mod comment_input;
 pub mod comments;
 pub mod droplet;
 pub mod edges;
+pub mod flight;
 pub mod fonts;
 pub mod highlight;
 pub mod hit;
