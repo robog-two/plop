@@ -6,6 +6,7 @@ use gpui::{div, Focusable, prelude::*, px, Div, FocusHandle, FontWeight, KeyDown
 use plop_app::strings::t;
 use plop_app::update::{self, Release};
 
+use crate::history_popup::PANEL_WIDTH;
 use crate::{bubbles, platform, theme::Theme, Root};
 
 pub(crate) struct UpdateNotice {
@@ -20,6 +21,11 @@ impl UpdateNotice {
 }
 
 const CARD_WIDTH: f32 = 300.0;
+
+/// Right offset of the notice: at the corner, or left of an open side panel.
+fn right_offset(panel_open: bool) -> f32 {
+    if panel_open { PANEL_WIDTH + 28.0 } else { 16.0 }
+}
 
 impl Root {
     pub(crate) fn show_update(&mut self, release: Release, cx: &mut gpui::Context<Self>) {
@@ -68,6 +74,7 @@ impl Root {
         if self.update_fade.active(now) {
             window.request_animation_frame();
         }
+        let panel_open = self.history.is_some() || self.resolved.is_some() || self.bubbled_popup.is_some();
         let message = t("update.message");
         let edge = theme.muted.opacity(0.24);
         let button = |id: &'static str, label: String, aria: String| {
@@ -93,7 +100,7 @@ impl Root {
                 .track_focus(&notice.focus)
                 .on_key_down(cx.listener(Self::update_escape))
                 .absolute()
-                .right(px(16.))
+                .right(px(right_offset(panel_open)))
                 .bottom(px(16.))
                 .w(px(CARD_WIDTH))
                 .occlude()
@@ -148,4 +155,15 @@ pub(crate) fn check_in_background() -> futures::channel::oneshot::Receiver<Optio
         sender.send(found).ok();
     });
     receiver
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notice_moves_left_of_an_open_panel() {
+        assert_eq!(right_offset(false), 16.0);
+        assert_eq!(right_offset(true), PANEL_WIDTH + 28.0);
+    }
 }
