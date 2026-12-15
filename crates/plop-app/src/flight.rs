@@ -82,9 +82,52 @@ pub fn finished(t: f32) -> bool {
     t >= DURATION
 }
 
+/// How long a flight may wait for its bubble to be on screen, in milliseconds.
+/// After that the bubble just appears in place.
+pub const PENDING_TIMEOUT_MS: f64 = 2000.0;
+/// Slack after the flight's own duration before it is dropped, in milliseconds.
+pub const END_MARGIN_MS: f64 = 250.0;
+
+/// Whether a flight queued at `queued` ms, still not started, is given up at `now`.
+pub fn pending_expired(queued: f64, now: f64) -> bool {
+    now - queued >= PENDING_TIMEOUT_MS
+}
+
+/// Whether a flight started at `started` ms is dropped at `now`: its duration
+/// plus a small margin has passed.
+pub fn started_expired(started: f64, now: f64) -> bool {
+    now - started >= f64::from(DURATION) * 1000.0 + END_MARGIN_MS
+}
+
+/// Whether a waiting flight can take off: its bubble is active (its row is in
+/// the anchors) and shown.
+pub fn can_attach(active: bool, shown: bool) -> bool {
+    active && shown
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_flight_is_dropped_after_two_seconds() {
+        assert!(!pending_expired(1000.0, 2999.0));
+        assert!(pending_expired(1000.0, 3000.0));
+    }
+
+    #[test]
+    fn a_started_flight_ends_after_its_duration_and_a_margin() {
+        let ms = f64::from(DURATION) * 1000.0;
+        assert!(!started_expired(500.0, 500.0 + ms));
+        assert!(started_expired(500.0, 500.0 + ms + END_MARGIN_MS));
+    }
+
+    #[test]
+    fn a_pending_flight_attaches_once_active_and_shown() {
+        assert!(!can_attach(false, true));
+        assert!(!can_attach(true, false));
+        assert!(can_attach(true, true));
+    }
 
     fn close(a: Vec2, b: Vec2) -> bool {
         (a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3

@@ -251,6 +251,9 @@ struct Flight {
     key: CardKey,
     /// Where it starts, in the document window's points.
     from: Vec2,
+    /// When it was queued, in milliseconds. A flight that has not taken off
+    /// within a couple of seconds is dropped.
+    queued: f64,
     /// When it took off, in milliseconds. None until its bubble is on screen.
     started: Option<f64>,
 }
@@ -508,15 +511,16 @@ impl BubbleHub {
 
     /// The extracted bubble `key` forms at the top left of `selection` (the
     /// text it was taken from, in window points) and floats to its place in
-    /// the margin. Without a bubble for it, it just appears there.
+    /// the margin. The flight waits until the bubble is active and shown, and
+    /// is dropped after a timeout, so the bubble then just appears there.
     pub fn start_flight(&mut self, key: CardKey, selection: Rect, cx: &mut Context<Self>) {
-        let held = self.bubbles.iter().any(|b| b.active && b.comment.as_ref().is_some_and(|f| f.card.key() == key));
-        if !held || platform::reduce_motion() {
+        if platform::reduce_motion() {
             return;
         }
         // Whether the corner is in view is settled once the window is known.
         self.flights.retain(|f| f.key != key);
-        self.flights.push(Flight { key, from: Vec2::new(selection.x, selection.y), started: None });
+        let queued = self.now_ms();
+        self.flights.push(Flight { key, from: Vec2::new(selection.x, selection.y), queued, started: None });
         self.apply(cx);
     }
 
@@ -982,17 +986,26 @@ impl BubbleHub {
             let (dx, dy) = (window.x, window.y);
             let view = Rect::new(document.x, document.y, document.w, document.h);
             self.flights.retain_mut(|f| {
+                if reduce_motion {
+                    return false;
+                }
+                match f.started {
+                    Some(s) if flight::started_expired(s, now) => return false,
+                    None if flight::pending_expired(f.queued, now) => return false,
+                    _ => {}
+                }
+                // Its row may not be in the anchors yet: it waits, up to the timeout.
                 let Some(i) = bubbles.iter().position(|b| b.active && b.comment.as_ref().is_some_and(|c| c.card.key() == f.key)) else {
-                    return false;
+                    return true;
                 };
-                if reduce_motion || !member[i] {
-                    return false;
+                if !member[i] {
+                    return f.started.is_none();
                 }
                 let from = Vec2::new(f.from.x + dx, f.from.y + dy);
                 if flight::start_point(&Rect::new(from.x, from.y, 0.0, 0.0), &view).is_none() {
                     return false;
                 }
-                if !bubbles[i].shown {
+                if !flight::can_attach(true, bubbles[i].shown) {
                     // Waits for the bubble to be on screen.
                     return true;
                 }
