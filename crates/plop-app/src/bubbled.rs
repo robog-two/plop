@@ -177,7 +177,10 @@ pub fn save(package: &Path, set: &BubbledSet) -> io::Result<()> {
         f.write_all(serialize(set).as_bytes())?;
         f.sync_all()?;
     }
-    fs::rename(temp, target)
+    fs::rename(&temp, target).inspect_err(|_| {
+        // A failed save leaves no temporary file in the package.
+        fs::remove_file(&temp).ok();
+    })
 }
 
 #[cfg(test)]
@@ -311,6 +314,18 @@ mod tests {
         set.restore(id);
         save(&dir, &set).unwrap();
         assert_eq!(load(&dir), set);
+        let names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["bubbles.txt".to_string()]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_failed_save_leaves_no_temporary_file_behind() {
+        let dir = std::env::temp_dir().join(format!("plop-bubbled-fail-{}", std::process::id()));
+        fs::create_dir_all(bubbles_file(&dir)).unwrap();
+        let mut set = BubbledSet::new();
+        set.add(0..0, "x", 1);
+        assert!(save(&dir, &set).is_err());
         let names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(names, vec!["bubbles.txt".to_string()]);
         fs::remove_dir_all(&dir).ok();
