@@ -3,7 +3,8 @@
 #   scripts/preview-linux.sh [output-dir]      (default /tmp/plop-preview)
 # It writes, for light and dark, <dir>/demo-<appearance>.png (the document with
 # the status message) and demo-<appearance>.png.{related,comment,extracted}.png
-# (the related-text, yellow comment and purple extracted bubbles, open).
+# (the related-text, yellow comment and purple extracted bubbles, open), and
+# the same with .min (minimized to the glass droplet) or .mid (part way) before .png.
 #
 # These are approximations of the macOS app: no glass blur or vibrancy, and
 # text is set in Inter (system font if it is missing) instead of Avenir, so

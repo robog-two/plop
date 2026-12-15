@@ -61,14 +61,17 @@ fn render_demo(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, path: String,
         for (name, kind) in [("comment", Some(CardKind::Comment)), ("extracted", Some(CardKind::Idea)), ("related", None)] {
             let slot = cx.update(|cx| kind.map_or(Some(1), |k| hub.read(cx).card_slot(k)));
             let Some(slot) = slot else { continue };
-            cx.update(|cx| hub.update(cx, |h, cx| h.freeze(slot, Some(1.0), cx)));
-            cx.background_executor().timer(Duration::from_millis(600)).await;
-            cx.update(|cx| {
-                let view = hub.read(cx).bubbles[slot].handle;
-                if let Some(Ok(Ok(image))) = view.map(|h| h.update(cx, |_, window, _| window.render_to_image())) {
-                    save(image, &format!("{path}.{name}.png"), Some(backdrop));
-                }
-            });
+            // Open, then minimized to the glass droplet, then part way between.
+            for (suffix, p) in [("", 1.0), (".min", 0.0), (".mid", 0.3)] {
+                cx.update(|cx| hub.update(cx, |h, cx| h.freeze(slot, Some(p), cx)));
+                cx.background_executor().timer(Duration::from_millis(600)).await;
+                cx.update(|cx| {
+                    let view = hub.read(cx).bubbles[slot].handle;
+                    if let Some(Ok(Ok(image))) = view.map(|h| h.update(cx, |_, window, _| window.render_to_image())) {
+                        save(image, &format!("{path}.{name}{suffix}.png"), Some(backdrop));
+                    }
+                });
+            }
         }
         cx.update(|cx| cx.quit());
     })
