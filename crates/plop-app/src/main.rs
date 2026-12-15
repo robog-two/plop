@@ -1378,6 +1378,7 @@ impl Root {
             self.status_shown.clear();
             return None;
         }
+        let panel_open = self.history.is_some() || self.resolved.is_some() || self.bubbled_popup.is_some();
         let size = window.viewport_size();
         let window_height: f32 = size.height.into();
         let window_width: f32 = size.width.into();
@@ -1415,6 +1416,7 @@ impl Root {
                         .bottom(px(glow::TEXT_LIFT))
                         .w_full()
                         .px(px(status_pad))
+                        .when(panel_open, |row| row.pr(px(history_popup::PANEL_WIDTH + 24.)))
                         .flex()
                         .justify_center()
                         .child(
