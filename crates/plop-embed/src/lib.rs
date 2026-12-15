@@ -2,7 +2,7 @@
 //!
 //! `Embedder` is the one interface the rest of the app uses. `FakeEmbedder`
 //! is a small deterministic stand-in for tests. `GraniteEmbedder` runs
-//! Granite Embedding Small English R2 on this machine with ONNX Runtime and
+//! Granite Embedding Small English R2 on this machine with Candle and
 //! never touches the network.
 
 mod fake;

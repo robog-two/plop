@@ -139,7 +139,7 @@ pub fn model_dir(exe: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
     if let Some(cwd) = cwd {
         candidates.push(cwd.join("models").join(MODEL_FOLDER));
     }
-    candidates.into_iter().find(|d| d.join("model_quantized.onnx").is_file() && d.join("tokenizer.json").is_file())
+    candidates.into_iter().find(|d| ["model.safetensors", "config.json", "tokenizer.json"].iter().all(|f| d.join(f).is_file()))
 }
 
 /// The sources being indexed since the indexer was last idle, for the status
@@ -379,7 +379,8 @@ mod tests {
         let models = app.join("Resources/models").join(MODEL_FOLDER);
         std::fs::create_dir_all(&models).unwrap();
         std::fs::create_dir_all(app.join("MacOS")).unwrap();
-        std::fs::write(models.join("model_quantized.onnx"), b"x").unwrap();
+        std::fs::write(models.join("model.safetensors"), b"x").unwrap();
+        std::fs::write(models.join("config.json"), b"x").unwrap();
         std::fs::write(models.join("tokenizer.json"), b"x").unwrap();
         assert_eq!(model_dir(Some(&app.join("MacOS/plop-app")), None), Some(models));
     }

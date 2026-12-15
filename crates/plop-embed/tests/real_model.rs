@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 fn model_dir() -> Option<PathBuf> {
     let d = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models/granite-embedding-small-english-r2");
-    d.join("model_quantized.onnx").exists().then_some(d)
+    d.join("model.safetensors").exists().then_some(d)
 }
 
 #[test]
@@ -23,7 +23,9 @@ fn related_sentences_score_above_unrelated() {
     let related = dot(&v[0], &v[1]);
     let unrelated = dot(&v[0], &v[2]);
     eprintln!("related {related:.3} unrelated {unrelated:.3}");
-    assert!(related > unrelated + 0.1);
+    let other = dot(&v[1], &v[2]);
+    eprintln!("caffeine vs tax {other:.3}");
+    assert!(related > unrelated + 0.1 && related > other + 0.1);
     assert!((dot(&v[0], &v[0]) - 1.0).abs() < 1e-3);
 }
 
@@ -42,7 +44,7 @@ fn split_batches_give_each_text_its_own_vector() {
     texts.push("Caffeine improves attention.");
     let together = e.embed(&texts).unwrap();
     for (text, v) in texts.iter().zip(&together) {
-        // Quantization scales over the whole run, so a text differs a little with its company.
+        // Padding and batch company must not change a text's vector.
         assert!(dot(v, &e.embed(&[*text]).unwrap()[0]) > 0.99);
     }
 }
@@ -60,4 +62,34 @@ fn indexing_runs_give_the_same_vectors_as_searches() {
     for (a, b) in searched.iter().zip(&indexed) {
         assert!(dot(a, b) > 0.999);
     }
+}
+
+#[test]
+fn the_real_model_gives_sane_similarities_and_times() {
+    // Prints the similarities and timings for a person to read, and checks their order.
+    let Some(dir) = model_dir() else {
+        eprintln!("model absent, skipped");
+        return;
+    };
+    let e = GraniteEmbedder::load(&dir).unwrap();
+    let texts = [
+        "The cat sat on the mat.",
+        "A kitten is resting on a rug.",
+        "Interest rates rose again this quarter.",
+        "Central banks raised borrowing costs.",
+        "Photosynthesis converts light into chemical energy.",
+    ];
+    let t = std::time::Instant::now();
+    let v = e.embed(&texts).unwrap();
+    eprintln!("{} texts in {:?}", texts.len(), t.elapsed());
+    for i in 0..texts.len() {
+        let row: Vec<String> = (0..texts.len()).map(|j| format!("{:.3}", dot(&v[i], &v[j]))).collect();
+        eprintln!("{}", row.join(" "));
+    }
+    assert!(dot(&v[0], &v[1]) > dot(&v[0], &v[2]) && dot(&v[2], &v[3]) > dot(&v[2], &v[4]));
+    let t = std::time::Instant::now();
+    for x in texts {
+        e.embed(&[x]).unwrap();
+    }
+    eprintln!("one at a time: {:?} per text", t.elapsed() / texts.len() as u32);
 }
