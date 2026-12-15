@@ -18,6 +18,7 @@ mod glass;
 mod glass;
 mod history;
 mod history_popup;
+mod bubbled_popup;
 mod resolved_popup;
 mod update_popup;
 #[cfg(all(test, feature = "snapshot"))]
@@ -64,7 +65,7 @@ use plop_store::{Store, StoreError};
 use plop_app::strings::{t, tf};
 use theme::Theme;
 
-actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, ResolvedComments, Open, ExportMarkdown, ExportPdf, Sources, Undo, Redo, AddComment, ReplyToComment, ResolveComment, ExtractToBubble]);
+actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, ResolvedComments, BubbledText, Open, ExportMarkdown, ExportPdf, Sources, Undo, Redo, AddComment, ReplyToComment, ResolveComment, ExtractToBubble]);
 
 /// A period belongs to this undo step and leaves no step open for the next key.
 fn extend_typing(burst: &mut Option<(Instant, usize)>, span: Option<editor::TypingSpan>, now: Instant) -> bool {
@@ -95,6 +96,7 @@ pub struct Root {
     burst: Option<(Instant, usize)>,
     history: Option<history_popup::HistoryPopup>,
     resolved: Option<resolved_popup::ResolvedPopup>,
+    bubbled_popup: Option<bubbled_popup::BubbledPopup>,
     /// A newer release found at launch, until it is dismissed.
     update_notice: Option<update_popup::UpdateNotice>,
     update_fade: plop_app::transition::Transition,
@@ -463,6 +465,11 @@ impl Root {
         });
         #[cfg(not(feature = "snapshot"))]
         let update_notice = None;
+        // A snapshot can also show the Bubbled Text panel.
+        #[cfg(feature = "snapshot")]
+        let bubbled_popup = std::env::var("PLOP_SNAPSHOT_BUBBLED").is_ok().then(|| bubbled_popup::BubbledPopup::new(&bubbled, cx.focus_handle()));
+        #[cfg(not(feature = "snapshot"))]
+        let bubbled_popup = None;
         let index = if writer.is_some() && !sample_mode() {
             match DocIndex::open(&start.package, &model) {
                 Ok(index) => Some(index),
@@ -489,6 +496,7 @@ impl Root {
             burst: None,
             history: None,
             resolved: None,
+            bubbled_popup,
             update_notice,
             update_fade: Default::default(),
             pending: Vec::new(),
@@ -898,6 +906,7 @@ impl Root {
         self.bubbled.add(at..at, &text, unix_seconds());
         self.bubbled_dirty = true;
         self.save_bubbled(cx);
+        self.refresh_bubbled(cx);
         self.push_comments(cx);
     }
 
@@ -907,6 +916,7 @@ impl Root {
             self.bubbled_dirty = true;
             self.save_bubbled(cx);
         }
+        self.refresh_bubbled(cx);
         self.push_comments(cx);
     }
 
@@ -1301,6 +1311,7 @@ impl Root {
         self.burst = None;
         self.history = None;
         self.resolved = None;
+        self.bubbled_popup = None;
         self.writer = Some(Writer::start(store));
         self.set_package(path, cx);
         self.dirty = false;
@@ -1461,11 +1472,13 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &Checkpoint, window, cx| this.checkpoint(window, cx)))
             .on_action(cx.listener(|this, _: &DocumentHistory, window, cx| this.show_history(window, cx)))
             .on_action(cx.listener(|this, _: &ResolvedComments, window, cx| this.show_resolved(window, cx)))
+            .on_action(cx.listener(|this, _: &BubbledText, window, cx| this.show_bubbled(window, cx)))
             .on_action(cx.listener(|this, _: &Undo, window, cx| this.navigate(Store::undo, window, cx)))
             .on_action(cx.listener(|this, _: &Redo, window, cx| this.navigate(Store::redo, window, cx)))
             .on_action(cx.listener(|this, _: &Open, window, cx| {
                 if this.history.is_some() { this.close_history(window, cx); }
                 if this.resolved.is_some() { this.close_resolved(window, cx); }
+                if this.bubbled_popup.is_some() { this.close_bubbled(window, cx); }
                 this.open(cx);
             }))
             .on_action(cx.listener(|this, _: &ExportMarkdown, _, cx| this.export(Kind::Markdown, cx)))
@@ -1482,7 +1495,7 @@ impl Render for Root {
                     .flex_1()
                     .min_h_0()
                     .px(px(72.))
-                    .when(self.history.is_some() || self.resolved.is_some(), |doc| doc.pr(px(history_popup::PANEL_WIDTH + 24.)))
+                    .when(self.history.is_some() || self.resolved.is_some() || self.bubbled_popup.is_some(), |doc| doc.pr(px(history_popup::PANEL_WIDTH + 24.)))
                     // Presses and scrolling are handled here and not on the editor,
                     // so the side margins select and scroll too.
                     .cursor(CursorStyle::IBeam)
@@ -1500,6 +1513,7 @@ impl Render for Root {
             .children(status)
             .children(self.history_popup(theme, cx))
             .children(self.resolved_popup(theme, cx))
+            .children(self.bubbled_popup(theme, cx))
             .children(update_notice)
             .child(self.field.clone())
     }
@@ -1520,6 +1534,7 @@ fn action_for(command: Command) -> Box<dyn Action> {
         Command::MoveTo => Box::new(MoveTo),
         Command::DocumentHistory => Box::new(DocumentHistory),
         Command::ResolvedComments => Box::new(ResolvedComments),
+        Command::BubbledText => Box::new(BubbledText),
         Command::Open => Box::new(Open),
         Command::ExportMarkdown => Box::new(ExportMarkdown),
         Command::ExportPdf => Box::new(ExportPdf),

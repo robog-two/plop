@@ -24,6 +24,11 @@ for appearance in light dark; do
   PLOP_SNAPSHOT_DEMO=1 PLOP_SNAPSHOT="$out/demo-$appearance.png" PLOP_APPEARANCE=$appearance \
     HOME="$out/home" target/debug/plop-app
 done
+# The Bubbled Text panel, with one shown and one dismissed bubble.
+for appearance in light dark; do
+  PLOP_SNAPSHOT_DEMO=1 PLOP_SNAPSHOT_BUBBLED=1 PLOP_SNAPSHOT="$out/bubbled-$appearance.png" PLOP_APPEARANCE=$appearance \
+    HOME="$out/home" target/debug/plop-app
+done
 # The new version notice, drawn without asking the network.
 for appearance in light dark; do
   PLOP_SNAPSHOT_UPDATE=1 PLOP_SNAPSHOT="$out/update-$appearance.png" PLOP_APPEARANCE=$appearance \

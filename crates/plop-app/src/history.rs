@@ -31,6 +31,7 @@ impl Root {
             return;
         };
         self.resolved = None;
+        self.bubbled_popup = None;
         let popup = HistoryPopup::new(rows, current, cx.focus_handle());
         window.focus(&popup.focus, cx);
         self.history = Some(popup);

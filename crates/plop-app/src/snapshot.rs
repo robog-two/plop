@@ -45,6 +45,10 @@ pub fn demo_sets(comments: CommentSet, bubbled: BubbledSet) -> (CommentSet, Bubb
     comments.add(c..c + 8, "Is this the same study as the one in the introduction? Check the dates.", 0);
     let b = at("A cup is not a fixed");
     bubbled.add(b..b, "Idea: ask what a cup means in each study, then compare doses by milligrams of caffeine.", 0);
+    if std::env::var("PLOP_SNAPSHOT_BUBBLED").is_ok() {
+        let old = bubbled.add(b..b, "Open with the cost of a cup in minutes of sleep, not milligrams.", 0);
+        bubbled.dismiss(old);
+    }
     (comments, bubbled)
 }
 

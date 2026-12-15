@@ -125,6 +125,7 @@ impl Root {
         // Anchors are brought up to date with the text before they are quoted.
         self.sync_comments(cx);
         self.history = None;
+        self.bubbled_popup = None;
         let text = self.editor.read(cx).visible_text().to_string();
         let popup = ResolvedPopup::new(&self.comments, &text, cx.focus_handle());
         window.focus(&popup.focus, cx);
