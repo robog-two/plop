@@ -351,7 +351,7 @@ impl BubbleHub {
                     window_background: WindowBackgroundAppearance::Transparent,
                     ..Default::default()
                 },
-                move |_, cx| cx.new(|_| BubbleView { hub: view_hub, index, revision: 0, key: None, pictures: None, pictures_task: None, comment_scroll: ScrollHandle::new(), comment_seen: std::cell::Cell::new(NO_COMMENT) }),
+                move |_, cx| cx.new(|_| BubbleView { hub: view_hub, index, revision: 0, key: None, pictures: None, pictures_task: None, comment_scroll: ScrollHandle::new(), comment_seen: std::cell::Cell::new(NO_COMMENT), comment_droplet: Default::default() }),
             );
             let hub = hub.clone();
             cx.spawn(async move |cx| {
@@ -1035,7 +1035,11 @@ pub struct BubbleView {
     /// number of replies it was last drawn for.
     comment_scroll: ScrollHandle,
     comment_seen: std::cell::Cell<(CardKey, usize, (usize, usize, u32))>,
+    /// The glass droplet of a comment or extracted bubble, with what it was made for.
+    comment_droplet: std::cell::RefCell<Option<(CommentDropletKey, Arc<RenderImage>)>>,
 }
+
+type CommentDropletKey = (droplet::Tint, String, GlassKey);
 
 impl Render for BubbleView {
     fn render(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1063,10 +1067,10 @@ impl Render for BubbleView {
 
 impl BubbleView {
     /// Build the bent passage on a bitmap at the display's scale.
-    fn raster_droplet(key: GlassKey, text: &str) -> Option<Arc<RenderImage>> {
+    fn raster_droplet(key: GlassKey, text: &str, tint: droplet::Tint) -> Option<Arc<RenderImage>> {
         let started = Instant::now();
         let scale = key.scale();
-        let pal = droplet::palette(key.dark, key.solid);
+        let pal = droplet::tinted(tint, key.dark, key.solid);
         let diameter = (METRICS.size * scale).round() as usize;
         let margin = (margin() * scale).round() as usize;
         let side = diameter + 2 * margin;
@@ -1121,7 +1125,7 @@ impl BubbleView {
             if let Some(pictures) = bubble_cache::lookup(cache_key) {
                 return Some(pictures);
             }
-            let glass = executor.spawn(async move { Self::raster_droplet(key, &text) });
+            let glass = executor.spawn(async move { Self::raster_droplet(key, &text, droplet::Tint::Blue) });
             let card = executor.spawn(async move {
                 let started = Instant::now();
                 let pictures = card::build(&layout, &theme, key.scale())?;
@@ -1319,6 +1323,7 @@ impl BubbleView {
         let index = self.index;
         let m = margin();
         let reduce_motion = platform::reduce_motion();
+        let solid_glass = platform::reduce_transparency();
         // As for the other bubbles, the window may still have the old size for a frame.
         let viewport = window.viewport_size();
         let resizing = (viewport.width - px(frame.w)).abs() > px(1.) || (viewport.height - px(frame.h)).abs() > px(1.);
@@ -1344,6 +1349,33 @@ impl BubbleView {
         let r = if idea { bubble_shape::plain_radii(fw, fh, usual) } else { bubble_shape::comment_radii(fw, fh, usual) };
         let (hover_hub, reply_hub, resolve_hub) = (hub.clone(), hub.clone(), hub.clone());
         let scroll_hub = hub;
+        // At rest the bubble is the same fisheye glass droplet as the other
+        // bubbles, in yellow or violet, with the start of its text bent inside.
+        let tint = if idea { droplet::Tint::Violet } else { droplet::Tint::Yellow };
+        let rest_text = face.card.body.clone();
+        let droplet_picture = (look.droplet > 0.0).then(|| {
+            let key = GlassKey::new(theme.dark, solid_glass, window.scale_factor());
+            let want = (tint, rest_text.clone(), key);
+            let mut cached = self.comment_droplet.borrow_mut();
+            if cached.as_ref().map(|(k, _)| k) != Some(&want) {
+                *cached = Self::raster_droplet(key, &rest_text, tint).map(|image| (want, image));
+            }
+            cached.as_ref().map(|(_, image)| image.clone())
+        });
+        let (win_w, win_h) = (rect.w + 2.0 * m, rect.h + 2.0 * m);
+        let (dw, dh) = (win_w * scale, win_h * scale);
+        let (rx, ry) = (rect.x - frame.x, rect.y - frame.y);
+        let droplet = div()
+            .id(("droplet", index))
+            .role(Role::Image)
+            .aria_label(rest_text)
+            .absolute()
+            .left(px(rx - m + (win_w - dw) / 2.0))
+            .top(px(ry - m + (win_h - dh) / 2.0))
+            .w(px(dw))
+            .h(px(dh))
+            .opacity(look.droplet * opacity)
+            .children(droplet_picture.flatten().map(|image| img(image).size_full()));
         let line = |text: &String| {
             div()
                 .w(px(bubble_shape::text_width()))
@@ -1549,7 +1581,7 @@ impl BubbleView {
             .rounded_bl(px(r.bottom_left))
             .shadow_md()
             .overflow_hidden()
-            .opacity(opacity)
+            .opacity(opacity * look.surface)
             .children(glow)
             .children(gloss)
             .children((look.text > 0.0).then_some(text));
@@ -1580,6 +1612,7 @@ impl BubbleView {
                     },
                 ),
             )
+            .child(droplet)
             .child(card)
             // Scrolling over the bubble's window scrolls the document.
             .child(
