@@ -106,7 +106,10 @@ jobs:
 
       - name: Install Rust
         if: steps.again.outputs.go == 'true'
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          # The app is built for Intel and Apple silicon and joined into one binary.
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
 
       - name: Cache the embedding model
         if: steps.again.outputs.go == 'true'
@@ -206,7 +209,7 @@ jobs:
             fi
             echo "Plop 0.x releases are beta software."
             echo
-            echo "Download Plop-$VERSION.zip for Apple silicon Macs running macOS 13 or later. The app is signed and notarized."
+            echo "Download Plop-$VERSION.zip for Intel and Apple silicon Macs running macOS 13 or later. The app is signed and notarized."
             echo
             echo "**Upgrading from 0.1.0?** Back up your documents before opening them. Plop migrates older documents to the new format."
           } > "$notes"
