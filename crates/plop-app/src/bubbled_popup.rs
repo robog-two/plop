@@ -50,8 +50,9 @@ impl BubbledPopup {
             .collect();
     }
 
-    fn state_text(row: &Row) -> String {
-        t(if row.dismissed { "bubbled.dismissed" } else { "bubbled.shown" })
+    /// Only a dismissed bubble needs a status word.
+    fn state_text(row: &Row) -> Option<String> {
+        row.dismissed.then(|| t("bubbled.dismissed"))
     }
 
     fn row(&self, index: usize, theme: Theme, cx: &mut gpui::Context<Root>) -> impl IntoElement {
@@ -59,7 +60,8 @@ impl BubbledPopup {
         let id = row.id;
         let dismissed = row.dismissed;
         let state = Self::state_text(row);
-        let mut label = vec![row.text.to_string(), state.clone()];
+        let mut label = vec![row.text.to_string()];
+        label.extend(state.clone());
         label.extend(row.when.iter().map(|w| w.to_string()));
         let text = row.text.to_string();
         let control = |name: &'static str, text: String, aria: String| {
@@ -105,10 +107,8 @@ impl BubbledPopup {
                             .text_size(px(11.))
                             .text_color(theme.muted)
                             .truncate()
-                            .child(match &row.when {
-                                Some(when) => format!("{state}. {when}"),
-                                None => state,
-                            }),
+                            .children(state.map(|state| div().truncate().child(state)))
+                            .children(row.when.clone().map(|when| div().truncate().child(when))),
                     )
                     .child(
                         div()
