@@ -163,7 +163,7 @@ checkpoint = "Checkpoint"
 failed = "Couldn't update document history. {problem}"
 
 [update]
-message = "There's a new version of Plop! Check out the new features."
+message = "There's a new version of Plop! Check it out."
 whats_new = "See What's New"
 whats_new_label = "Open the release page for the new version of Plop in your browser"
 dismiss = "Dismiss"
