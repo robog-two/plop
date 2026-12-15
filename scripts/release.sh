@@ -1,6 +1,7 @@
 #!/bin/sh
-# Builds Plop.app for download outside the App Store: signs it with a Developer
-# ID, has Apple notarize it, and zips it under target/dist.
+# Builds a universal (Intel and Apple silicon) Plop.app for download outside the
+# App Store: signs it with a Developer ID, has Apple notarize it, and zips it
+# under target/dist.
 #
 #   scripts/release.sh                   the whole release
 #   scripts/release.sh --skip-notarize   build, sign and zip only
@@ -46,7 +47,7 @@ for file in model.safetensors config.json tokenizer.json; do
   [ -f "$model/$file" ] || fail "$model/$file is missing. Run scripts/fetch-model.sh"
 done
 
-PLOP_BUNDLE_OUT="$stage" sh "$root/scripts/build-bundle.sh" --no-register
+PLOP_BUNDLE_OUT="$stage" sh "$root/scripts/build-bundle.sh" --universal
 
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist")
 final="$dist/Plop-$version.zip"
@@ -55,10 +56,22 @@ upload="$dist/Plop-$version-upload.zip"
 # A zip from an earlier run must not pass for this build.
 rm -f "$final" "$unnotarized" "$upload"
 
-# A library from Homebrew or the like would be missing on other Macs.
-outside=$(otool -L "$app/Contents/MacOS/plop-app" | tail -n +2 |
-  awk '$1 !~ /^\/(System|usr\/lib)\// { print $1 }')
-[ -z "$outside" ] || fail "the app links to libraries that are not part of macOS: $outside"
+# The app must run on Intel and Apple silicon Macs.
+binary="$app/Contents/MacOS/plop-app"
+archs=$(lipo -info "$binary")
+case "$archs" in
+  *x86_64*arm64* | *arm64*x86_64*) ;;
+  *) fail "the app is not a universal binary: $archs" ;;
+esac
+
+# A library from Homebrew or the like would be missing on other Macs. otool
+# lists a fat file with a header line per architecture, so each slice is read
+# on its own.
+for arch in x86_64 arm64; do
+  outside=$(otool -arch "$arch" -L "$binary" | tail -n +2 |
+    awk '$1 !~ /^\/(System|usr\/lib)\// { print $1 }')
+  [ -z "$outside" ] || fail "the $arch app links to libraries that are not part of macOS: $outside"
+done
 
 # codesign rejects Finder information and resource forks.
 xattr -cr "$app"

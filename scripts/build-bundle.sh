@@ -3,7 +3,11 @@
 # macOS about the bundle so Finder treats .plop as a package.
 #
 #   scripts/build-bundle.sh                 build and register
-#   scripts/build-bundle.sh --no-register   build only, as release.sh does
+#   scripts/build-bundle.sh --no-register   build only
+#   scripts/build-bundle.sh --universal     one binary for Intel and Apple silicon
+#                                           Macs, built for both targets and
+#                                           joined with lipo. Implies --no-register.
+#                                           release.sh uses this.
 #
 # PLOP_BUNDLE_OUT names another folder to build into.
 #   open target/m0/Plop.app            run
@@ -54,14 +58,48 @@ for icon in Plop PlopDocument; do
   fi
 done
 
+register=yes
+universal=no
+for option in "$@"; do
+  case "$option" in
+    --no-register) register=no ;;
+    --universal) universal=yes; register=no ;;
+    *) echo "unknown option $option. The options are --no-register and --universal" >&2; exit 1 ;;
+  esac
+done
+
 . "$root/scripts/cargo-env.sh"
 
 cd "$root"
-"$cargo_bin" build --release -p plop-app
+if [ "$universal" = yes ]; then
+  # Both Rust targets must be installed, which `rustup target add` does. The
+  # check looks in the toolchain, so it needs no network.
+  sysroot=$("${RUSTC:-rustc}" --print sysroot)
+  for triple in x86_64-apple-darwin aarch64-apple-darwin; do
+    [ -d "$sysroot/lib/rustlib/$triple" ] || {
+      echo "The Rust target $triple is not installed. Run: rustup target add x86_64-apple-darwin aarch64-apple-darwin" >&2
+      exit 1
+    }
+    "$cargo_bin" build --release -p plop-app --target "$triple"
+  done
+  binary="$target_dir/plop-app-universal"
+  rm -f "$binary"
+  lipo -create -output "$binary" \
+    "$target_dir/x86_64-apple-darwin/release/plop-app" \
+    "$target_dir/aarch64-apple-darwin/release/plop-app"
+  archs=$(lipo -info "$binary")
+  case "$archs" in
+    *x86_64*arm64* | *arm64*x86_64*) echo "$archs" ;;
+    *) echo "the universal binary is missing an architecture: $archs" >&2; exit 1 ;;
+  esac
+else
+  "$cargo_bin" build --release -p plop-app
+  binary="$target_dir/release/plop-app"
+fi
 
 rm -rf "$app" "$sample"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$sample/sources"
-cp "$target_dir/release/plop-app" "$app/Contents/MacOS/plop-app"
+cp "$binary" "$app/Contents/MacOS/plop-app"
 write_plist "$app/Contents/Info.plist"
 cp crates/plop-app/assets/icon/Plop.icns "$app/Contents/Resources/Plop.icns"
 cp crates/plop-app/assets/icon/PlopDocument.icns "$app/Contents/Resources/PlopDocument.icns"
@@ -87,7 +125,7 @@ cp -R "$sample" "$app/Contents/Resources/Sample.plop"
 
 codesign --force --sign - "$app" >/dev/null 2>&1 || true
 
-if [ "${1:-}" = "--no-register" ]; then
+if [ "$register" = no ]; then
   echo "Built $app"
   exit 0
 fi
