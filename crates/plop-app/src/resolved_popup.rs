@@ -71,7 +71,7 @@ impl ResolvedPopup {
             .w_full()
             .px(px(10.))
             .border_l(px(3.))
-            .border_color(theme.comment)
+            .border_color(theme.comment_edge)
             .pl(px(10.))
             .flex()
             .flex_col()
