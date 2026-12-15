@@ -34,7 +34,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup target add x86_64-apple-darwin
 
       - name: Cache the embedding model
         uses: actions/cache@v6
@@ -61,3 +63,11 @@ jobs:
           root=$PWD
           . scripts/cargo-env.sh
           "$cargo_bin" test --workspace --locked
+
+      # The release also builds for Intel Macs. This catches code that does not
+      # compile there, without waiting for a release. Nothing is run.
+      - name: Check the Intel build
+        run: |
+          root=$PWD
+          . scripts/cargo-env.sh
+          "$cargo_bin" check --locked -p plop-app --target x86_64-apple-darwin
