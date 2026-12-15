@@ -132,4 +132,24 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn begin_bar_scrolls_away_smoothly_and_goes_only_when_fully_offscreen() {
+        let e = edges(2000.0, V, TOP, BOTTOM);
+        for scroll in [1.0, 10.0, 20.0, BAR_HEIGHT - 0.5] {
+            let top = on_screen(e.begin, scroll, V, TOP, BOTTOM).expect("still partly in the window");
+            // Window y is editor y plus the top inset: the bar moves up with the text.
+            assert!((top + TOP + scroll).abs() < 1e-3, "scroll {scroll}: top {top}");
+        }
+        assert_eq!(on_screen(e.begin, BAR_HEIGHT, V, TOP, BOTTOM), None);
+    }
+
+    #[test]
+    fn end_bar_scrolls_in_and_out_with_the_document() {
+        let e = edges(2000.0, V, TOP, BOTTOM);
+        let window_bottom = V + BOTTOM;
+        // One point of the bar in view, then just out of view.
+        assert!(on_screen(e.end, e.end.top - window_bottom + 1.0, V, TOP, BOTTOM).is_some());
+        assert_eq!(on_screen(e.end, e.end.top - window_bottom, V, TOP, BOTTOM), None);
+    }
 }
