@@ -123,9 +123,20 @@ fn click_target(text: &str, sel: &Range<usize>, at: usize) -> Range<usize> {
     if !sel.is_empty() && sel.start <= at && at <= sel.end {
         return sel.clone();
     }
+    word_at(text, at)
+}
+
+/// The word containing byte offset `at`, otherwise a caret there.
+fn word_at(text: &str, at: usize) -> Range<usize> {
     text.split_word_bound_indices()
         .find(|(i, seg)| *i <= at && at < i + seg.len() && seg.chars().any(char::is_alphanumeric))
         .map_or(at..at, |(i, seg)| i..i + seg.len())
+}
+
+/// What a left press at `at` selects when it is click number `clicks`: the word
+/// there for a double click, otherwise nothing special (None).
+fn click_selection(text: &str, at: usize, clicks: usize) -> Option<Range<usize>> {
+    (clicks == 2).then(|| word_at(text, at))
 }
 
 const PARAGRAPH_GAP: f32 = 12.0;
@@ -795,7 +806,10 @@ impl Editor {
         window.focus(&self.focus, cx);
         self.selecting = true;
         let (at, below) = self.index_at_window(event.position);
-        if event.modifiers.shift {
+        if let Some(word) = click_selection(&self.doc.vis, at, event.click_count).filter(|w| !w.is_empty()) {
+            self.move_to(word.start, false, window, cx);
+            self.select_to(word.end, false, window, cx);
+        } else if event.modifiers.shift {
             self.select_to(at, false, window, cx);
         } else {
             self.move_to(at, false, window, cx);
@@ -1454,7 +1468,33 @@ fn scrolled(scroll_y: Pixels, delta_y: Pixels) -> Pixels {
 
 #[cfg(test)]
 mod tests {
-    use super::{click_target, drawn_rows, px, scrolled, still_dragging, Anchor, Anchors, Arc, MouseButton};
+    use super::{click_selection, click_target, drawn_rows, px, scrolled, still_dragging, Anchor, Anchors, Arc, MouseButton};
+
+    #[test]
+    fn double_click_selects_the_word_under_the_pointer() {
+        let t = "héllo wörld, don't go";
+        assert_eq!(click_selection(t, 2, 2), Some(0..6));
+        assert_eq!(click_selection(t, 8, 2), Some(7..13));
+        assert_eq!(click_selection(t, 15, 2), Some(15..20));
+        assert_eq!(click_selection(t, 19, 2), Some(15..20));
+        assert_eq!(click_selection(t, 21, 2), Some(21..23));
+        assert_eq!(click_selection(t, 23, 2), Some(23..23));
+    }
+
+    #[test]
+    fn double_click_off_a_word_is_a_caret() {
+        let t = "ab  cd, e";
+        assert_eq!(click_selection(t, 3, 2), Some(3..3));
+        assert_eq!(click_selection(t, 6, 2), Some(6..6));
+        assert_eq!(click_selection(t, 9, 2), Some(9..9));
+        assert_eq!(click_selection("", 0, 2), Some(0..0));
+    }
+
+    #[test]
+    fn other_click_counts_are_left_alone() {
+        assert_eq!(click_selection("word", 1, 1), None);
+        assert_eq!(click_selection("word", 1, 3), None);
+    }
 
     #[test]
     fn a_drag_lasts_only_while_the_left_button_is_held() {
