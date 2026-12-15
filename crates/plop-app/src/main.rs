@@ -1316,6 +1316,10 @@ impl Root {
         self.field.update(cx, |field, cx| field.finish(cx));
         self.comments = if self.writer.is_some() { comments::load(&self.package) } else { CommentSet::new() };
         self.comments_dirty = false;
+        // The extracted bubbles belong to the package too. Keeping the old
+        // ones would write them into the new document.
+        self.bubbled = if self.writer.is_some() { bubbled::load(&self.package) } else { BubbledSet::new() };
+        self.bubbled_dirty = false;
         self.comment_text = self.editor.read(cx).visible_text().to_string();
         self.push_comments(cx);
         self.start_index(cx);
