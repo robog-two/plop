@@ -132,6 +132,8 @@ const METRICS: Metrics = Metrics { size: 40.0, gap: 8.0, inset: 8.0, spacing: 8.
 /// The size of the square the passage is first drawn flat on, in points.
 const DROPLET_CANVAS: f32 = 96.0;
 /// The height of the fade at the bottom of a comment's text that has more to show.
+/// How opaque the fade at the bottom of scrolling text is, so the text under it is hidden.
+const FADE_ALPHA: f32 = 0.95;
 const FADE_H: f32 = 10.0;
 /// What a comment bubble remembers when it shows no comment.
 const NO_COMMENT: (CardKey, usize, (usize, usize, u32)) = ((CardKind::Comment, u64::MAX), 0, (0, 0, 0));
@@ -1336,6 +1338,9 @@ impl BubbleView {
         let idea = face.card.kind == CardKind::Idea;
         let (c_face, c_text, c_top, c_bottom) =
             if idea { (theme.idea, theme.idea_text, theme.idea_top, theme.idea_bottom) } else { (theme.comment, theme.comment_text, theme.comment_top, theme.comment_bottom) };
+        let (c_edge, c_glow) = if idea { (theme.idea_edge, theme.idea_glow) } else { (theme.comment_edge, theme.comment_glow) };
+        // The face is see-through, tinted yellow or violet, like the glass of the other bubbles.
+        let (alpha_top, alpha_bottom) = bubble_shape::face_alphas(theme.dark);
         let r = if idea { bubble_shape::plain_radii(fw, fh, usual) } else { bubble_shape::comment_radii(fw, fh, usual) };
         let (hover_hub, reply_hub, resolve_hub) = (hub.clone(), hub.clone(), hub.clone());
         let scroll_hub = hub;
@@ -1474,7 +1479,8 @@ impl BubbleView {
                 if solid {
                     c_face
                 } else {
-                    gpui::hsla(transition::lerp(a.h, c.h, t), transition::lerp(a.s, c.s, t), transition::lerp(a.l, c.l, t), transition::lerp(a.a, c.a, t))
+                    // Text scrolls under the fade, so it is less see-through than the face.
+                    gpui::hsla(transition::lerp(a.h, c.h, t), transition::lerp(a.s, c.s, t), transition::lerp(a.l, c.l, t), FADE_ALPHA)
                 }
             };
             let bottom = at(bubble_shape::PAD + fit.body_h);
@@ -1502,21 +1508,33 @@ impl BubbleView {
         let face_fill: gpui::Background = if solid {
             c_face.into()
         } else {
-            let (top, bottom) = (c_top, c_bottom);
-            gpui::linear_gradient(180.0, gpui::linear_color_stop(top, 0.0), gpui::linear_color_stop(bottom, 1.0))
+            gpui::linear_gradient(180.0, gpui::linear_color_stop(c_top.opacity(alpha_top), 0.0), gpui::linear_color_stop(c_bottom.opacity(alpha_bottom), 1.0))
         };
+        // Pale light gathered along the bottom, as in the other bubbles.
+        let glow = (!solid).then(|| {
+            let h = (fh * bubble_shape::GLOW_REACH).max(0.0);
+            div()
+                .absolute()
+                .left(px(1.0))
+                .bottom(px(1.0))
+                .w(px((fw - 2.0).max(0.0)))
+                .h(px(h))
+                .rounded_br(px((r.bottom_right - 1.0).max(0.0)))
+                .rounded_bl(px((r.bottom_left - 1.0).max(0.0)))
+                .bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(c_glow.opacity(0.0), 0.0), gpui::linear_color_stop(c_glow.opacity(bubble_shape::glow_alpha(theme.dark)), 1.0)))
+        });
         let gloss = (!solid).then(|| {
             div()
                 .absolute()
                 .left(px(1.0))
                 .top(px(1.0))
                 .w(px((fw - 2.0).max(0.0)))
-                .h(px(((fh - 2.0) * 0.45).max(0.0)))
+                .h(px(((fh - 2.0) * bubble_shape::GLOSS_REACH).max(0.0)))
                 .rounded_tl(px((r.top_left - 1.0).max(0.0)))
                 .rounded_tr(px((r.top_right - 1.0).max(0.0)))
                 .bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(sheen(bubble_shape::GLOSS_TOP_ALPHA), 0.0), gpui::linear_color_stop(sheen(bubble_shape::GLOSS_BOTTOM_ALPHA), 1.0)))
         });
-        let card = div()
+        let mut card = div()
             .absolute()
             .left(px(fx))
             .top(px(fy))
@@ -1532,8 +1550,20 @@ impl BubbleView {
             .shadow_md()
             .overflow_hidden()
             .opacity(opacity)
+            .children(glow)
             .children(gloss)
             .children((look.text > 0.0).then_some(text));
+        if !solid {
+            // The edge bends light like the rim of a droplet: a deeper tint
+            // fading inward, with a thin bright line just inside the top.
+            let mut shadows = vec![
+                gpui::BoxShadow::new(px(0.0), px(4.0), gpui::hsla(0.0, 0.0, 0.0, 0.1)).blur_radius(px(6.0)).spread_radius(px(-1.0)),
+                gpui::BoxShadow::new(px(0.0), px(2.0), gpui::hsla(0.0, 0.0, 0.0, 0.1)).blur_radius(px(4.0)).spread_radius(px(-2.0)),
+            ];
+            shadows.push(gpui::BoxShadow::new(px(0.0), px(0.0), c_edge.opacity(bubble_shape::rim_alpha(theme.dark))).blur_radius(px(bubble_shape::RIM_BLUR)).inset());
+            shadows.push(gpui::BoxShadow::new(px(0.0), px(1.0), sheen(0.6)).blur_radius(px(1.5)).inset());
+            card.style().box_shadow = Some(shadows);
+        }
         div()
             .id(("bubble", index))
             .role(Role::Group)
