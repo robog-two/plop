@@ -99,6 +99,14 @@ impl BubbledSet {
         self.items.iter().filter(|b| b.dismissed).collect()
     }
 
+    /// Every bubble, shown or dismissed, the newest first. Bubbles made in the
+    /// same second come latest id first.
+    pub fn newest_first(&self) -> Vec<&Bubbled> {
+        let mut all: Vec<&Bubbled> = self.items.iter().collect();
+        all.sort_by(|a, b| b.created.cmp(&a.created).then(b.id.cmp(&a.id)));
+        all
+    }
+
     /// Keeps every spot in place after an edit that replaced `removed_len`
     /// bytes at `start` with `inserted_len` new bytes, as comments do.
     pub fn apply_edit(&mut self, start: usize, removed_len: usize, inserted_len: usize) {
@@ -212,6 +220,20 @@ mod tests {
         assert!(set.restore(a));
         assert_eq!(set.active().len(), 2);
         assert!(!set.dismiss(99) && !set.restore(99));
+    }
+
+    #[test]
+    fn the_whole_list_is_newest_first_with_dismissed_ones_in_place() {
+        let mut set = BubbledSet::new();
+        let a = set.add(0..0, "a", 10);
+        let b = set.add(1..1, "b", 30);
+        let c = set.add(2..2, "c", 30);
+        let d = set.add(3..3, "d", 20);
+        set.dismiss(b);
+        set.dismiss(d);
+        let ids: Vec<_> = set.newest_first().iter().map(|x| x.id).collect();
+        assert_eq!(ids, vec![c, b, d, a]);
+        assert!(BubbledSet::new().newest_first().is_empty());
     }
 
     #[test]
