@@ -360,7 +360,9 @@ impl BubbleHub {
                         platform::attach_bubble(ns, parent);
                         platform::set_visible(ns, false);
                         hub.update(cx, |h, cx| {
-                            h.raised = Some(index);
+                            // The window handle is attached after this and sits above
+                            // every bubble, so none counts as raised until it is brought forward.
+                            h.raised = None;
                             h.bubbles[index].view_id = Some(view_id);
                             h.bubbles[index].window = Some(ns);
                             h.bubbles[index].handle = Some(handle);
@@ -844,7 +846,7 @@ impl BubbleHub {
             b.hover = g;
         }
         // Reorder only when the front changes, before the change is drawn.
-        if let Some(front) = self.one.front().filter(|&f| self.raised != Some(f)) {
+        if let Some(front) = to_raise(self.raised, self.one.front()) {
             self.raised = Some(front);
             if let Some(ns) = self.bubbles[front].window {
                 if let Some(parent) = self.parent {
@@ -1649,9 +1651,24 @@ impl BubbleView {
     }
 }
 
+/// The bubble whose window has to be brought to the front, if any.
+fn to_raise(raised: Option<usize>, front: Option<usize>) -> Option<usize> {
+    front.filter(|&f| raised != Some(f))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bubble_not_yet_raised_is_brought_in_front_of_the_window_handle() {
+        // Nothing is raised at the start, so the first bubble to open is
+        // brought above the blue resize handle in the document's corner.
+        assert_eq!(to_raise(None, Some(9)), Some(9));
+        assert_eq!(to_raise(Some(9), Some(9)), None);
+        assert_eq!(to_raise(Some(3), Some(9)), Some(9));
+        assert_eq!(to_raise(Some(3), None), None);
+    }
 
     #[test]
     fn a_reused_bubble_waits_for_its_own_pictures() {
