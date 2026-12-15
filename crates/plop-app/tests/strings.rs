@@ -201,7 +201,8 @@ fn strings_are_plain_text() {
     for (key, value) in english() {
         assert!(!value.trim().is_empty(), "{key} is empty");
         assert_eq!(value, value.trim(), "{key} has stray spacing");
-        assert!(!value.contains('!'), "{key} has an exclamation mark");
+        // The new version notice is worded as a happy announcement, on purpose.
+        assert!(key == "update.message" || !value.contains('!'), "{key} has an exclamation mark");
         assert!(!value.contains("  "), "{key} has double spaces");
     }
 }

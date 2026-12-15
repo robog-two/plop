@@ -19,6 +19,7 @@ mod glass;
 mod history;
 mod history_popup;
 mod resolved_popup;
+mod update_popup;
 #[cfg(all(test, feature = "snapshot"))]
 mod key_events_check;
 #[cfg(target_os = "macos")]
@@ -94,6 +95,9 @@ pub struct Root {
     burst: Option<(Instant, usize)>,
     history: Option<history_popup::HistoryPopup>,
     resolved: Option<resolved_popup::ResolvedPopup>,
+    /// A newer release found at launch, until it is dismissed.
+    update_notice: Option<update_popup::UpdateNotice>,
+    update_fade: plop_app::transition::Transition,
     pending: Vec<Receiver<Result<i64, StoreError>>>,
     shown_title: String,
     close_warned: bool,
@@ -246,6 +250,10 @@ fn failure_text(error: &ErrorKind, name: &str) -> String {
     }
 }
 
+/// Set once the launch check for a newer release has started.
+struct UpdateChecked;
+impl gpui::Global for UpdateChecked {}
+
 fn sample_mode() -> bool {
     std::env::var("PLOP_SELFCHECK").is_ok() || std::env::var("PLOP_SNAPSHOT").is_ok()
 }
@@ -338,6 +346,18 @@ impl Root {
             }
         })
         .detach();
+        // The first window asks, on another thread, whether a newer release exists.
+        // It stays silent on any failure. Trial runs can turn the request off.
+        if !sample_mode() && std::env::var_os("PLOP_NO_UPDATE_CHECK").is_none() && !cx.has_global::<UpdateChecked>() {
+            cx.set_global(UpdateChecked);
+            let found = update_popup::check_in_background();
+            cx.spawn(async move |this, cx| {
+                if let Ok(Some(release)) = found.await {
+                    this.update(cx, |this, cx| this.show_update(release, cx)).ok();
+                }
+            })
+            .detach();
+        }
         // Links dropped from a browser arrive through the platform code. The
         // same loop collects the answers of saves running on the writer thread.
         cx.spawn(async move |this, cx| loop {
@@ -435,6 +455,14 @@ impl Root {
         if std::env::var("PLOP_SNAPSHOT_DEMO").is_ok() {
             status = Some(snapshot::DEMO_STATUS.to_string());
         }
+        // Development snapshots can show the notice without asking the network.
+        #[cfg(feature = "snapshot")]
+        let update_notice = std::env::var("PLOP_SNAPSHOT_UPDATE").is_ok().then(|| {
+            let url = plop_app::update::RELEASE_PREFIX.to_string() + "releases";
+            update_popup::UpdateNotice::new(plop_app::update::Release { version: plop_app::update::Version(9, 9, 9), url }, cx)
+        });
+        #[cfg(not(feature = "snapshot"))]
+        let update_notice = None;
         let index = if writer.is_some() && !sample_mode() {
             match DocIndex::open(&start.package, &model) {
                 Ok(index) => Some(index),
@@ -461,6 +489,8 @@ impl Root {
             burst: None,
             history: None,
             resolved: None,
+            update_notice,
+            update_fade: Default::default(),
             pending: Vec::new(),
             shown_title: String::new(),
             close_warned: false,
@@ -1398,6 +1428,7 @@ impl Render for Root {
             self.shown_title = title;
         }
         let status = self.status_overlay(theme, window, cx);
+        let update_notice = self.update_popup(theme, window, cx);
         div()
             .size_full()
             .flex()
@@ -1407,6 +1438,7 @@ impl Render for Root {
             .text_color(theme.text)
             .on_action(cx.listener(|this, _: &Sources, _, cx| this.open_sources(cx)))
             .relative()
+            .on_key_down(cx.listener(Self::update_escape))
             .on_action(cx.listener(|this, _: &MoveTo, _, cx| {
                 if !sample_mode() && !this.moving { this.prompt_move(cx); }
             }))
@@ -1464,6 +1496,7 @@ impl Render for Root {
             .children(status)
             .children(self.history_popup(theme, cx))
             .children(self.resolved_popup(theme, cx))
+            .children(update_notice)
             .child(self.field.clone())
     }
 }

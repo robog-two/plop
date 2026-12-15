@@ -154,3 +154,11 @@ spacing = "Whitespace change"
 format = "Formatting change"
 checkpoint = "Checkpoint"
 failed = "Couldn't update document history. {problem}"
+
+[update]
+message = "There's a new version of Plop! Check out the new features."
+whats_new = "See What's New"
+whats_new_label = "Open the release page for the new version of Plop in your browser"
+dismiss = "Dismiss"
+dismiss_label = "Dismiss the new version notice"
+popup_label = "New version of Plop"

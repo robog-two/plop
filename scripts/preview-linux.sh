@@ -4,6 +4,7 @@
 # It writes, for light and dark, <dir>/demo-<appearance>.png (the document with
 # the status message) and demo-<appearance>.png.{related,comment,extracted}.png
 # (the related-text, yellow comment and purple extracted bubbles, open), and
+# update-<appearance>.png shows the new version notice.
 # the same with .min (minimized to the glass droplet) or .mid (part way) before .png.
 #
 # These are approximations of the macOS app: no glass blur or vibrancy, and
@@ -24,6 +25,11 @@ mkdir -p "$out" "$out/home"
 cargo build -p plop-app --features snapshot
 for appearance in light dark; do
   PLOP_SNAPSHOT_DEMO=1 PLOP_SNAPSHOT="$out/demo-$appearance.png" PLOP_APPEARANCE=$appearance \
+    HOME="$out/home" target/debug/plop-app
+done
+# The new version notice, drawn without asking the network.
+for appearance in light dark; do
+  PLOP_SNAPSHOT_UPDATE=1 PLOP_SNAPSHOT="$out/update-$appearance.png" PLOP_APPEARANCE=$appearance \
     HOME="$out/home" target/debug/plop-app
 done
 ls "$out"/*.png
