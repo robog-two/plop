@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use gpui::{App, Entity, WindowHandle};
 
-use crate::bubbles::BubbleHub;
+use plop_app::bubbled::BubbledSet;
+use plop_app::comments::CommentSet;
+
+use crate::bubbles::{BubbleHub, CardKind};
 use crate::Root;
 
 /// Saves a rendered window. The renderer returns premultiplied RGBA bytes, and the
@@ -27,8 +30,57 @@ fn save(mut image: image::RgbaImage, name: &str, backdrop: Option<[u8; 3]>) {
     image.save(name).ok();
 }
 
+pub const DEMO_STATUS: &str = "Reading 3 of 12 files";
+
+/// With PLOP_SNAPSHOT_DEMO set, a yellow comment and a purple extracted bubble
+/// are put on two paragraphs of the sample document.
+pub fn demo_sets(comments: CommentSet, bubbled: BubbledSet) -> (CommentSet, BubbledSet) {
+    if std::env::var("PLOP_SNAPSHOT_DEMO").is_err() {
+        return (comments, bubbled);
+    }
+    let text = plop_app::tags::parse(plop_app::sample::DOCUMENT).vis;
+    let at = |start: &str| text.find(start).unwrap_or(0);
+    let (mut comments, mut bubbled) = (comments, bubbled);
+    let c = at("Caffeine stays");
+    comments.add(c..c + 8, "Is this the same study as the one in the introduction? Check the dates.", 0);
+    let b = at("A cup is not a fixed");
+    bubbled.add(b..b, "Idea: ask what a cup means in each study, then compare doses by milligrams of caffeine.", 0);
+    (comments, bubbled)
+}
+
+/// The demo: the document, one related-text bubble, the comment bubble and the
+/// extracted bubble, each open.
+fn render_demo(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, path: String, backdrop: [u8; 3], cx: &mut App) {
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_millis(1500)).await;
+        cx.update(|cx| {
+            if let Ok(Ok(image)) = handle.update(cx, |_, window, _| window.render_to_image()) {
+                save(image, &path, None);
+            }
+        });
+        for (name, kind) in [("comment", Some(CardKind::Comment)), ("extracted", Some(CardKind::Idea)), ("related", None)] {
+            let slot = cx.update(|cx| kind.map_or(Some(1), |k| hub.read(cx).card_slot(k)));
+            let Some(slot) = slot else { continue };
+            cx.update(|cx| hub.update(cx, |h, cx| h.freeze(slot, Some(1.0), cx)));
+            cx.background_executor().timer(Duration::from_millis(600)).await;
+            cx.update(|cx| {
+                let view = hub.read(cx).bubbles[slot].handle;
+                if let Some(Ok(Ok(image))) = view.map(|h| h.update(cx, |_, window, _| window.render_to_image())) {
+                    save(image, &format!("{path}.{name}.png"), Some(backdrop));
+                }
+            });
+        }
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
+}
+
 pub fn render(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) {
     let Ok(path) = std::env::var("PLOP_SNAPSHOT") else { return };
+    if std::env::var("PLOP_SNAPSHOT_DEMO").is_ok() {
+        let backdrop = if std::env::var("PLOP_APPEARANCE").as_deref() == Ok("dark") { [0x1e, 0x1e, 0x1e] } else { [0xff, 0xff, 0xff] };
+        return render_demo(handle, hub, path, backdrop, cx);
+    }
     let backdrop = if std::env::var("PLOP_APPEARANCE").as_deref() == Ok("dark") { [0x1e, 0x1e, 0x1e] } else { [0xff, 0xff, 0xff] };
     cx.spawn(async move |cx| {
         cx.background_executor().timer(Duration::from_millis(1500)).await;
@@ -76,4 +128,27 @@ pub fn render(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, cx: &mut App) 
         cx.update(|cx| cx.quit());
     })
     .detach();
+}
+
+/// Runs the app without a display or a native window system, for systems other
+/// than macOS: GPUI's test platform draws each window with its wgpu renderer
+/// (a software Vulkan driver is enough) and its clock is moved on by hand.
+#[cfg(not(target_os = "macos"))]
+pub fn run_headless() {
+    use std::sync::Arc;
+
+    let text = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Inter"));
+    let mut cx = gpui::HeadlessAppContext::with_platform(text, Arc::new(()), gpui_platform::current_headless_renderer);
+    cx.update(|cx| {
+        cx.bind_keys(crate::editor::key_bindings());
+        cx.bind_keys(crate::comment_field::key_bindings());
+        crate::bind_menu_shortcuts(cx);
+        crate::open_document(cx, crate::Wanted::Launch);
+    });
+    // The snapshots take about ten seconds of the app's own time.
+    for _ in 0..400 {
+        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(50));
+    }
+    cx.run_until_parked();
 }

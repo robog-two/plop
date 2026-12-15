@@ -4,6 +4,11 @@
 
 pub mod file;
 pub mod markdown;
+#[cfg(target_os = "macos")]
+pub mod pdf;
+// Other platforms cannot lay out a PDF yet; see pdf_other.rs.
+#[cfg(not(target_os = "macos"))]
+#[path = "pdf_other.rs"]
 pub mod pdf;
 
 use crate::lists::{self, ListKind};

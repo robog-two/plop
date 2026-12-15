@@ -118,6 +118,16 @@ pub struct CommentFace {
 fn sample_mode() -> bool {
     std::env::var("PLOP_SELFCHECK").is_ok() || std::env::var("PLOP_SNAPSHOT").is_ok()
 }
+/// With PLOP_SNAPSHOT_DEMO set, the snapshots also hold comment and extracted
+/// bubbles beside the sample passages. See snapshot.rs.
+#[cfg(feature = "snapshot")]
+fn demo_mode() -> bool {
+    std::env::var("PLOP_SNAPSHOT_DEMO").is_ok()
+}
+#[cfg(not(feature = "snapshot"))]
+fn demo_mode() -> bool {
+    false
+}
 const METRICS: Metrics = Metrics { size: 40.0, gap: 8.0, inset: 8.0, spacing: 8.0 };
 /// The size of the square the passage is first drawn flat on, in points.
 const DROPLET_CANVAS: f32 = 96.0;
@@ -264,7 +274,7 @@ impl BubbleHub {
     fn new() -> Self {
         let sample = sample_mode();
         let mut samples = if sample { passages() } else { Vec::new() }.into_iter();
-        let total = if sample { BUBBLE_COUNT } else { BUBBLE_COUNT + COMMENT_SLOTS };
+        let total = if sample && !demo_mode() { BUBBLE_COUNT } else { BUBBLE_COUNT + COMMENT_SLOTS };
         let bubbles = (0..total)
             .map(|i| {
                 let passage = samples.next();
@@ -440,6 +450,12 @@ impl BubbleHub {
     pub fn freeze(&mut self, index: usize, progress: Option<f32>, cx: &mut Context<Self>) {
         self.bubbles[index].frozen = progress;
         self.apply(cx);
+    }
+
+    /// The comment bubble holding a card of this kind, for the snapshots.
+    #[cfg(feature = "snapshot")]
+    pub fn card_slot(&self, kind: CardKind) -> Option<usize> {
+        (BUBBLE_COUNT..self.bubbles.len()).find(|&i| self.bubbles[i].comment.as_ref().is_some_and(|f| f.card.kind == kind))
     }
 
     /// Gives a bubble another passage, for the snapshots.
@@ -636,7 +652,7 @@ impl BubbleHub {
     /// on screen, in order. A bubble keeps its comment, window and motion
     /// while the comment stays on screen. True when a bubble changed.
     fn assign_comments(&mut self) -> bool {
-        if self.sample || self.bubbles.len() <= BUBBLE_COUNT {
+        if (self.sample && !demo_mode()) || self.bubbles.len() <= BUBBLE_COUNT {
             return false;
         }
         let visible = self.anchors.visible.clone();
@@ -1021,6 +1037,13 @@ impl Render for BubbleView {
     fn render(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
         let started = Instant::now();
         let element = self.build(window, cx);
+        // The offscreen renderer off macOS clears to opaque black, which would
+        // show through the clear parts of a bubble, so the page color goes behind it.
+        #[cfg(all(feature = "snapshot", not(target_os = "macos")))]
+        let element = {
+            let page = if std::env::var("PLOP_APPEARANCE").as_deref() == Ok("dark") { 0x1e1e1e } else { 0xffffff };
+            div().size_full().bg(gpui::rgb(page)).child(element)
+        };
         let took = started.elapsed().as_nanos() as u64;
         static SELFCHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *SELFCHECK.get_or_init(|| std::env::var_os("PLOP_SELFCHECK").is_some()) {

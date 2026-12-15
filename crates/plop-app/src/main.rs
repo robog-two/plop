@@ -2,18 +2,31 @@ mod bubble_cache;
 mod bubbles;
 mod card;
 mod comment_field;
+#[cfg(target_os = "macos")]
+mod decor_window;
+#[cfg(not(target_os = "macos"))]
+#[path = "decor_window_other.rs"]
 mod decor_window;
 mod editor;
 mod exporting;
 #[cfg(all(test, feature = "snapshot"))]
 mod format_check;
+#[cfg(target_os = "macos")]
+mod glass;
+#[cfg(not(target_os = "macos"))]
+#[path = "glass_other.rs"]
 mod glass;
 mod history;
 mod history_popup;
 mod resolved_popup;
 #[cfg(all(test, feature = "snapshot"))]
 mod key_events_check;
+#[cfg(target_os = "macos")]
 mod platform;
+#[cfg(not(target_os = "macos"))]
+#[path = "platform_other.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
 mod selfcheck;
 #[cfg(feature = "snapshot")]
 mod snapshot;
@@ -398,6 +411,8 @@ impl Root {
         let writer = start.store.map(Writer::start);
         let comments = if writer.is_some() && !sample_mode() { comments::load(&start.package) } else { CommentSet::new() };
         let bubbled = if writer.is_some() && !sample_mode() { bubbled::load(&start.package) } else { BubbledSet::new() };
+        #[cfg(feature = "snapshot")]
+        let (comments, bubbled) = snapshot::demo_sets(comments, bubbled);
         let comment_text = editor.read(cx).visible_text().to_string();
         let save_failed = false;
         // The model loads on its own thread, so the window opens at once.
@@ -416,6 +431,10 @@ impl Root {
             }
         };
         let mut status = start.status;
+        #[cfg(feature = "snapshot")]
+        if std::env::var("PLOP_SNAPSHOT_DEMO").is_ok() {
+            status = Some(snapshot::DEMO_STATUS.to_string());
+        }
         let index = if writer.is_some() && !sample_mode() {
             match DocIndex::open(&start.package, &model) {
                 Ok(index) => Some(index),
@@ -1646,6 +1665,7 @@ fn after_open(handle: WindowHandle<Root>, cx: &mut App) {
     decor_window::attach(handle, cx);
     #[cfg(feature = "snapshot")]
     snapshot::render(handle, hub.clone(), cx);
+    #[cfg(target_os = "macos")]
     if std::env::var("PLOP_SELFCHECK").is_ok() {
         selfcheck::run(handle, hub, cx);
     }
@@ -1851,6 +1871,11 @@ fn handle_reopen(cx: &mut App) {
 }
 
 fn main() {
+    // Off macOS the app only draws its windows to PNG files, with no display.
+    #[cfg(all(feature = "snapshot", not(target_os = "macos")))]
+    if std::env::var("PLOP_SNAPSHOT").is_ok() {
+        return snapshot::run_headless();
+    }
     let app = application();
     app.on_reopen(handle_reopen);
     // macOS hands over the documents to open before the app finishes launching

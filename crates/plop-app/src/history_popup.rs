@@ -3,7 +3,9 @@ use gpui::{
     ListAlignment, ListOffset, ListState, MouseButton, PathBuilder, Role, SharedString, Stateful,
     Task, Window,
 };
+#[cfg(target_os = "macos")]
 use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+#[cfg(target_os = "macos")]
 use objc2_foundation::NSString;
 use plop_app::strings::{t, tf};
 use plop_store::HistorySummary;
@@ -503,6 +505,7 @@ impl Root {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn date_formatter(day: bool) -> Retained<AnyObject> {
     unsafe {
         let formatter: Retained<AnyObject> = msg_send![class!(NSDateFormatter), new];
@@ -514,6 +517,7 @@ pub(crate) fn date_formatter(day: bool) -> Retained<AnyObject> {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn display_date(formatter: &AnyObject, seconds: i64) -> String {
     if seconds == 0 {
         return String::new();
@@ -524,6 +528,35 @@ pub(crate) fn display_date(formatter: &AnyObject, seconds: i64) -> String {
         let label: Retained<NSString> = msg_send![formatter, stringFromDate: &*date];
         label.to_string()
     }
+}
+
+/// Elsewhere dates are written in UTC, day or time of day.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn date_formatter(day: bool) -> bool {
+    day
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn display_date(day: &bool, seconds: i64) -> String {
+    if seconds == 0 {
+        return String::new();
+    }
+    let days = seconds.div_euclid(86400);
+    let rest = seconds.rem_euclid(86400);
+    if !*day {
+        return format!("{}:{:02}", rest / 3600, rest % 3600 / 60);
+    }
+    // Civil date from days since 1970-01-01.
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y}-{m:02}-{d:02}")
 }
 
 #[cfg(test)]

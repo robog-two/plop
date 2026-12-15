@@ -28,6 +28,16 @@ plop-embed = { path = "../plop-embed" }
 plop-index = { path = "../plop-index" }
 unicode-segmentation = "1"
 image = { version = "0.25", default-features = false }
+
+[features]
+# Lets the app draw its own window to a PNG file (PLOP_SNAPSHOT=path), using
+# GPUI's offscreen renderer. It does not capture the screen.
+snapshot = ["image/png", "gpui/test-support", "gpui_platform/test-support", "dep:gpui_renderer_wgpu"]
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSString", "NSArray", "NSObject", "NSURL"] }
 # Core Text and Core Graphics lay out and draw PDF export. All three are
@@ -36,13 +46,14 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColor", "CGContext", "CGDataConsumer", "CGPDFContext"] }
 objc2-core-text = { version = "0.3", default-features = false, features = ["std", "objc2-core-graphics", "CTFont", "CTLine", "CTStringAttributes", "CTTypesetter"] }
 
-[features]
-# Lets the app draw its own window to a PNG file (PLOP_SNAPSHOT=path), using
-# GPUI's offscreen renderer. It does not capture the screen.
-snapshot = ["image/png", "gpui/test-support", "gpui_platform/test-support"]
-
-[dev-dependencies]
-tempfile = "3"
+[target.'cfg(target_os = "macos")'.dev-dependencies]
 # Reads exported PDFs back in tests.
 objc2-foundation = { version = "0.3", features = ["NSData"] }
 objc2-pdf-kit = { version = "0.3.2", default-features = false, features = ["std", "PDFDocument", "PDFPage"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+# Draws the text of a bubble where AppKit is missing, for previews. See glass_other.rs.
+fontdue = "0.9"
+# Off macOS the snapshot feature draws through GPUI's wgpu renderer, which needs
+# a Vulkan driver (Mesa lavapipe works without a GPU) and no display.
+gpui_renderer_wgpu = { version = "=0.3.0", optional = true }
