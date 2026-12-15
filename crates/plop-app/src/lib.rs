@@ -9,6 +9,7 @@ pub mod comments;
 pub mod count;
 pub mod droplet;
 pub mod edges;
+pub mod find;
 pub mod flight;
 pub mod fonts;
 pub mod highlight;

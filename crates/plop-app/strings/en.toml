@@ -176,6 +176,12 @@ format = "Formatting change"
 checkpoint = "Checkpoint"
 failed = "Couldn't update document history. {problem}"
 
+[find]
+position = "{current} of {total}"
+total_one = "1 result"
+total_many = "{total} results"
+none = "No results"
+
 [update]
 message = "There's a new version of Plop! Check it out."
 whats_new = "See What's New"
