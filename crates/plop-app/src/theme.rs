@@ -27,6 +27,12 @@ pub struct Theme {
     pub idea_text: Hsla,
     pub idea_top: Hsla,
     pub idea_bottom: Hsla,
+    /// The deeper color at the rim of each glass face, and the pale light
+    /// gathered along its bottom.
+    pub comment_edge: Hsla,
+    pub comment_glow: Hsla,
+    pub idea_edge: Hsla,
+    pub idea_glow: Hsla,
 }
 
 impl Theme {
@@ -59,12 +65,16 @@ impl Theme {
                 bar: h(rgb(0x786df0)),
                 comment: h(rgb(0x5c4c0e)),
                 comment_text: h(rgb(0xfff4cc)),
-                comment_top: h(rgb(0x624f12)),
+                comment_top: h(rgb(0x5a4810)),
                 comment_bottom: h(rgb(0x4a3b0c)),
                 idea: h(rgb(0x4c2a7a)),
                 idea_text: h(rgb(0xf3e8ff)),
                 idea_top: h(rgb(0x56318a)),
                 idea_bottom: h(rgb(0x3f2266)),
+                comment_edge: h(rgb(0xa88a14)),
+                comment_glow: h(rgb(0xd9b43a)),
+                idea_edge: h(rgb(0x8a56d6)),
+                idea_glow: h(rgb(0xb48cf0)),
             }
         } else {
             Theme {
@@ -85,6 +95,10 @@ impl Theme {
                 idea_text: h(rgb(0x1d1d1f)),
                 idea_top: h(rgb(0xefdcff)),
                 idea_bottom: h(rgb(0xd2a8ff)),
+                comment_edge: h(rgb(0xe0a800)),
+                comment_glow: h(rgb(0xfff3a0)),
+                idea_edge: h(rgb(0xa86be0)),
+                idea_glow: h(rgb(0xf0dcff)),
             }
         }
     }
@@ -145,6 +159,66 @@ mod tests {
             for stop in [theme.comment_top, theme.comment_bottom, theme.comment] {
                 let ratio = contrast(theme.comment_text, composite(white, alpha, stop));
                 assert!(ratio >= 4.5, "{appearance:?}: comment text contrast {ratio:.2} under the gloss is below 4.5");
+            }
+        }
+    }
+
+    /// The text over the see-through face, with the glow at the bottom and the
+    /// gloss at the top, over a backdrop that is black, white or grey: the
+    /// page or whatever else lies behind the bubble.
+    fn assert_readable_through_glass(text: Hsla, top: Hsla, bottom: Hsla, glow: Hsla, dark: bool, name: &str) {
+        let (a_top, a_bottom) = plop_app::bubble_shape::face_alphas(dark);
+        let gloss = plop_app::bubble_shape::max_gloss_alpha(dark);
+        let white: Hsla = rgb(0xffffff).into();
+        for backdrop in [0x000000, 0xffffff, 0x808080] {
+            let back: Hsla = rgb(backdrop).into();
+            let at_top = composite(top, a_top, back);
+            let at_bottom = composite(bottom, a_bottom, back);
+            let lit = composite(glow, plop_app::bubble_shape::glow_alpha(dark), at_bottom);
+            for (what, seen) in [
+                ("top", at_top),
+                ("bottom", at_bottom),
+                ("glow", lit),
+                ("gloss", composite(white, gloss, at_top)),
+                ("gloss on the bottom", composite(white, gloss, at_bottom)),
+            ] {
+                let ratio = contrast(text, seen);
+                assert!(ratio >= 4.5, "{name} {what} over {backdrop:#08x}: contrast {ratio:.2} is below 4.5");
+            }
+        }
+    }
+
+    #[test]
+    fn the_gloss_band_and_the_glow_never_meet() {
+        assert!(plop_app::bubble_shape::GLOSS_REACH + plop_app::bubble_shape::GLOW_REACH <= 1.0);
+    }
+
+    #[test]
+    fn comment_text_is_readable_through_the_glass_over_any_backdrop() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let t = Theme::for_appearance(appearance);
+            assert_readable_through_glass(t.comment_text, t.comment_top, t.comment_bottom, t.comment_glow, t.dark, &format!("{appearance:?} comment"));
+        }
+    }
+
+    #[test]
+    fn idea_text_is_readable_through_the_glass_over_any_backdrop() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let t = Theme::for_appearance(appearance);
+            assert_readable_through_glass(t.idea_text, t.idea_top, t.idea_bottom, t.idea_glow, t.dark, &format!("{appearance:?} idea"));
+        }
+    }
+
+    #[test]
+    fn the_glass_face_is_see_through_but_the_rim_is_deeper_than_the_face() {
+        for dark in [false, true] {
+            let (top, bottom) = plop_app::bubble_shape::face_alphas(dark);
+            assert!(top < 1.0 && bottom < 1.0 && top > 0.5);
+        }
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let t = Theme::for_appearance(appearance);
+            for (edge, face) in [(t.comment_edge, t.comment), (t.idea_edge, t.idea)] {
+                assert!((luminance(edge) - luminance(face)).abs() > 0.05 || edge.s > face.s, "{appearance:?}: the rim is not set apart from the face");
             }
         }
     }

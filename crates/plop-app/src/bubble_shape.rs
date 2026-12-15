@@ -21,6 +21,8 @@ pub const MAX_HEIGHT: f32 = 260.0;
 pub const GLOSS_TOP_ALPHA: f32 = 0.7;
 pub const GLOSS_BOTTOM_ALPHA: f32 = 0.08;
 pub const DARK_SHEEN: f32 = 0.25;
+/// How much of the height the gloss band covers, from the top.
+pub const GLOSS_REACH: f32 = 0.45;
 
 /// The alpha of white sheen `alpha` in light or dark mode.
 pub fn sheen_alpha(alpha: f32, dark: bool) -> f32 {
@@ -31,6 +33,27 @@ pub fn sheen_alpha(alpha: f32, dark: bool) -> f32 {
 pub fn max_gloss_alpha(dark: bool) -> f32 {
     sheen_alpha(GLOSS_TOP_ALPHA.max(GLOSS_BOTTOM_ALPHA), dark)
 }
+/// How see-through the face is, as the glass of the other bubbles is: its
+/// opacity at the top and at the bottom. The dark face is more opaque, as the
+/// dark droplet is, so light text stays clear of a bright page behind it.
+pub fn face_alphas(dark: bool) -> (f32, f32) {
+    if dark { (0.96, 0.98) } else { (0.72, 0.82) }
+}
+
+/// The light gathered along the bottom of the face, and how much of the
+/// height it reaches up. It is the tint's pale shade.
+pub const GLOW_REACH: f32 = 0.45;
+pub fn glow_alpha(dark: bool) -> f32 {
+    if dark { 0.30 } else { 0.55 }
+}
+
+/// The deep rim that bends the edge like the rim of a droplet: its opacity and
+/// how far in it fades.
+pub fn rim_alpha(dark: bool) -> f32 {
+    if dark { 0.75 } else { 0.60 }
+}
+pub const RIM_BLUR: f32 = 9.0;
+
 /// Space kept free at the right of each line, so text a little wider than
 /// measured still stays inside the bubble.
 pub const SLACK: f32 = 4.0;
