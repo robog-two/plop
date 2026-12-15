@@ -25,8 +25,7 @@ fn the_notices_name_the_crates_the_runtime_and_the_model() {
     ] {
         assert!(notices.contains(expected), "missing {expected}");
     }
-    // Only used by tests or while building.
-    assert!(!notices.contains("\ntempfile "));
+    // Only used while building. (tempfile is shipped: native-tls uses it on macOS.)
     assert!(!notices.contains("\nproc-macro2 "));
 }
 
