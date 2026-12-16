@@ -22,8 +22,11 @@ pub const MIN_WINDOW_WIDTH: f32 = 360.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 280.0;
 
 /// The size of the handle's own small window, whole points so edges stay sharp.
+/// The artwork is at its top right, with room on the left and bottom for the
+/// soft outline around it to fit.
 pub fn handle_size() -> (f32, f32) {
-    ((ART_WIDTH * ART_SCALE).ceil(), (ART_HEIGHT * ART_SCALE).ceil())
+    let room = crate::decor_raster::OUTLINE_ROOM;
+    ((ART_WIDTH * ART_SCALE).ceil() + room, (ART_HEIGHT * ART_SCALE).ceil() + room)
 }
 
 /// The size the artwork is drawn at inside the handle's window.
@@ -102,7 +105,8 @@ mod tests {
         assert_eq!(h.right(), 800.0 + OVERHANG_RIGHT);
         assert_eq!(h.y, 200.0 - OVERHANG_TOP);
         assert!(h.w >= ART_WIDTH && h.h >= ART_HEIGHT);
-        assert!(h.w - ART_WIDTH < 1.0 && h.h - ART_HEIGHT < 1.0);
+        let room = crate::decor_raster::OUTLINE_ROOM;
+        assert!(h.w - ART_WIDTH - room < 1.0 && h.h - ART_HEIGHT - room < 1.0);
         // The window's corner is under the handle.
         assert!(h.x < 800.0 && h.bottom() > 200.0);
     }

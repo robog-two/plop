@@ -6,9 +6,13 @@
 use crate::decor::{OVERHANG_RIGHT, OVERHANG_TOP};
 
 /// How far the outline reaches past the artwork, in points.
-pub const OUTLINE_WIDTH: f32 = 1.25;
+pub const OUTLINE_WIDTH: f32 = 3.0;
 /// The outline's opacity right next to the artwork. It fades to nothing outward.
 pub const OUTLINE_ALPHA: f32 = 0.4;
+/// The room the picture keeps clear of artwork on its left and bottom so the
+/// whole outline fits, in whole points. The artwork sits at the top right, where
+/// the outline is cut off by the window's edges anyway.
+pub const OUTLINE_ROOM: f32 = OUTLINE_WIDTH.ceil();
 /// The outline is worked out at this many times the display's pixels.
 const WORK: usize = 2;
 
@@ -210,6 +214,43 @@ mod tests {
         assert_eq!(at(&bytes, w, 17, 8), [0, 0, 0, 0]);
         // Left of the art but above the window's top: none.
         assert_eq!(at(&bytes, w, 11, 2), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn outline_is_three_points_wide_and_fades() {
+        assert_eq!(OUTLINE_WIDTH, 3.0);
+        assert_eq!(OUTLINE_ROOM, 3.0);
+        // A 10 point square at the top right of a 40 by 30 point handle: x 30..40, y 0..10.
+        // The window reaches x < 36 and y >= 4, so the ring on its left, at y = 6, is whole.
+        let factor = 2;
+        let (w, h, bytes) = compose(&square(10 * factor), 10 * factor, 10 * factor, factor, 40.0, 30.0, 1.0);
+        assert_eq!((w, h), (40, 30));
+        let row: Vec<u8> = (20..30).map(|x| at(&bytes, w, x, 6)[3]).collect();
+        // Nothing beyond 3 points from the art, then a steady fade up to its edge.
+        assert_eq!(row[..row.len() - 3].iter().copied().max(), Some(0), "{row:?}");
+        assert!(row[row.len() - 3..].windows(2).all(|p| p[0] < p[1]), "{row:?}");
+        // Never more opaque than the cap, even right against the art.
+        let cap = (OUTLINE_ALPHA * 255.0).round() as u8;
+        assert!(bytes.chunks_exact(4).filter(|p| p[3] < 255).all(|p| p[3] <= cap));
+        assert!(*row.last().unwrap() > cap / 2);
+    }
+
+    #[test]
+    fn wider_outline_stays_inside_the_window() {
+        // Art at the top right of a 30 by 30 handle: x 20..30, y 0..10; window x < 26, y >= 4.
+        let (w, _, bytes) = compose(&square(20), 20, 20, 2, 30.0, 30.0, 1.0);
+        // Right of the art and above the window's top: no ring, however wide.
+        assert_eq!(at(&bytes, w, 27, 12)[3], 0);
+        for x in 26..30 {
+            for y in 10..14 {
+                assert_eq!(at(&bytes, w, x, y), [0, 0, 0, 0], "({x},{y})");
+            }
+        }
+        for x in 10..30 {
+            assert!(at(&bytes, w, x, 3)[3] == 0 || x >= 20, "x={x}");
+        }
+        // Below the art but inside the window, the ring is there.
+        assert!(at(&bytes, w, 22, 11)[3] > 0);
     }
 
     #[test]
