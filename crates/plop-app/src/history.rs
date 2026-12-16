@@ -72,6 +72,7 @@ impl Root {
             editor.resend_anchors(cx);
         });
         self.sync_comments(cx);
+        self.refresh_find(cx);
         self.last_search = None;
         self.schedule_search(Duration::ZERO, cx);
         cx.notify();

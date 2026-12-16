@@ -23,7 +23,7 @@ impl UpdateNotice {
 const CARD_WIDTH: f32 = 300.0;
 
 /// Right offset of the notice: at the corner, or left of an open side panel.
-fn right_offset(panel_open: bool) -> f32 {
+pub(crate) fn right_offset(panel_open: bool) -> f32 {
     if panel_open { PANEL_WIDTH + 28.0 } else { 16.0 }
 }
 

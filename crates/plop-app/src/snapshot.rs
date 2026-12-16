@@ -149,6 +149,7 @@ pub fn run_headless() {
     cx.update(|cx| {
         cx.bind_keys(crate::editor::key_bindings());
         cx.bind_keys(crate::comment_field::key_bindings());
+        cx.bind_keys(crate::find_field::key_bindings());
         crate::bind_menu_shortcuts(cx);
         crate::open_document(cx, crate::Wanted::Launch);
     });

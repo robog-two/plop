@@ -128,6 +128,46 @@ pub fn resume_at(range: &Range<usize>, new_len: usize) -> usize {
     range.start + new_len
 }
 
+/// Width of a text field, and of the buttons and the count, in points.
+pub const FIELD_WIDTH: f32 = 150.0;
+pub const BUTTON_WIDTH: f32 = 28.0;
+pub const COUNT_WIDTH: f32 = 72.0;
+pub const PANEL_PAD: f32 = 8.0;
+pub const PANEL_GAP: f32 = 4.0;
+pub const PANEL_HEIGHT: f32 = 40.0;
+/// The room the update notice takes at the bottom right, with a gap above
+/// it. The notice wraps its message, so this is a little more than its height.
+pub const UPDATE_NOTICE_STACK: f32 = 124.0;
+/// How far the status message reaches up from the bottom.
+pub const STATUS_STACK: f32 = 44.0;
+const EDGE: f32 = 16.0;
+
+/// The panel's width. Opening Replace adds a second field, the replace
+/// button and their gaps. In a narrow window it shrinks to fit.
+pub fn panel_width(replace_open: bool, window_width: f32) -> f32 {
+    // Find field, two arrows, count and the R button.
+    let mut parts = 5.0;
+    let mut width = FIELD_WIDTH + BUTTON_WIDTH * 3.0 + COUNT_WIDTH;
+    if replace_open {
+        // The replace field and the plain R button.
+        width += FIELD_WIDTH + BUTTON_WIDTH;
+        parts += 2.0;
+    }
+    (width + PANEL_GAP * (parts - 1.0) + PANEL_PAD * 2.0).min((window_width - EDGE * 2.0).max(0.0))
+}
+
+/// How far the panel's bottom edge is above the window's. It stacks above the
+/// update notice and the status message, which live at the bottom too.
+pub fn bottom_offset(update_notice: bool, status_message: bool) -> f32 {
+    let mut bottom = EDGE;
+    if update_notice {
+        bottom += UPDATE_NOTICE_STACK;
+    } else if status_message {
+        bottom += STATUS_STACK;
+    }
+    bottom
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +295,22 @@ mod tests {
         // Undo brings the old text back, and redo the replaced one.
         assert_eq!(store.undo().unwrap().unwrap().text, before);
         assert_eq!(store.redo().unwrap().unwrap().text, after);
+    }
+
+    #[test]
+    fn replace_makes_the_panel_wider_and_it_fits_narrow_windows() {
+        let small = panel_width(false, 1000.0);
+        let wide = panel_width(true, 1000.0);
+        assert_eq!(wide - small, FIELD_WIDTH + BUTTON_WIDTH + PANEL_GAP * 2.0);
+        assert_eq!(panel_width(true, 300.0), 268.0);
+        assert!(small < wide);
+    }
+
+    #[test]
+    fn the_panel_stacks_above_the_update_notice_and_status() {
+        assert_eq!(bottom_offset(false, false), 16.0);
+        assert!(bottom_offset(true, false) >= 16.0 + UPDATE_NOTICE_STACK);
+        assert!(bottom_offset(false, true) > 16.0);
+        assert_eq!(bottom_offset(true, true), bottom_offset(true, false));
     }
 }

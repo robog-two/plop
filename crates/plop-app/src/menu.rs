@@ -27,6 +27,7 @@ pub enum Command {
     Paste,
     SelectAll,
     RevealCodes,
+    Find,
     CountCharacters,
     CountPages,
     CountWords,
@@ -138,6 +139,7 @@ pub fn keeps_menu_open(command: Command) -> bool {
         | Command::Paste
         | Command::SelectAll
         | Command::RevealCodes
+        | Command::Find
         | Command::CountCharacters
         | Command::CountPages
         | Command::CountWords
@@ -267,6 +269,7 @@ pub fn menus(state: State) -> Vec<Menu> {
                         item("count.words", Command::CountWords, None, state),
                     ],
                 }),
+                item("menu.find", Command::Find, Some("cmd-f"), state),
                 Entry::Separator,
                 item("history.title", Command::DocumentHistory, None, state),
                 item("comments.resolved_title", Command::ResolvedComments, None, state),
@@ -479,7 +482,7 @@ mod tests {
         // Document History is deliberately in both the Edit and View menus.
         assert_eq!(commands.len(), unique.len() + 1);
         assert_eq!(commands.iter().filter(|c| **c == Command::DocumentHistory).count(), 2);
-        assert_eq!(commands.len(), 37);
+        assert_eq!(commands.len(), 38);
     }
 
     #[test]
@@ -499,7 +502,7 @@ mod tests {
         let m = menus(OPEN);
         let view: Vec<_> = items(&m[4]).iter().map(|i| (i.label, i.command, i.shortcut, i.enabled)).collect();
         assert_eq!(
-            view[4..],
+            view[5..],
             [
                 ("history.title", Command::DocumentHistory, None, true),
                 ("comments.resolved_title", Command::ResolvedComments, None, true),
@@ -562,12 +565,23 @@ mod tests {
                     ("count.words", Command::CountWords, None, on),
                 ]
             );
-            assert_eq!(view.entries[2], Entry::Separator);
-            assert!(matches!(&view.entries[3], Entry::Item(i) if i.command == Command::DocumentHistory));
+            assert!(matches!(&view.entries[2], Entry::Item(i) if i.command == Command::Find));
+            assert_eq!(view.entries[3], Entry::Separator);
+            assert!(matches!(&view.entries[4], Entry::Item(i) if i.command == Command::DocumentHistory));
         }
         for c in [Command::CountCharacters, Command::CountPages, Command::CountWords] {
             assert!(!keeps_menu_open(c));
         }
+    }
+
+    #[test]
+    fn find_is_in_the_view_menu_with_cmd_f_and_needs_a_document() {
+        for (state, on) in [(OPEN, true), (NONE, false)] {
+            let view = &menus(state)[4];
+            let find = items(view).into_iter().find(|i| i.command == Command::Find).unwrap();
+            assert_eq!((find.label, find.shortcut, find.enabled, find.checked), ("menu.find", Some("cmd-f"), on, false));
+        }
+        assert!(!keeps_menu_open(Command::Find));
     }
 
     #[test]

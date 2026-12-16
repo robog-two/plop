@@ -200,6 +200,8 @@ pub struct Editor {
     /// The text the open comments are about, as visible offsets, painted
     /// behind the text. The document window keeps them current.
     comment_marks: Vec<Range<usize>>,
+    /// The matches of Find in Document, as visible offsets, lightly marked.
+    find_marks: Vec<Range<usize>>,
     // Adjacent insertions may share an undo step. Other edits are independent.
     pub typing_span: Option<TypingSpan>,
     /// Set while Extract to Bubble edits, so the edit is told apart from typing.
@@ -234,6 +236,7 @@ impl Editor {
             pending: Pending::default(),
             last_format: None,
             comment_marks: Vec::new(),
+            find_marks: Vec::new(),
             typing_span: None,
             extracting: false,
             theme,
@@ -310,6 +313,42 @@ impl Editor {
             self.announce_format(cx);
             cx.notify();
         }
+    }
+
+    /// Sets the matches of Find in Document to mark lightly.
+    pub fn set_find_marks(&mut self, marks: Vec<Range<usize>>, cx: &mut Context<Self>) {
+        if self.find_marks != marks {
+            self.find_marks = marks;
+            cx.notify();
+        }
+    }
+
+    /// Selects a visible range, as a match of Find in Document, and scrolls
+    /// it into view. Ranges that are not on character boundaries are ignored.
+    pub fn select_range(&mut self, range: Range<usize>, window: &Window, cx: &mut Context<Self>) {
+        let vis = &self.doc.vis;
+        if range.end > vis.len() || !vis.is_char_boundary(range.start) || !vis.is_char_boundary(range.end) {
+            return;
+        }
+        self.sel = range;
+        self.reversed = false;
+        self.caret_below = false;
+        self.goal_x = None;
+        self.keep_cursor_visible = true;
+        self.pending = pending::after(self.pending, PendingEvent::Moved);
+        self.announce_format(cx);
+        window.notify_text_selection_changed(&self.focus);
+        cx.notify();
+    }
+
+    /// Replaces a visible range through the normal edit path, so the edit is
+    /// saved as its own history step and the comments and bubbles follow it
+    /// like they follow typing. The caret ends after the new text.
+    pub fn replace_range(&mut self, range: Range<usize>, text: &str, window: &Window, cx: &mut Context<Self>) {
+        if range.end > self.doc.vis.len() {
+            return;
+        }
+        self.replace(range, text, false, PendingEvent::Pasted, window, cx);
     }
 
     /// Tells the app when the menu checkmarks would change.
@@ -1110,6 +1149,7 @@ struct Prepaint {
 
 /// How strongly the theme's comment color marks commented text.
 const COMMENT_MARK_ALPHA: f32 = 0.35;
+const FIND_MARK_ALPHA: f32 = 0.22;
 
 fn hsla_of(c: tags::Rgb) -> Hsla {
     rgb(((c.0 as u32) << 16) | ((c.1 as u32) << 8) | c.2 as u32).into()
@@ -1300,7 +1340,8 @@ impl Element for EditorElement {
             // Commented text, behind the selection. Revealed codes have other
             // offsets, and an empty paragraph has no text to mark.
             if let (false, Some(line)) = (editor.doc.reveal, &p.line) {
-                for mark in &editor.comment_marks {
+                let lists = [(&editor.comment_marks, theme.comment.opacity(COMMENT_MARK_ALPHA)), (&editor.find_marks, theme.bar.opacity(FIND_MARK_ALPHA))];
+                for (mark, color) in lists.iter().flat_map(|(list, color)| list.iter().map(move |m| (m, *color))) {
                     let (lo, hi) = (mark.start.max(p.vis.start), mark.end.min(p.vis.end));
                     if lo >= hi || !editor.doc.vis.is_char_boundary(lo) || !editor.doc.vis.is_char_boundary(hi) {
                         continue;
@@ -1319,7 +1360,7 @@ impl Element for EditorElement {
                                 point(bounds.left() + p.indent + px(span.x0), y0 + px(span.y)),
                                 size(px(span.x1 - span.x0), p.line_height),
                             ),
-                            theme.comment.opacity(COMMENT_MARK_ALPHA),
+                            color,
                         ));
                     }
                 }

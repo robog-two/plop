@@ -9,6 +9,8 @@ mod decor_window;
 mod decor_window;
 mod editor;
 mod exporting;
+mod find_field;
+mod find_panel;
 #[cfg(all(test, feature = "snapshot"))]
 mod format_check;
 #[cfg(target_os = "macos")]
@@ -65,7 +67,7 @@ use plop_store::{Store, StoreError};
 use plop_app::strings::{t, tf};
 use theme::Theme;
 
-actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, ResolvedComments, BubbledText, Open, ExportMarkdown, ExportPdf, CountCharacters, CountPages, CountWords, Sources, Undo, Redo, AddComment, ReplyToComment, ResolveComment, ExtractToBubble]);
+actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, ResolvedComments, BubbledText, Open, ExportMarkdown, ExportPdf, CountCharacters, CountPages, CountWords, FindInDocument, Sources, Undo, Redo, AddComment, ReplyToComment, ResolveComment, ExtractToBubble]);
 
 /// A period belongs to this undo step and leaves no step open for the next key.
 fn extend_typing(burst: &mut Option<(Instant, usize)>, span: Option<editor::TypingSpan>, now: Instant) -> bool {
@@ -131,6 +133,15 @@ pub struct Root {
     /// Takes the keys while a comment or a reply is being written. The bubble
     /// shows the text.
     field: Entity<CommentField>,
+    /// The keys and text of the Find in Document panel, which keeps its text while closed.
+    find: Entity<find_field::FindField>,
+    find_open: bool,
+    /// The replace field is open.
+    find_replace: bool,
+    /// The matches of the search text in the visible text, and the one selected.
+    find_matches: Vec<std::ops::Range<usize>>,
+    find_current: Option<usize>,
+    find_fade: plop_app::transition::Transition,
     comment_text: String,
     /// The comments changed and are not yet in the package.
     comments_dirty: bool,
@@ -320,6 +331,16 @@ impl Root {
             FieldEvent::Cancel => this.end_draft(false, window, cx),
         })
         .detach();
+        let find = cx.new(find_field::FindField::new);
+        cx.subscribe_in(&find, window, |this, _, event: &find_field::FindEvent, window, cx| match event {
+            find_field::FindEvent::Query => this.search_changed(window, cx),
+            find_field::FindEvent::Redraw => cx.notify(),
+            find_field::FindEvent::Step(way) => this.step_find(*way, window, cx),
+            find_field::FindEvent::Replace => this.replace_current(window, cx),
+            find_field::FindEvent::Switch => this.switch_find(window, cx),
+            find_field::FindEvent::Close => this.close_find(window, cx),
+        })
+        .detach();
         // Clicking in the document while writing posts what was typed. Switching
         // to another app only takes the keyboard for a while, and the field waits.
         let field_focus = field.read(cx).focus().clone();
@@ -483,7 +504,7 @@ impl Root {
         } else {
             None
         };
-        let root = Root {
+        let mut root = Root {
             id: cx.entity_id(),
             ns_window: platform::ns_window(window),
             editor,
@@ -522,6 +543,12 @@ impl Root {
             index_failures: Vec::new(),
             comments,
             field,
+            find,
+            find_open: false,
+            find_replace: false,
+            find_matches: Vec::new(),
+            find_current: None,
+            find_fade: Default::default(),
             comment_text,
             comments_dirty: false,
             bubbled,
@@ -530,6 +557,14 @@ impl Root {
             status_shown: String::new(),
         };
         root.register(window.window_handle(), cx);
+        // Development snapshots can show the Find panel: 1 for Find, 2 with Replace open.
+        #[cfg(feature = "snapshot")]
+        if let Ok(mode) = std::env::var("PLOP_SNAPSHOT_FIND") {
+            root.find.update(cx, |f, _| f.set_texts("the", "that"));
+            root.find_open = true;
+            root.find_replace = mode == "2";
+            root.refresh_find(cx);
+        }
         root
     }
 
@@ -826,6 +861,7 @@ impl Root {
         let extend = extend_typing(&mut self.burst, self.editor.read(cx).typing_span, now);
         self.send_text(extend, cx);
         self.sync_comments(cx);
+        self.refresh_find(cx);
         // Bubbles return one second after the last edit, with passages found
         // for the new text.
         self.last_key = Some(Instant::now());
@@ -1454,6 +1490,7 @@ impl Render for Root {
         }
         let status = self.status_overlay(theme, window, cx);
         let update_notice = self.update_popup(theme, window, cx);
+        let find_panel = self.find_panel(theme, window, cx);
         div()
             .size_full()
             .flex()
@@ -1462,6 +1499,7 @@ impl Render for Root {
             .font(plop_app::fonts::default_font())
             .text_color(theme.text)
             .on_action(cx.listener(|this, _: &Sources, _, cx| this.open_sources(cx)))
+            .on_action(cx.listener(|this, _: &FindInDocument, window, cx| this.open_find(window, cx)))
             .relative()
             .on_key_down(cx.listener(Self::update_escape))
             .on_action(cx.listener(|this, _: &MoveTo, _, cx| {
@@ -1530,7 +1568,9 @@ impl Render for Root {
             .children(self.resolved_popup(theme, cx))
             .children(self.bubbled_popup(theme, cx))
             .children(update_notice)
+            .children(find_panel)
             .child(self.field.clone())
+            .child(self.find.clone())
     }
 }
 
@@ -1556,6 +1596,7 @@ fn action_for(command: Command) -> Box<dyn Action> {
         Command::CountCharacters => Box::new(CountCharacters),
         Command::CountPages => Box::new(CountPages),
         Command::CountWords => Box::new(CountWords),
+        Command::Find => Box::new(FindInDocument),
         Command::Sources => Box::new(Sources),
         Command::Undo => Box::new(Undo),
         Command::Redo => Box::new(Redo),
@@ -1958,6 +1999,7 @@ fn main() {
     app.run(|cx: &mut App| {
         cx.bind_keys(editor::key_bindings());
         cx.bind_keys(comment_field::key_bindings());
+        cx.bind_keys(find_field::key_bindings());
         bind_menu_shortcuts(cx);
         // The panel opens after this update, when GPUI holds no borrow.
         cx.on_action(|_: &About, cx| {
