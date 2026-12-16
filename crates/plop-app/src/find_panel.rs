@@ -275,6 +275,10 @@ impl Root {
                             if phase != DispatchPhase::Capture || event.pressed_button != Some(MouseButton::Left) {
                                 return;
                             }
+                            // Only the field being dragged maps the pointer, with its own origin and scroll.
+                            if entity.read(cx).dragging() != Some(which) {
+                                return;
+                            }
                             let x = event.position.x - area.get().origin.x;
                             entity.update(cx, |f, cx| {
                                 let scroll = f.scroll[slot].get();
