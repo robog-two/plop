@@ -1,3 +1,3 @@
-## What's new in 0.4.6
+## What's new in 0.4.7
 
-- The blue bubbles that show related passages from your other documents are back. They had stopped appearing in 0.4.5.
+- You can now export a document as a Word document (.docx) or an OpenDocument Text file (.odt). Find both under File, then Export.
