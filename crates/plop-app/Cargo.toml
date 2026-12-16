@@ -33,6 +33,9 @@ image = { version = "0.25", default-features = false }
 # bundled web roots, macOS verifies certificates with the system.
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 serde_json = "1"
+# Packages for the Word and OpenDocument exports (see export/docx.rs and odt.rs).
+# The same build as plop-index uses, so Cargo.lock gains nothing.
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [features]
 # Lets the app draw its own window to a PNG file (PLOP_SNAPSHOT=path), using
@@ -41,6 +44,8 @@ snapshot = ["image/png", "gpui/test-support", "gpui_platform/test-support", "dep
 
 [dev-dependencies]
 tempfile = "3"
+# Checks that exported XML is well formed.
+quick-xml = "0.41"
 # Draws the decor SVGs in a test, as GPUI does. Already built for GPUI.
 resvg = { version = "0.49", default-features = false }
 

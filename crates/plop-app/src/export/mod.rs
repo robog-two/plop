@@ -2,8 +2,10 @@
 //! touches the document, its package or its save state: every function takes
 //! the raw text and returns or writes something new.
 
+pub mod docx;
 pub mod file;
 pub mod markdown;
+pub mod odt;
 #[cfg(target_os = "macos")]
 pub mod pdf;
 // Other platforms cannot lay out a PDF yet; see pdf_other.rs.
@@ -18,6 +20,25 @@ use crate::tags::{self, Rgb};
 pub const PAGE_MARGIN: f64 = 72.0;
 /// The size of body text in a PDF, in points.
 pub const PAGE_BODY_SIZE: f64 = 12.0;
+
+/// Text made safe for XML content or an attribute value. Characters XML cannot
+/// hold at all are dropped.
+pub(crate) fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(c),
+            c if (c as u32) < 0x20 || c == '\u{fffe}' || c == '\u{ffff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 /// A stretch of one line with one style.
 #[derive(Clone, Debug, PartialEq, Eq)]
