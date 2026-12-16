@@ -140,6 +140,10 @@ pub struct Root {
     find_open: bool,
     /// The replace field is open.
     find_replace: bool,
+    /// Where the panel was drawn last (right, bottom, width), for outside clicks.
+    find_right: f32,
+    find_bottom: f32,
+    find_width: f32,
     /// The matches of the search text in the visible text, and the one selected.
     find_matches: Vec<std::ops::Range<usize>>,
     find_current: Option<usize>,
@@ -553,6 +557,9 @@ impl Root {
             find,
             find_open: false,
             find_replace: false,
+            find_right: 0.0,
+            find_bottom: 0.0,
+            find_width: 0.0,
             find_matches: Vec::new(),
             find_current: None,
             find_fade: Default::default(),
@@ -1515,6 +1522,7 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &Sources, _, cx| this.open_sources(cx)))
             .on_action(cx.listener(|this, _: &FindInDocument, window, cx| this.open_find(window, cx)))
             .relative()
+            .capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| this.press_outside_find(event.position, window, cx)))
             .on_key_down(cx.listener(Self::update_escape))
             .on_action(cx.listener(|this, _: &MoveTo, _, cx| {
                 if !sample_mode() && !this.moving { this.prompt_move(cx); }

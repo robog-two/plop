@@ -212,6 +212,16 @@ pub fn bottom_offset(update_notice: bool, status_message: bool) -> f32 {
     bottom
 }
 
+/// Whether a click at `(x, y)` lands on the panel, which sits `right` and
+/// `bottom` away from the window's right and bottom edges. Edges count as
+/// inside, so a click on the border does not close the panel.
+pub fn click_on_panel(point: (f32, f32), window: (f32, f32), right: f32, bottom: f32, width: f32) -> bool {
+    let (x, y) = point;
+    let left = window.0 - right - width;
+    let top = window.1 - bottom - PANEL_HEIGHT;
+    x >= left && x <= window.0 - right && y >= top && y <= window.1 - bottom
+}
+
 #[cfg(test)]
 mod tests {
     /// Every character is 10 wide.
@@ -413,5 +423,19 @@ mod tests {
         assert!(bottom_offset(true, false) >= 16.0 + UPDATE_NOTICE_STACK);
         assert!(bottom_offset(false, true) > 16.0);
         assert_eq!(bottom_offset(true, true), bottom_offset(true, false));
+    }
+
+    #[test]
+    fn clicks_on_the_panel_are_inside() {
+        // 800x600 window, panel 300 wide, 20 from the right and 20 from the bottom.
+        let on = |p| click_on_panel(p, (800.0, 600.0), 20.0, 20.0, 300.0);
+        assert!(on((600.0, 560.0)));
+        assert!(on((480.0, 540.0)));
+        assert!(on((780.0, 580.0)));
+        assert!(!on((479.0, 560.0)));
+        assert!(!on((600.0, 539.0)));
+        assert!(!on((790.0, 560.0)));
+        assert!(!on((600.0, 590.0)));
+        assert!(!on((10.0, 10.0)));
     }
 }

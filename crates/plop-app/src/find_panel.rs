@@ -140,6 +140,26 @@ impl Root {
         cx.notify();
     }
 
+    /// A press anywhere in the window closes the panel unless it lands on the
+    /// panel. The press goes on to its target, so the click that closes the
+    /// panel also places the caret.
+    pub(crate) fn press_outside_find(&mut self, position: gpui::Point<Pixels>, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        if !self.find_open {
+            return;
+        }
+        let size = window.viewport_size();
+        let inside = find::click_on_panel(
+            (position.x.into(), position.y.into()),
+            (size.width.into(), size.height.into()),
+            self.find_right,
+            self.find_bottom,
+            self.find_width,
+        );
+        if !inside {
+            self.close_find(window, cx);
+        }
+    }
+
     /// Finds the matches again in the document as it is now. The current
     /// match is the one that is selected, if any.
     pub(crate) fn refresh_find(&mut self, cx: &mut gpui::Context<Self>) {
@@ -359,15 +379,18 @@ impl Root {
         };
         let chevron_size = (4.5, 9.0);
         let replace_open = self.find_replace;
+        let right = update_popup::right_offset(panel_open);
+        let width = find::panel_width(replace_open, !label.is_empty(), window_width);
+        (self.find_right, self.find_bottom, self.find_width) = (right, bottom, width);
         Some(
             div()
                 .id("find-panel")
                 .role(Role::Group)
                 .aria_label(t("find.panel_label"))
                 .absolute()
-                .right(px(update_popup::right_offset(panel_open)))
+                .right(px(right))
                 .bottom(px(bottom))
-                .w(px(find::panel_width(replace_open, !label.is_empty(), window_width)))
+                .w(px(width))
                 .h(px(find::PANEL_HEIGHT))
                 .occlude()
                 .opacity(progress)
