@@ -309,6 +309,10 @@ impl Root {
             if matches!(event, EditorEvent::Key | EditorEvent::Extracted) {
                 this.edited(cx);
             }
+            if matches!(event, EditorEvent::Revealed) {
+                this.refresh_find(cx);
+                return;
+            }
             let Some(hub) = this.hub.clone() else { return };
             match event {
                 EditorEvent::Key => hub.update(cx, |h, cx| h.key_pressed(cx)),
@@ -320,7 +324,7 @@ impl Root {
                     hub.update(cx, |h, cx| h.set_anchors(anchors.clone(), cx));
                     this.scrolled(cx);
                 }
-                EditorEvent::Format(_) => {}
+                EditorEvent::Format(_) | EditorEvent::Revealed => {}
             }
         })
         .detach();

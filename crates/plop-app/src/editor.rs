@@ -71,6 +71,8 @@ pub enum EditorEvent {
     Anchors(Anchors),
     /// What the menu should show for the caret or selection changed.
     Format(Format),
+    /// Reveal Codes was toggled, so the visible text changed under Find.
+    Revealed,
 }
 
 /// Paragraph positions are relative to the unscrolled document. A scroll
@@ -326,8 +328,7 @@ impl Editor {
     /// Selects a visible range, as a match of Find in Document, and scrolls
     /// it into view. Ranges that are not on character boundaries are ignored.
     pub fn select_range(&mut self, range: Range<usize>, window: &Window, cx: &mut Context<Self>) {
-        let vis = &self.doc.vis;
-        if range.end > vis.len() || !vis.is_char_boundary(range.start) || !vis.is_char_boundary(range.end) {
+        if !plop_app::find::range_on_boundaries(&self.doc.vis, &range) {
             return;
         }
         self.sel = range;
@@ -345,7 +346,7 @@ impl Editor {
     /// saved as its own history step and the comments and bubbles follow it
     /// like they follow typing. The caret ends after the new text.
     pub fn replace_range(&mut self, range: Range<usize>, text: &str, window: &Window, cx: &mut Context<Self>) {
-        if range.end > self.doc.vis.len() {
+        if !plop_app::find::range_on_boundaries(&self.doc.vis, &range) {
             return;
         }
         self.replace(range, text, false, PendingEvent::Pasted, window, cx);
@@ -763,6 +764,7 @@ impl Editor {
         self.keep_cursor_visible = true;
         self.pending = pending::after(self.pending, PendingEvent::Reset);
         self.announce_format(cx);
+        cx.emit(EditorEvent::Revealed);
         window.notify_text_input_changed(&self.focus);
         cx.notify();
     }

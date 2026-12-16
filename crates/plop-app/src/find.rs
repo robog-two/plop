@@ -7,6 +7,12 @@ use std::ops::Range;
 use crate::strings::{t, tf};
 use crate::tags::Doc;
 
+/// Whether `range` is a valid span of `text`: inside it and on character
+/// boundaries at both ends.
+pub fn range_on_boundaries(text: &str, range: &Range<usize>) -> bool {
+    range.start <= range.end && range.end <= text.len() && text.is_char_boundary(range.start) && text.is_char_boundary(range.end)
+}
+
 /// Every non-overlapping match of `query` in `text`, left to right. Case is
 /// folded per character with Unicode lowercasing, so "STRASSE" does not match
 /// "straße" but "ÉCOLE" matches "école". A match always starts and ends on a
@@ -172,6 +178,18 @@ pub fn bottom_offset(update_notice: bool, status_message: bool) -> f32 {
 mod tests {
     use super::*;
     use crate::tags;
+
+    #[test]
+    fn range_boundaries_are_checked() {
+        let text = "aé b"; // é is two bytes: 1..3
+        assert!(range_on_boundaries(text, &(0..4)));
+        assert!(range_on_boundaries(text, &(1..3)));
+        assert!(!range_on_boundaries(text, &(2..2)));
+        assert!(!range_on_boundaries(text, &(1..2)));
+        assert!(!range_on_boundaries(text, &(2..4)));
+        assert!(!range_on_boundaries(text, &(0..9)));
+        assert!(!range_on_boundaries(text, &(3..1)));
+    }
 
     #[test]
     fn empty_query_and_no_match() {
