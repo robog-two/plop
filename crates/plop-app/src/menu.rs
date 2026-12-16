@@ -30,6 +30,8 @@ pub enum Command {
     SelectAll,
     RevealCodes,
     Find,
+    /// Underline spelling and grammar problems in this document.
+    SpellingGrammar,
     CountCharacters,
     CountPages,
     CountWords,
@@ -90,6 +92,8 @@ pub struct Format {
     pub selection: bool,
     /// The caret or selection lies inside the text of an open comment.
     pub in_comment: bool,
+    /// Spelling and grammar errors are underlined in this document.
+    pub proofing: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -144,6 +148,7 @@ pub fn keeps_menu_open(command: Command) -> bool {
         | Command::SelectAll
         | Command::RevealCodes
         | Command::Find
+        | Command::SpellingGrammar
         | Command::CountCharacters
         | Command::CountPages
         | Command::CountWords
@@ -183,6 +188,7 @@ fn item(label: &'static str, command: Command, shortcut: Option<&'static str>, s
             Command::BodyText => f.heading == Some(0),
             Command::BulletedList => f.list == Some(ListKind::Bullet),
             Command::NumberedList => f.list == Some(ListKind::Number),
+            Command::SpellingGrammar => f.proofing,
             _ => false,
         };
     Entry::Item(Item { label, command, shortcut, enabled, checked })
@@ -276,6 +282,7 @@ pub fn menus(state: State) -> Vec<Menu> {
                     ],
                 }),
                 item("menu.find", Command::Find, Some("cmd-f"), state),
+                item("menu.spelling_grammar", Command::SpellingGrammar, None, state),
                 Entry::Separator,
                 item("history.title", Command::DocumentHistory, None, state),
                 item("comments.resolved_title", Command::ResolvedComments, None, state),
@@ -409,8 +416,8 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    const OPEN: State = State { document_open: true, format: Format { enabled: true, bold: false, italic: false, heading: Some(0), list: Some(ListKind::None), selection: false, in_comment: false } };
-    const NONE: State = State { document_open: false, format: Format { enabled: false, bold: false, italic: false, heading: None, list: None, selection: false, in_comment: false } };
+    const OPEN: State = State { document_open: true, format: Format { enabled: true, bold: false, italic: false, heading: Some(0), list: Some(ListKind::None), selection: false, in_comment: false, proofing: false } };
+    const NONE: State = State { document_open: false, format: Format { enabled: false, bold: false, italic: false, heading: None, list: None, selection: false, in_comment: false, proofing: false } };
 
     fn find(menus: &[Menu], command: Command) -> Item {
         menus.iter().flat_map(items).find(|i| i.command == command).cloned().unwrap()
@@ -488,7 +495,27 @@ mod tests {
         // Document History is deliberately in both the Edit and View menus.
         assert_eq!(commands.len(), unique.len() + 1);
         assert_eq!(commands.iter().filter(|c| **c == Command::DocumentHistory).count(), 2);
-        assert_eq!(commands.len(), 40);
+        assert_eq!(commands.len(), 41);
+    }
+
+    #[test]
+    fn spelling_and_grammar_is_a_check_item_in_the_view_menu_after_find() {
+        let m = menus(OPEN);
+        let view: Vec<_> = items(&m[4]).iter().map(|i| i.command).collect();
+        let find = view.iter().position(|c| *c == Command::Find).unwrap();
+        assert_eq!(view[find + 1], Command::SpellingGrammar);
+        for (on, checked) in [(false, false), (true, true)] {
+            let state = State { format: Format { proofing: on, ..OPEN.format }, ..OPEN };
+            let item = items(&menus(state)[4]).into_iter().find(|i| i.command == Command::SpellingGrammar).cloned().unwrap();
+            assert_eq!((item.label, item.enabled, item.checked), ("menu.spelling_grammar", true, checked));
+        }
+    }
+
+    #[test]
+    fn spelling_and_grammar_needs_a_document_and_is_not_checked_without_one() {
+        let state = State { format: Format { proofing: true, ..NONE.format }, ..NONE };
+        let item = items(&menus(state)[4]).into_iter().find(|i| i.command == Command::SpellingGrammar).cloned().unwrap();
+        assert!(!item.enabled && !item.checked);
     }
 
     #[test]
@@ -508,7 +535,7 @@ mod tests {
         let m = menus(OPEN);
         let view: Vec<_> = items(&m[4]).iter().map(|i| (i.label, i.command, i.shortcut, i.enabled)).collect();
         assert_eq!(
-            view[5..],
+            view[6..],
             [
                 ("history.title", Command::DocumentHistory, None, true),
                 ("comments.resolved_title", Command::ResolvedComments, None, true),
@@ -574,8 +601,9 @@ mod tests {
                 ]
             );
             assert!(matches!(&view.entries[2], Entry::Item(i) if i.command == Command::Find));
-            assert_eq!(view.entries[3], Entry::Separator);
-            assert!(matches!(&view.entries[4], Entry::Item(i) if i.command == Command::DocumentHistory));
+            assert!(matches!(&view.entries[3], Entry::Item(i) if i.command == Command::SpellingGrammar));
+            assert_eq!(view.entries[4], Entry::Separator);
+            assert!(matches!(&view.entries[5], Entry::Item(i) if i.command == Command::DocumentHistory));
         }
         for c in [Command::CountCharacters, Command::CountPages, Command::CountWords] {
             assert!(!keeps_menu_open(c));
@@ -740,7 +768,7 @@ mod tests {
 
     #[test]
     fn format_items_follow_the_format_state() {
-        let state = State { document_open: true, format: Format { enabled: true, bold: true, italic: false, heading: Some(2), list: Some(ListKind::None), selection: false, in_comment: false } };
+        let state = State { document_open: true, format: Format { enabled: true, bold: true, italic: false, heading: Some(2), list: Some(ListKind::None), selection: false, in_comment: false, proofing: false } };
         let checked: Vec<_> = format_items(state).iter().filter(|i| i.checked).map(|i| i.command).collect();
         assert_eq!(checked, vec![Command::Bold, Command::Heading(2)]);
         assert!(format_items(state).iter().all(|i| i.enabled));
@@ -757,7 +785,7 @@ mod tests {
 
     #[test]
     fn format_items_are_disabled_and_unchecked_while_codes_are_revealed() {
-        let state = State { document_open: true, format: Format { enabled: false, bold: true, italic: true, heading: Some(1), list: Some(ListKind::None), selection: false, in_comment: false } };
+        let state = State { document_open: true, format: Format { enabled: false, bold: true, italic: true, heading: Some(1), list: Some(ListKind::None), selection: false, in_comment: false, proofing: false } };
         for i in format_items(state) {
             assert!(!i.enabled && !i.checked, "{:?}", i.command);
         }
@@ -823,14 +851,14 @@ mod tests {
 
     #[test]
     fn the_context_menu_checks_the_current_style() {
-        let state = State { document_open: true, format: Format { enabled: true, bold: true, italic: false, heading: Some(2), list: Some(ListKind::None), selection: false, in_comment: false } };
+        let state = State { document_open: true, format: Format { enabled: true, bold: true, italic: false, heading: Some(2), list: Some(ListKind::None), selection: false, in_comment: false, proofing: false } };
         let checked: Vec<_> = context(true, true, state).iter().filter(|i| i.checked).map(|i| i.command).collect();
         assert_eq!(checked, vec![Command::Bold, Command::Heading(2)]);
     }
 
     #[test]
     fn style_items_are_disabled_while_codes_are_revealed_but_clipboard_items_stay() {
-        let state = State { document_open: true, format: Format { enabled: false, bold: true, italic: true, heading: Some(1), list: Some(ListKind::None), selection: false, in_comment: false } };
+        let state = State { document_open: true, format: Format { enabled: false, bold: true, italic: true, heading: Some(1), list: Some(ListKind::None), selection: false, in_comment: false, proofing: false } };
         for i in context(true, true, state) {
             // Add Comment and Extract to Bubble need a selection in the state, which this one lacks.
             let style = matches!(i.command, Command::Bold | Command::Italic | Command::Heading(_) | Command::BodyText | Command::BulletedList | Command::NumberedList | Command::AddComment | Command::ExtractToBubble);

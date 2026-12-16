@@ -79,6 +79,7 @@ pub fn format_for(state: StyleState, pending: Pending, caret: bool, reveal: bool
         list: state.list,
         selection: false,
         in_comment: false,
+        proofing: false,
     }
 }
 

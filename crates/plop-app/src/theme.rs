@@ -33,9 +33,23 @@ pub struct Theme {
     pub comment_glow: Hsla,
     pub idea_edge: Hsla,
     pub idea_glow: Hsla,
+    /// The squiggle under any problem that is not a misspelling: the blue of
+    /// the related-text bubbles (their rim in light, their glow in dark).
+    pub grammar: Hsla,
+}
+
+/// A bubble palette color, which is kept as three numbers, as a color.
+fn bubble_blue(c: &[f32; 3]) -> Hsla {
+    Rgba { r: c[0], g: c[1], b: c[2], a: 1.0 }.into()
 }
 
 impl Theme {
+    /// The squiggle color for a problem: the brand purple of the logo for a
+    /// misspelling, the bubble blue for anything else.
+    pub fn squiggle(&self, spelling: bool) -> Hsla {
+        if spelling { self.bar } else { self.grammar }
+    }
+
     /// The theme for a window. For development snapshots, PLOP_APPEARANCE
     /// set to dark or light decides instead of the system.
     pub fn current(window: &gpui::Window) -> Theme {
@@ -75,6 +89,7 @@ impl Theme {
                 comment_glow: h(rgb(0xd9b43a)),
                 idea_edge: h(rgb(0x8a56d6)),
                 idea_glow: h(rgb(0xb48cf0)),
+                grammar: bubble_blue(&plop_app::droplet::DARK.glow),
             }
         } else {
             Theme {
@@ -99,6 +114,7 @@ impl Theme {
                 comment_glow: h(rgb(0xfff3a0)),
                 idea_edge: h(rgb(0xa86be0)),
                 idea_glow: h(rgb(0xf0dcff)),
+                grammar: bubble_blue(&plop_app::droplet::LIGHT.edge),
             }
         }
     }
@@ -119,6 +135,21 @@ mod tests {
     fn contrast(a: Hsla, b: Hsla) -> f32 {
         let (la, lb) = (luminance(a), luminance(b));
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn squiggles_are_visible_on_the_page_and_tell_spelling_from_grammar() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let theme = Theme::for_appearance(appearance);
+            for spelling in [true, false] {
+                let ratio = contrast(theme.squiggle(spelling), theme.background);
+                assert!(ratio >= 2.0, "{appearance:?} spelling={spelling}: squiggle contrast {ratio:.2} is below 2.0");
+            }
+            assert_eq!(theme.squiggle(true), theme.bar);
+            assert_ne!(theme.squiggle(true), theme.squiggle(false));
+            // Blue (0.55 to 0.62 in turns) apart from the brand purple.
+            assert!((0.5..=0.65).contains(&theme.grammar.h), "{appearance:?}: hue {:.3} is not blue", theme.grammar.h);
+        }
     }
 
     #[test]
