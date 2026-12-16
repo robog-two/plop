@@ -309,8 +309,23 @@ pub fn child_change(is_child: bool, visible: bool) -> ChildChange {
 /// Whether the platform must be told about a bubble this frame: when its
 /// visibility changed, or when it should be shown and its window is not a
 /// child, so the hub's flag can never stay out of step with the window.
-fn needs_platform_visibility(flag: bool, want: bool, is_child: bool) -> bool {
-    flag != want || (want && !is_child)
+fn needs_platform_visibility(flag: bool, want: Presence, is_child: bool) -> bool {
+    flag != want.shown || want.child != is_child
+}
+
+/// What a bubble's window should be: seen or not, and a child of the document
+/// window or not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Presence {
+    pub shown: bool,
+    pub child: bool,
+}
+
+/// A bubble whose place is in the document is a child, even before it is
+/// shown: its window must be on screen to draw the pictures it waits for. One
+/// parked far away is not, so a capture does not stretch to it.
+pub fn presence(shown: bool, member: bool) -> Presence {
+    Presence { shown, child: shown || member }
 }
 
 impl BubbleHub {
@@ -401,7 +416,7 @@ impl BubbleHub {
                     let ns = handle.update(cx, |_, window, cx| platform::ns_window(window).map(|ns| (ns, cx.entity_id()))).ok().flatten();
                     if let (Some((ns, view_id)), Some(parent)) = (ns, parent_ns) {
                         platform::attach_bubble(ns, parent);
-                        platform::set_visible(ns, false);
+                        platform::set_visible(ns, presence(false, false));
                         hub.update(cx, |h, cx| {
                             // The bubble was just attached and is still hidden, so it is
                             // not a child window yet; it becomes one when first shown.
@@ -1106,10 +1121,11 @@ impl BubbleHub {
                     App::notify(cx, id);
                 }
             }
-            if needs_platform_visibility(b.visible, visible, platform::is_child(ns)) {
+            let presence = presence(visible, member[i]);
+            if needs_platform_visibility(b.visible, presence, platform::is_child(ns)) {
                 let changed = visible != b.visible;
                 b.visible = visible;
-                platform::set_visible(ns, visible);
+                platform::set_visible(ns, presence);
                 if visible && changed {
                     // A bubble added as a child lands in front of the others.
                     self.raised = None;
@@ -1880,11 +1896,19 @@ mod tests {
 
     #[test]
     fn a_shown_bubble_that_is_not_a_child_is_added_again() {
-        assert!(needs_platform_visibility(true, true, false));
-        assert!(needs_platform_visibility(false, true, false));
-        assert!(needs_platform_visibility(true, false, true));
-        assert!(!needs_platform_visibility(true, true, true));
-        assert!(!needs_platform_visibility(false, false, false));
+        let shown = presence(true, true);
+        assert!(needs_platform_visibility(true, shown, false));
+        assert!(needs_platform_visibility(false, shown, false));
+        assert!(!needs_platform_visibility(true, shown, true));
+        assert!(!needs_platform_visibility(false, presence(false, false), false));
+        assert!(needs_platform_visibility(false, presence(false, false), true));
+    }
+
+    #[test]
+    fn a_bubble_in_the_document_is_a_child_before_it_is_shown_so_it_can_draw() {
+        assert_eq!(presence(false, true), Presence { shown: false, child: true });
+        assert_eq!(presence(false, false), Presence { shown: false, child: false });
+        assert_eq!(presence(true, false).child, true);
     }
 
     #[test]

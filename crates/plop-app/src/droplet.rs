@@ -445,4 +445,16 @@ mod tests {
         assert_eq!(highlight_of(&o, -0.9, 0.9, &LIGHT)[3], 0.0);
         assert!(highlight_of(&o, 0.0, -0.5, &LIGHT)[3] > 0.1);
     }
+
+    /// FNV-1a of the bytes of a circle droplet, taken from the 0.4.4 renderer.
+    fn fnv(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(1469598103934665603u64, |h, &b| (h ^ b as u64).wrapping_mul(1099511628211))
+    }
+
+    #[test]
+    fn the_circle_droplet_is_byte_for_byte_the_one_of_0_4_4() {
+        let text: Vec<u8> = (0..24 * 24 * 4).map(|i| (i * 7 % 251) as u8).collect();
+        assert_eq!(fnv(&render(&text, 24, 40, &LIGHT)), 0xb6e0f99fd9729b51);
+        assert_eq!(fnv(&render(&text, 24, 40, &YELLOW_LIGHT)), 0xf496b028dc7c3634);
+    }
 }

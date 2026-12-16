@@ -48,7 +48,7 @@ pub fn is_child(_window: NsWindow) -> bool {
     false
 }
 
-pub fn set_visible(_window: NsWindow, _visible: bool) {}
+pub fn set_visible(_window: NsWindow, _visible: crate::bubbles::Presence) {}
 pub fn reduce_transparency() -> bool {
     false
 }

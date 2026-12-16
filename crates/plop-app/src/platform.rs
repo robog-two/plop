@@ -93,7 +93,7 @@ struct Pending {
     redraw_on_resize: bool,
     window: usize,
     frame: Option<Rect>,
-    visible: Option<bool>,
+    visible: Option<crate::bubbles::Presence>,
 }
 
 thread_local! {
@@ -161,7 +161,7 @@ fn resize_bubble(window: NsWindow, rect: &Rect) {
 /// Adds a request to the list. A window already on the list keeps one entry
 /// holding the latest frame and the latest visibility. Returns true when the
 /// request started a new entry.
-fn merge(list: &mut Vec<Pending>, window: usize, frame: Option<Rect>, visible: Option<bool>) -> bool {
+fn merge(list: &mut Vec<Pending>, window: usize, frame: Option<Rect>, visible: Option<crate::bubbles::Presence>) -> bool {
     match list.iter_mut().find(|e| e.window == window) {
         Some(entry) => {
             entry.frame = frame.or(entry.frame);
@@ -175,7 +175,7 @@ fn merge(list: &mut Vec<Pending>, window: usize, frame: Option<Rect>, visible: O
     }
 }
 
-fn queue(window: NsWindow, frame: Option<Rect>, visible: Option<bool>) {
+fn queue(window: NsWindow, frame: Option<Rect>, visible: Option<crate::bubbles::Presence>) {
     let first = PENDING.with(|p| {
         let mut p = p.borrow_mut();
         let was_empty = p.is_empty();
@@ -458,10 +458,11 @@ pub fn close(window: NsWindow) {
     }
 }
 
-/// Hides a bubble without closing it. A hidden bubble ignores the mouse.
+/// Shows or hides a bubble without closing it, and adds it to or takes it out
+/// of its parent's children. A hidden bubble ignores the mouse.
 /// If the window has a frame change waiting, this waits with it, so a window
 /// is never shown at the wrong size.
-pub fn set_visible(window: NsWindow, visible: bool) {
+pub fn set_visible(window: NsWindow, visible: crate::bubbles::Presence) {
     let waiting = PENDING.with(|p| p.borrow().iter().any(|e| e.window == window as usize));
     if waiting {
         queue(window, None, Some(visible));
@@ -481,12 +482,13 @@ pub fn is_child(window: NsWindow) -> bool {
 /// A hidden bubble is taken out of its parent's children and made transparent.
 /// A capture of the window covers the window and all its child windows, so a
 /// hidden child, even a transparent one, would stretch the picture.
-fn set_visible_now(window: NsWindow, visible: bool) {
+fn set_visible_now(window: NsWindow, presence: crate::bubbles::Presence) {
     unsafe {
         let parent: *mut AnyObject = msg_send![window, parentWindow];
         let attached = !parent.is_null();
         let owner = BUBBLE_PARENTS.with(|m| m.borrow().get(&(window as usize)).copied()).map_or(parent, |p| p as *mut AnyObject);
-        let change = crate::bubbles::child_change(attached, visible);
+        let visible = presence.shown;
+        let change = crate::bubbles::child_change(attached, presence.child);
         if change == crate::bubbles::ChildChange::Remove && attached {
             // The window stays ordered in, only transparent: ordering it out
             // would stop GPUI's display link and a later add would not bring
@@ -1142,8 +1144,8 @@ mod tests {
     fn visibility_waits_with_the_frame_and_does_not_erase_it() {
         let mut list = Vec::new();
         merge(&mut list, 1, Some(Rect::new(0.0, 0.0, 10.0, 10.0)), None);
-        merge(&mut list, 1, None, Some(true));
+        merge(&mut list, 1, None, Some(crate::bubbles::Presence { shown: true, child: true }));
         assert_eq!(list[0].frame, Some(Rect::new(0.0, 0.0, 10.0, 10.0)));
-        assert_eq!(list[0].visible, Some(true));
+        assert_eq!(list[0].visible, Some(crate::bubbles::Presence { shown: true, child: true }));
     }
 }
