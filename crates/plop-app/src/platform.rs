@@ -394,13 +394,25 @@ pub fn attach_bubble(bubble: NsWindow, parent: NsWindow) {
         let _: () = msg_send![bubble, setOpaque: Bool::NO];
         let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
         let _: () = msg_send![bubble, setBackgroundColor: clear];
-        let _: () = msg_send![parent, addChildWindow: bubble, ordered: NS_WINDOW_ABOVE];
+        // A bubble starts hidden, so it is not a child yet: `set_visible`
+        // adds it when it is first shown.
+        BUBBLE_PARENTS.with(|m| m.borrow_mut().insert(bubble as usize, parent as usize));
     }
+}
+
+thread_local! {
+    /// The window each bubble belongs to, kept while the bubble is not a child.
+    static BUBBLE_PARENTS: std::cell::RefCell<std::collections::HashMap<usize, usize>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// The hub tracks the front child, avoiding a WindowServer order query on hover.
 pub fn raise_above(window: NsWindow, parent: NsWindow) {
     unsafe {
+        // A hidden bubble is not a child; it is added when it is shown.
+        let current: *mut AnyObject = msg_send![window, parentWindow];
+        if current.is_null() {
+            return;
+        }
         let _: () = msg_send![parent, removeChildWindow: window];
         let _: () = msg_send![parent, addChildWindow: window, ordered: NS_WINDOW_ABOVE];
     }
@@ -435,6 +447,7 @@ pub fn close(window: NsWindow) {
             let _: () = msg_send![parent, removeChildWindow: window];
         }
         let _: () = msg_send![window, close];
+        BUBBLE_PARENTS.with(|m| m.borrow_mut().remove(&(window as usize)));
     }
 }
 
@@ -450,10 +463,24 @@ pub fn set_visible(window: NsWindow, visible: bool) {
     }
 }
 
+/// A hidden bubble is taken out of its parent's children and off the screen.
+/// A capture of the window covers the window and all its child windows, so a
+/// hidden child, even a transparent one, would stretch the picture.
 fn set_visible_now(window: NsWindow, visible: bool) {
     unsafe {
+        let parent: *mut AnyObject = msg_send![window, parentWindow];
+        let attached = !parent.is_null();
+        let owner = BUBBLE_PARENTS.with(|m| m.borrow().get(&(window as usize)).copied()).map_or(parent, |p| p as *mut AnyObject);
+        let change = crate::bubbles::child_change(attached, visible);
+        if change == crate::bubbles::ChildChange::Remove && attached {
+            let _: () = msg_send![owner, removeChildWindow: window];
+            let _: () = msg_send![window, orderOut: std::ptr::null_mut::<AnyObject>()];
+        }
         let _: () = msg_send![window, setAlphaValue: if visible { 1.0f64 } else { 0.0f64 }];
         let _: () = msg_send![window, setIgnoresMouseEvents: Bool::new(!visible)];
+        if change == crate::bubbles::ChildChange::Add && !owner.is_null() {
+            let _: () = msg_send![owner, addChildWindow: window, ordered: NS_WINDOW_ABOVE];
+        }
     }
 }
 

@@ -288,6 +288,24 @@ fn parked(index: usize) -> Vec2 {
     Vec2::new(-100_000.0, -100_000.0 + 100.0 * index as f32)
 }
 
+/// What to do with a bubble's window as a child of the document window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildChange {
+    Add,
+    Remove,
+    Keep,
+}
+
+/// Only a bubble that is shown is a child window. A window capture covers the
+/// window and every child, so a hidden bubble must not be one.
+pub fn child_change(is_child: bool, visible: bool) -> ChildChange {
+    match (is_child, visible) {
+        (false, true) => ChildChange::Add,
+        (true, false) => ChildChange::Remove,
+        _ => ChildChange::Keep,
+    }
+}
+
 impl BubbleHub {
     fn new() -> Self {
         let sample = sample_mode();
@@ -960,12 +978,10 @@ impl BubbleHub {
             m.set_text_spans(&spans);
         }
         m.set_rests(&rests);
-        let moved = g.window.filter(|w| w.w == window.w && w.h == window.h).map(|w| Vec2::new(window.x - w.x, window.y - w.y));
         let parent_changed = g.window != Some(window);
         g.window = Some(window);
-        if let Some(delta) = moved.filter(|d| d.len() > 0.0) {
-            m.shifted(Shift::Window, delta);
-        }
+        // The window moving shifts the rests and nothing else: a bubble keeps
+        // its offset to the window at once, with no trail behind it.
         let scrolled = std::mem::take(&mut g.scroll);
         if open && scrolled != 0.0 {
             m.shifted(Shift::Scroll, Vec2::new(0.0, scrolled));
@@ -1077,6 +1093,10 @@ impl BubbleHub {
             if visible != b.visible {
                 b.visible = visible;
                 platform::set_visible(ns, visible);
+                if visible {
+                    // A bubble added as a child lands in front of the others.
+                    self.raised = None;
+                }
             }
         }
         self.sync_states(&member, now);
@@ -1835,6 +1855,14 @@ mod tests {
         let mut new = anchors(0..2, 10.);
         new.rows = old.rows[..2].into();
         assert_eq!(scroll_delta(&old, &new), 0.);
+    }
+
+    #[test]
+    fn only_shown_bubbles_are_children() {
+        assert_eq!(child_change(false, true), ChildChange::Add);
+        assert_eq!(child_change(true, false), ChildChange::Remove);
+        assert_eq!(child_change(true, true), ChildChange::Keep);
+        assert_eq!(child_change(false, false), ChildChange::Keep);
     }
 
     #[test]

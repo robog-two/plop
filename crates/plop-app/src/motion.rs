@@ -112,11 +112,6 @@ pub fn pop_extra(t: f32) -> f32 {
     POP_OVERSHOOT * (-a * t).exp() * (wd * t).sin() / peak
 }
 
-/// Window drag: share of each move that the bubble stays behind. Higher
-/// makes a longer, floatier trail.
-pub const WINDOW_LAG_GAIN: f32 = 0.35;
-/// Window drag: the furthest a bubble trails behind, in points.
-pub const WINDOW_LAG_MAX: f32 = 28.0;
 /// Scrolling: share of each scroll step that the bubble stays behind. Lower
 /// than the window value, so a bubble stays tied to its paragraph.
 pub const SCROLL_LAG_GAIN: f32 = 0.12;
@@ -194,8 +189,6 @@ pub struct Motion {
 /// Which kind of movement shifted the resting places.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shift {
-    /// The document window moved. macOS moves child windows with it.
-    Window,
     /// The text scrolled inside the window.
     Scroll,
 }
@@ -533,15 +526,13 @@ impl Motion {
 
     /// The resting places moved by `delta` on screen (the caller also passes
     /// the new places to `set_rests`). The bubbles keep their screen position
-    /// in part and trail behind. For `Window`, macOS has already moved the
-    /// child windows by `delta`, so call this once per move event and place the
-    /// bubbles from `position()` afterward; nothing else may add the move.
+    /// in part and trail behind. The document window moving is not a shift:
+    /// bubbles stay exactly with it.
     pub fn shifted(&mut self, kind: Shift, delta: Vec2) {
         if self.reduce_motion {
             return;
         }
         let (gain, cap) = match kind {
-            Shift::Window => (WINDOW_LAG_GAIN, WINDOW_LAG_MAX),
             Shift::Scroll => (SCROLL_LAG_GAIN, SCROLL_LAG_MAX),
         };
         for b in &mut self.bodies {
@@ -812,33 +803,26 @@ mod tests {
     }
 
     #[test]
-    fn window_move_trails_then_returns_without_a_double_move() {
+    fn window_move_keeps_the_bubble_exactly_with_the_window() {
         let mut m = Motion::new(1);
         m.set_rests(&[at(100.0, 100.0)]);
         m.step(ms(16));
-        // The window moved 50 right: new rest, and macOS moved the bubble too.
+        // The window moved 50 right: the bubble is there at once, with no trail.
         m.set_rests(&[at(150.0, 100.0)]);
-        m.shifted(Shift::Window, at(50.0, 0.0));
-        let shown = m.position(0).x;
-        assert!((shown - (150.0 - 50.0 * WINDOW_LAG_GAIN)).abs() < 1e-4);
-        assert!(shown < 150.0 && shown > 100.0);
-        for _ in 0..120 {
-            m.step(ms(16));
-        }
+        assert_eq!(m.position(0), at(150.0, 100.0));
+        m.step(ms(16));
         assert_eq!(m.position(0), at(150.0, 100.0));
     }
 
     #[test]
-    fn scroll_is_tighter_than_window_and_trail_is_capped() {
-        let trail = |kind, d| {
+    fn scroll_trail_is_capped() {
+        let trail = |kind: Shift, d| {
             let mut m = Motion::new(1);
             m.set_rests(&[at(0.0, 0.0)]);
             m.step(ms(16));
             m.shifted(kind, at(0.0, d));
             m.offset(0).len()
         };
-        assert!(trail(Shift::Scroll, 30.0) < trail(Shift::Window, 30.0));
-        assert!((trail(Shift::Window, 10000.0) - WINDOW_LAG_MAX).abs() < 1e-3);
         assert!((trail(Shift::Scroll, 10000.0) - SCROLL_LAG_MAX).abs() < 1e-3);
     }
 
@@ -847,11 +831,11 @@ mod tests {
         let mut m = Motion::new(2);
         m.set_rests(&[at(0.0, 0.0), at(0.0, 80.0)]);
         m.set_state(1, State::Open);
-        m.shifted(Shift::Window, at(40.0, 0.0));
+        m.shifted(Shift::Scroll, at(40.0, 0.0));
         assert_eq!(m.offset(1), Vec2::ZERO);
         m.set_reduce_motion(true);
         m.step(ms(16));
-        m.shifted(Shift::Window, at(40.0, 0.0));
+        m.shifted(Shift::Scroll, at(40.0, 0.0));
         assert_eq!(m.offset(0), Vec2::ZERO);
     }
 
@@ -876,7 +860,7 @@ mod tests {
         }
         // Kicked into the avoided rectangle, it is pushed out at once.
         m.set_rests(&[at(100.0, 100.0)]);
-        m.shifted(Shift::Window, at(-60.0, 0.0));
+        m.shifted(Shift::Scroll, at(-60.0, 0.0));
         assert!(!rect(&m, 0).intersects(&handle));
         assert!(bounds.contains_rect(&rect(&m, 0)));
         for _ in 0..100 {
@@ -898,7 +882,7 @@ mod tests {
             }
         }
         // A window drag that pushes them together also keeps them apart.
-        m.shifted(Shift::Window, at(40.0, 0.0));
+        m.shifted(Shift::Scroll, at(40.0, 0.0));
         for (i, j) in [(0, 1), (1, 2)] {
             assert!(!rect(&m, i).intersects(&rect(&m, j)));
         }
