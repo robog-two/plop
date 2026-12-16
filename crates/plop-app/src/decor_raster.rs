@@ -4,7 +4,10 @@
 //! plain geometric mask, and the result is averaged down to the display's own
 //! pixels, so every edge is smooth at any scale. The ring is not feathered: it is
 //! fully opaque white, antialiased only at its edge like any vector shape.
-//! Pixels are premultiplied BGRA bytes, as GPUI's images are. All of it is pure.
+//! Pixels are straight (non-premultiplied) BGRA bytes, as GPUI's SVG renderer
+//! returns them and its Metal pipeline blends them. Colour is weighted by alpha
+//! internally (laying the ring under the art, averaging a block), then divided
+//! by the final alpha again. All of it is pure.
 
 use crate::decor::{OVERHANG_RIGHT, OVERHANG_TOP};
 
@@ -28,7 +31,7 @@ pub fn span_coverage(start: f32, size: f32, lo: f32, hi: f32) -> f32 {
     ((start + size).min(hi) - start.max(lo)).max(0.0) / size
 }
 
-/// A premultiplied BGRA picture `w` by `h` pixels, drawn `factor` times larger
+/// A straight-alpha BGRA picture `w` by `h` pixels, drawn `factor` times larger
 /// than display pixels, that is placed against the top right of the big grid.
 pub struct Raster<'a> {
     pub bytes: &'a [u8],
@@ -49,7 +52,7 @@ impl Raster<'_> {
     }
 }
 
-/// The handle's picture in display pixels, as (width, height, premultiplied
+/// The handle's picture in display pixels, as (width, height, straight-alpha
 /// BGRA bytes). `art` and `ring` are drawn `factor` times larger than the
 /// display's pixels (`factor` is at least 1), both against the top right of a
 /// handle of `w_pt` by `h_pt` points on a display with `scale` pixels to the
@@ -66,6 +69,7 @@ pub fn compose(art: &Raster, ring: &Raster, factor: usize, w_pt: f32, h_pt: f32,
     let mut bytes = Vec::with_capacity(dw * dh * 4);
     for dy in 0..dh {
         for dx in 0..dw {
+            // Alpha-weighted colour (b, g, r) and alpha, summed over the block.
             let mut sum = [0.0f32; 4];
             for by in 0..factor {
                 let y = dy * factor + by;
@@ -76,12 +80,19 @@ pub fn compose(art: &Raster, ring: &Raster, factor: usize, w_pt: f32, h_pt: f32,
                     let cover = cover_y * cover_x[x];
                     let r = if cover > 0.0 { ring.at(big_w, x, y) } else { [0.0; 4] };
                     // The ring under the artwork: only what the artwork leaves shows.
-                    for k in 0..4 {
-                        sum[k] += a[k] + (1.0 - a[3]) * r[k] * cover;
+                    let ring_a = r[3] * cover;
+                    for k in 0..3 {
+                        sum[k] += a[k] * a[3] + (1.0 - a[3]) * r[k] * ring_a;
                     }
+                    sum[3] += a[3] + (1.0 - a[3]) * ring_a;
                 }
             }
-            bytes.extend(sum.map(|v| ((v * norm).clamp(0.0, 1.0) * 255.0).round() as u8));
+            let alpha = sum[3] * norm;
+            for k in 0..3 {
+                let c = if alpha > 0.0 { sum[k] * norm / alpha } else { 0.0 };
+                bytes.push((c.clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+            bytes.push((alpha.clamp(0.0, 1.0) * 255.0).round() as u8);
         }
     }
     (dw, dh, bytes)
@@ -220,8 +231,45 @@ mod tests {
         let partial: Vec<_> = row.iter().filter(|p| p[3] != 0 && p[3] != 255).collect();
         assert_eq!(partial.len(), 1, "{row:?}");
         assert_eq!(partial[0][3], 128);
-        // Premultiplied white: colour equals alpha.
-        assert_eq!(partial[0][0], partial[0][3]);
+        // Straight alpha: white at partial alpha, not grey.
+        assert_eq!(partial[0][..3], [255; 3]);
+    }
+
+    #[test]
+    fn ring_edge_pixel_is_white_not_grey() {
+        // Same half covered ring edge as above: every partial pixel is pure white.
+        let f = 2;
+        let art = block(10 * f, 10 * f, (0, 0, 10 * f, 10 * f), PURPLE);
+        let ring = block(40 * f, 30 * f, (55, 0, 40 * f - 55, 13 * f), [255; 4]);
+        let (w, _, bytes) = compose(
+            &Raster { bytes: &art, w: 10 * f, h: 10 * f },
+            &Raster { bytes: &ring, w: 40 * f, h: 30 * f },
+            f,
+            40.0,
+            30.0,
+            1.0,
+        );
+        let edge = at(&bytes, w, 27, 6);
+        assert!(edge[3] > 0 && edge[3] < 255, "{edge:?}");
+        assert_eq!(edge[..3], [255; 3], "{edge:?}");
+        // The interior of the ring is exactly opaque white.
+        assert_eq!(at(&bytes, w, 29, 6), WHITE);
+    }
+
+    #[test]
+    fn half_covered_art_keeps_its_colour() {
+        // Half the sub-pixels of a block are art, half clear.
+        let art = block(4, 4, (0, 0, 2, 4), PURPLE);
+        let (w, _, bytes) = compose(&Raster { bytes: &art, w: 4, h: 4 }, &Raster { bytes: &[], w: 0, h: 0 }, 4, 1.0, 1.0, 1.0);
+        let p = at(&bytes, w, 0, 0);
+        assert_eq!(p, [200, 40, 120, 128]);
+    }
+
+    #[test]
+    fn averaging_clear_with_opaque_does_not_darken() {
+        let art = block(2, 2, (0, 0, 1, 2), [10, 200, 90, 255]);
+        let (w, _, bytes) = compose(&Raster { bytes: &art, w: 2, h: 2 }, &Raster { bytes: &[], w: 0, h: 0 }, 2, 1.0, 1.0, 1.0);
+        assert_eq!(at(&bytes, w, 0, 0), [10, 200, 90, 128]);
     }
 
     #[test]
@@ -283,7 +331,8 @@ mod tests {
     }
 
     /// The real SVGs drawn as GPUI draws them (its renderer doubles the scale
-    /// it is given), converted to premultiplied BGRA.
+    /// it is given), converted to straight-alpha BGRA exactly like GPUI's
+    /// `swap_rgba_pa_to_bgra`: swap red and blue, divide colour by alpha.
     fn render_svg(svg: &[u8], scale: f32) -> (Vec<u8>, usize, usize) {
         let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).unwrap();
         let k = scale * 4.0 * 2.0;
@@ -294,6 +343,12 @@ mod tests {
         let mut bytes = pixmap.take();
         for p in bytes.chunks_exact_mut(4) {
             p.swap(0, 2);
+            let a = p[3] as u32;
+            if a > 0 && a < 255 {
+                for c in &mut p[..3] {
+                    *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
         }
         (bytes, w as usize, h as usize)
     }
@@ -321,8 +376,7 @@ mod tests {
     fn real_ring_is_solid_white_and_clipped() {
         for scale in [1.0, 2.0] {
             let (w, h, bytes) = real(scale);
-            let (left, top, right, bottom) = window_bounds(w as f32 / scale, h as f32 / scale);
-            let _ = (left, bottom);
+            let (_, top, right, _) = window_bounds(w as f32 / scale, h as f32 / scale);
             let mut whites = 0;
             for y in 0..h {
                 for x in 0..w {
@@ -345,8 +399,8 @@ mod tests {
                 for (name, bg) in [("808080", [128u8, 128, 128]), ("202020", [32, 32, 32]), ("f4f0e8", [244, 240, 232])] {
                     let mut pm = resvg::tiny_skia::Pixmap::new(w as u32, h as u32).unwrap();
                     for (i, p) in bytes.chunks_exact(4).enumerate() {
-                        let inv = 255 - p[3] as u32;
-                        let c = |k: usize, v: u8| (v as u32 + bg[k] as u32 * inv / 255).min(255) as u8;
+                        let a = p[3] as u32;
+                        let c = |k: usize, v: u8| ((v as u32 * a + bg[k] as u32 * (255 - a) + 127) / 255) as u8;
                         pm.data_mut()[i * 4..][..4].copy_from_slice(&[c(0, p[2]), c(1, p[1]), c(2, p[0]), 255]);
                     }
                     pm.save_png(format!("{dir}/ring-{scale}x-{name}.png")).unwrap();
