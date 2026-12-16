@@ -43,6 +43,9 @@ impl Checker {
         }
         let document = Document::new_curated(paragraph, &PlainEnglish);
         let mut lints = self.group.lint(&document);
+        // A "sentence is long" note would underline a whole sentence, and
+        // win over the misspelled word inside it.
+        lints.retain(|lint| lint.lint_kind != LintKind::Readability);
         harper_core::remove_overlaps(&mut lints);
         let chars = char_starts(paragraph);
         let mut out: Vec<Finding> = lints
@@ -88,6 +91,15 @@ mod tests {
         let found = checker.check(text);
         let word = found.iter().find(|f| &text[f.range.clone()] == "speling").expect("spelling error");
         assert!(word.spelling);
+    }
+
+    #[test]
+    fn a_misspelling_inside_a_very_long_sentence_is_still_found() {
+        let mut checker = Checker::new();
+        let text = format!("This sentance {}and it goes on.", "is long and winding and ".repeat(40));
+        let found = checker.check(&text);
+        assert!(found.iter().any(|f| f.spelling && &text[f.range.clone()] == "sentance"));
+        assert!(found.iter().all(|f| f.range.len() < 100), "no lint marks the whole sentence");
     }
 
     #[test]
