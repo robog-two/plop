@@ -396,8 +396,10 @@ impl BubbleHub {
                         platform::attach_bubble(ns, parent);
                         platform::set_visible(ns, false);
                         hub.update(cx, |h, cx| {
-                            // The window handle is attached after this and sits above
-                            // every bubble, so none counts as raised until it is brought forward.
+                            // The bubble was just attached and is still hidden, so it is
+                            // not a child window yet; it becomes one when first shown.
+                            // The window handle sits above the bubbles that are children,
+                            // so no bubble counts as raised until one is brought forward.
                             h.raised = None;
                             h.bubbles[index].view_id = Some(view_id);
                             h.bubbles[index].window = Some(ns);
@@ -494,6 +496,13 @@ impl BubbleHub {
     #[cfg(feature = "snapshot")]
     pub fn card_slot(&self, kind: CardKind) -> Option<usize> {
         (BUBBLE_COUNT..self.bubbles.len()).find(|&i| self.bubbles[i].comment.as_ref().is_some_and(|f| f.card.kind == kind))
+    }
+
+    /// Puts a bubble on the other side of the page, for the snapshots.
+    #[cfg(feature = "snapshot")]
+    pub fn set_side(&mut self, index: usize, side: Side, cx: &mut Context<Self>) {
+        self.bubbles[index].side = side;
+        self.apply(cx);
     }
 
     /// Gives a bubble another passage, for the snapshots.
@@ -1178,8 +1187,10 @@ impl BubbleView {
         }];
         // Draw the flat text at twice the scale, so shrinking it is smooth.
         let flat = glass::rasterize(DROPLET_CANVAS, DROPLET_CANVAS, scale * 2.0, &blocks)?;
-        let text = lens::lens_bubble(&flat, diameter);
-        let image = glass::to_image(droplet::render(&text, diameter, side, &pal), side, side)?;
+        // A comment's droplet has one bottom corner pinched into a small tail.
+        let outline = bubble_shape::Outline::new(key.pinch, METRICS.size / 2.0);
+        let text = lens::lens_outline(&flat, diameter, &outline);
+        let image = glass::to_image(droplet::render_outlined(&text, diameter, side, &pal, &outline), side, side)?;
         RASTER_NANOS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         RASTER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(image)
@@ -1253,7 +1264,7 @@ impl BubbleView {
         let hub = self.hub.clone();
         let index = self.index;
         let m = margin();
-        let (p, active, populated, passage, layout, rect, open_rect, frame, native, scale, opacity, comment) = {
+        let (p, side, active, populated, passage, layout, rect, open_rect, frame, native, scale, opacity, comment) = {
             let h = hub.read(cx);
             let b = &h.bubbles[index];
             if self.revision != b.revision {
@@ -1263,7 +1274,7 @@ impl BubbleView {
                 self.pictures_task = None;
             }
             let active = b.frozen.is_none() && b.anim.active(h.now_ms());
-            (h.progress(index), active, b.active, b.passage.clone(), b.layout.clone(), b.rect, b.open_rect, b.frame, b.window, b.scale, b.opacity, b.comment.clone())
+            (h.progress(index), b.side, active, b.active, b.passage.clone(), b.layout.clone(), b.rect, b.open_rect, b.frame, b.window, b.scale, b.opacity, b.comment.clone())
         };
         // The change is driven by the display's own frames, not by a timer.
         if active {
@@ -1276,7 +1287,7 @@ impl BubbleView {
         }
         if let Some(face) = comment {
             let max_h = hub.read(cx).card_max_height.min(bubble_shape::MAX_HEIGHT);
-            return self.build_comment(window, theme, &face, max_h, p, (rect, open_rect, frame, native), (scale, opacity), hub);
+            return self.build_comment(window, theme, &face, side, max_h, p, (rect, open_rect, frame, native), (scale, opacity), hub);
         }
         if populated {
             let key = GlassKey::new(theme.dark, reduce_transparency, window.scale_factor());
@@ -1395,7 +1406,7 @@ impl BubbleView {
     }
 
     /// A comment bubble: a yellow droplet that grows into a card with the
-    /// comment and its replies as live text. Its bottom left corner is cinched.
+    /// comment and its replies as live text. Its bottom corner away from the page is cinched, on both the card and the droplet.
     /// An extracted bubble is drawn the same way in violet, with its text and
     /// Copy and Dismiss, and with every corner rounded alike.
     #[allow(clippy::too_many_arguments)]
@@ -1404,6 +1415,7 @@ impl BubbleView {
         window: &mut gpui::Window,
         theme: Theme,
         face: &CommentFace,
+        side: Side,
         max_h: f32,
         p: f32,
         (rect, open_rect, frame, native): (Rect, Rect, Rect, Option<NsWindow>),
@@ -1436,7 +1448,7 @@ impl BubbleView {
         let (c_edge, c_glow) = if idea { (theme.idea_edge, theme.idea_glow) } else { (theme.comment_edge, theme.comment_glow) };
         // The face is see-through, tinted yellow or violet, like the glass of the other bubbles.
         let (alpha_top, alpha_bottom) = bubble_shape::face_alphas(theme.dark);
-        let r = if idea { bubble_shape::plain_radii(fw, fh, usual) } else { bubble_shape::comment_radii(fw, fh, usual) };
+        let r = if idea { bubble_shape::plain_radii(fw, fh, usual) } else { bubble_shape::comment_radii(fw, fh, usual, side) };
         let (hover_hub, reply_hub, resolve_hub) = (hub.clone(), hub.clone(), hub.clone());
         let scroll_hub = hub;
         // At rest the bubble is the same fisheye glass droplet as the other
@@ -1444,7 +1456,8 @@ impl BubbleView {
         let tint = if idea { droplet::Tint::Violet } else { droplet::Tint::Yellow };
         let rest_text = face.card.body.clone();
         let droplet_picture = (look.droplet > 0.0).then(|| {
-            let key = GlassKey::new(theme.dark, solid_glass, window.scale_factor());
+            let pinch = if idea { bubble_shape::Pinch::None } else { bubble_shape::Pinch::away_from_page(side) };
+            let key = GlassKey::new(theme.dark, solid_glass, window.scale_factor()).pinched(pinch);
             let want = (tint, rest_text.clone(), key);
             let mut cached = self.comment_droplet.borrow_mut();
             if cached.as_ref().map(|(k, _)| k) != Some(&want) {

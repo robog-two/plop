@@ -65,6 +65,12 @@ fn render_demo(handle: WindowHandle<Root>, hub: Entity<BubbleHub>, path: String,
         for (name, kind) in [("comment", Some(CardKind::Comment)), ("extracted", Some(CardKind::Idea)), ("related", None)] {
             let slot = cx.update(|cx| kind.map_or(Some(1), |k| hub.read(cx).card_slot(k)));
             let Some(slot) = slot else { continue };
+            // PLOP_SNAPSHOT_SIDE=left or right draws the bubble on that side of the page.
+            match std::env::var("PLOP_SNAPSHOT_SIDE").as_deref() {
+                Ok("left") => cx.update(|cx| hub.update(cx, |h, cx| h.set_side(slot, plop_app::bubble_layout::Side::Left, cx))),
+                Ok("right") => cx.update(|cx| hub.update(cx, |h, cx| h.set_side(slot, plop_app::bubble_layout::Side::Right, cx))),
+                _ => {}
+            }
             // Open, then minimized to the glass droplet, then part way between.
             for (suffix, p) in [("", 1.0), (".min", 0.0), (".mid", 0.3)] {
                 cx.update(|cx| hub.update(cx, |h, cx| h.freeze(slot, Some(p), cx)));
