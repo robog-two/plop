@@ -6,7 +6,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::docx::docx;
 use super::markdown::markdown;
+use super::odt::odt;
 use super::pdf::{pdf, Paper};
 use crate::strings::{t, tf};
 
@@ -14,6 +16,8 @@ use crate::strings::{t, tf};
 pub enum Kind {
     Markdown,
     Pdf,
+    Docx,
+    Odt,
 }
 
 impl Kind {
@@ -21,6 +25,8 @@ impl Kind {
         match self {
             Kind::Markdown => "md",
             Kind::Pdf => "pdf",
+            Kind::Docx => "docx",
+            Kind::Odt => "odt",
         }
     }
 
@@ -83,6 +89,8 @@ pub fn export(raw: &str, chosen: &Path, kind: Kind) -> Result<(), String> {
     let bytes = match kind {
         Kind::Markdown => markdown(raw).into_bytes(),
         Kind::Pdf => pdf(raw, Paper::current()).ok_or_else(|| failed(&path, &t("export.no_pdf")))?,
+        Kind::Docx => docx(raw).map_err(|problem| failed(&path, &problem))?,
+        Kind::Odt => odt(raw),
     };
     replace_file(&path, &bytes)
         .map_err(|error| failed(&path, &tf("problem.disk", &[("detail", &error.to_string())])))
@@ -102,6 +110,8 @@ mod tests {
     fn the_suggested_name_is_the_title_with_the_ending() {
         assert_eq!(suggested_name("My essay", Kind::Markdown), "My essay.md");
         assert_eq!(suggested_name("Notes v1.2", Kind::Pdf), "Notes v1.2.pdf");
+        assert_eq!(suggested_name("My essay", Kind::Docx), "My essay.docx");
+        assert_eq!(suggested_name("My essay", Kind::Odt), "My essay.odt");
     }
 
     #[test]
@@ -112,6 +122,17 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.path().join("a.md")).unwrap(), "# T\n");
         assert!(fs::read(dir.path().join("a.pdf")).unwrap().starts_with(b"%PDF"));
         assert_eq!(files(dir.path()), ["a.md", "a.pdf"]);
+    }
+
+    #[test]
+    fn word_and_opendocument_files_are_written_with_their_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        export("x", &dir.path().join("a"), Kind::Docx).unwrap();
+        export("x", &dir.path().join("b.ODT"), Kind::Odt).unwrap();
+        assert_eq!(files(dir.path()), ["a.docx", "b.ODT"]);
+        assert!(fs::read(dir.path().join("a.docx")).unwrap().starts_with(b"PK"));
+        assert_eq!(target(Path::new("/x/a.docx"), Kind::Docx).unwrap(), Path::new("/x/a.docx"));
+        assert_eq!(target(Path::new("/x/a.odt"), Kind::Docx).unwrap(), Path::new("/x/a.odt.docx"));
     }
 
     #[test]

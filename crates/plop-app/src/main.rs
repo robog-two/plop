@@ -67,7 +67,7 @@ use plop_store::{Store, StoreError};
 use plop_app::strings::{t, tf};
 use theme::Theme;
 
-actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, ResolvedComments, BubbledText, Open, ExportMarkdown, ExportPdf, CountCharacters, CountPages, CountWords, FindInDocument, Sources, Undo, Redo, AddComment, ReplyToComment, ResolveComment, ExtractToBubble]);
+actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, ResolvedComments, BubbledText, Open, ExportMarkdown, ExportPdf, ExportDocx, ExportOdt, CountCharacters, CountPages, CountWords, FindInDocument, Sources, Undo, Redo, AddComment, ReplyToComment, ResolveComment, ExtractToBubble]);
 
 /// A period belongs to this undo step and leaves no step open for the next key.
 fn extend_typing(burst: &mut Option<(Instant, usize)>, span: Option<editor::TypingSpan>, now: Instant) -> bool {
@@ -1553,6 +1553,8 @@ impl Render for Root {
             }))
             .on_action(cx.listener(|this, _: &ExportMarkdown, _, cx| this.export(Kind::Markdown, cx)))
             .on_action(cx.listener(|this, _: &ExportPdf, _, cx| this.export(Kind::Pdf, cx)))
+            .on_action(cx.listener(|this, _: &ExportDocx, _, cx| this.export(Kind::Docx, cx)))
+            .on_action(cx.listener(|this, _: &ExportOdt, _, cx| this.export(Kind::Odt, cx)))
             .on_action(cx.listener(|this, _: &CountCharacters, _, cx| this.show_count(plop_app::count::characters_message, plop_app::count::characters, cx)))
             .on_action(cx.listener(|this, _: &CountPages, _, cx| {
                 this.show_count(plop_app::count::pages_message, |raw| plop_app::count::pages_estimate(raw, plop_app::export::pdf::Paper::current()), cx)
@@ -1615,6 +1617,8 @@ fn action_for(command: Command) -> Box<dyn Action> {
         Command::Open => Box::new(Open),
         Command::ExportMarkdown => Box::new(ExportMarkdown),
         Command::ExportPdf => Box::new(ExportPdf),
+        Command::ExportDocx => Box::new(ExportDocx),
+        Command::ExportOdt => Box::new(ExportOdt),
         Command::CountCharacters => Box::new(CountCharacters),
         Command::CountPages => Box::new(CountPages),
         Command::CountWords => Box::new(CountWords),

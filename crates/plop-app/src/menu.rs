@@ -19,6 +19,8 @@ pub enum Command {
     Open,
     ExportMarkdown,
     ExportPdf,
+    ExportDocx,
+    ExportOdt,
     Sources,
     Undo,
     Redo,
@@ -131,6 +133,8 @@ pub fn keeps_menu_open(command: Command) -> bool {
         | Command::Open
         | Command::ExportMarkdown
         | Command::ExportPdf
+        | Command::ExportDocx
+        | Command::ExportOdt
         | Command::Sources
         | Command::Undo
         | Command::Redo
@@ -208,6 +212,8 @@ pub fn menus(state: State) -> Vec<Menu> {
                     entries: vec![
                         item("file.export_markdown", Command::ExportMarkdown, None, state),
                         item("file.export_pdf", Command::ExportPdf, None, state),
+                        item("file.export_docx", Command::ExportDocx, None, state),
+                        item("file.export_odt", Command::ExportOdt, None, state),
                     ],
                 }),
                 Entry::Separator,
@@ -540,6 +546,8 @@ mod tests {
                 vec![
                     ("file.export_markdown", Command::ExportMarkdown, on),
                     ("file.export_pdf", Command::ExportPdf, on),
+                    ("file.export_docx", Command::ExportDocx, on),
+                    ("file.export_odt", Command::ExportOdt, on),
                 ]
             );
         }
