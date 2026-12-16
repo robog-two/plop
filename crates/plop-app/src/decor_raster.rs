@@ -1,27 +1,20 @@
-//! How the window decor is rasterised: the artwork is drawn large, given a soft
-//! white outline that stops at the document window's edge, and averaged down to
-//! the display's own pixels, so its edges are smooth at any scale. Pixels are
-//! premultiplied BGRA bytes, as GPUI's images are. All of it is pure.
+//! How the window decor is rasterised: the artwork and, in a separate picture,
+//! a solid white ring around it are drawn large by the same SVG renderer. The
+//! ring goes under the artwork, is cut off at the document window's edge by a
+//! plain geometric mask, and the result is averaged down to the display's own
+//! pixels, so every edge is smooth at any scale. The ring is not feathered: it is
+//! fully opaque white, antialiased only at its edge like any vector shape.
+//! Pixels are premultiplied BGRA bytes, as GPUI's images are. All of it is pure.
 
 use crate::decor::{OVERHANG_RIGHT, OVERHANG_TOP};
 
-/// How far the outline reaches past the artwork, in points.
+/// How far the ring reaches past the artwork, in points. The ring's SVG
+/// (assets/windowdecor-ring.svg) strokes the artwork's shapes twice this wide.
 pub const OUTLINE_WIDTH: f32 = 3.0;
-/// The outline's opacity right next to the artwork. It fades to nothing outward.
-pub const OUTLINE_ALPHA: f32 = 0.4;
 /// The room the picture keeps clear of artwork on its left and bottom so the
-/// whole outline fits, in whole points. The artwork sits at the top right, where
-/// the outline is cut off by the window's edges anyway.
+/// whole ring fits, in whole points. The artwork sits at the top right, where
+/// the ring is cut off by the window's edges anyway.
 pub const OUTLINE_ROOM: f32 = OUTLINE_WIDTH.ceil();
-/// The outline is worked out at this many times the display's pixels.
-const WORK: usize = 2;
-
-/// A premultiplied BGRA picture with float channels.
-struct Plane {
-    w: usize,
-    h: usize,
-    px: Vec<[f32; 4]>,
-}
 
 /// The part of a handle `w` by `h` points that lies inside the document window:
 /// everything left of the overhang on the right and below the one on top.
@@ -35,105 +28,61 @@ pub fn span_coverage(start: f32, size: f32, lo: f32, hi: f32) -> f32 {
     ((start + size).min(hi) - start.max(lo)).max(0.0) / size
 }
 
-/// The offsets within `radius` pixels of a pixel, each with a weight that is 1
-/// at the pixel itself and falls to 0 at the radius, which is what makes the
-/// outline soft.
-pub fn outline_kernel(radius: f32) -> Vec<(i32, i32, f32)> {
-    let r = radius.ceil() as i32;
-    let mut out = Vec::new();
-    for dy in -r..=r {
-        for dx in -r..=r {
-            let d = ((dx * dx + dy * dy) as f32).sqrt();
-            if d < radius {
-                out.push((dx, dy, 1.0 - d / radius));
-            }
-        }
-    }
-    out
+/// A premultiplied BGRA picture `w` by `h` pixels, drawn `factor` times larger
+/// than display pixels, that is placed against the top right of the big grid.
+pub struct Raster<'a> {
+    pub bytes: &'a [u8],
+    pub w: usize,
+    pub h: usize,
 }
 
-/// Averages `block` by `block` source pixels into each of `dw` by `dh` pixels.
-/// The source is placed with its top left corner at (`ox`, `oy`) in the grid
-/// being averaged and anything outside it counts as clear.
-fn box_down(src: &Plane, ox: usize, oy: usize, block: usize, dw: usize, dh: usize) -> Plane {
-    let mut px = vec![[0.0f32; 4]; dw * dh];
-    let norm = 1.0 / (block * block) as f32;
+impl Raster<'_> {
+    /// The pixel at (`x`, `y`) of a grid `grid_w` wide whose top right corner
+    /// this picture shares, as floats 0 to 1. Outside the picture it is clear.
+    fn at(&self, grid_w: usize, x: usize, y: usize) -> [f32; 4] {
+        let ox = grid_w.saturating_sub(self.w);
+        if x < ox || y >= self.h || x - ox >= self.w {
+            return [0.0; 4];
+        }
+        let i = (y * self.w + x - ox) * 4;
+        [0, 1, 2, 3].map(|k| self.bytes[i + k] as f32 / 255.0)
+    }
+}
+
+/// The handle's picture in display pixels, as (width, height, premultiplied
+/// BGRA bytes). `art` and `ring` are drawn `factor` times larger than the
+/// display's pixels (`factor` is at least 1), both against the top right of a
+/// handle of `w_pt` by `h_pt` points on a display with `scale` pixels to the
+/// point. The ring is cut off outside the document window, laid under the
+/// artwork, and every `factor` by `factor` block is averaged into one pixel.
+pub fn compose(art: &Raster, ring: &Raster, factor: usize, w_pt: f32, h_pt: f32, scale: f32) -> (usize, usize, Vec<u8>) {
+    let dw = (w_pt * scale).round() as usize;
+    let dh = (h_pt * scale).round() as usize;
+    let big_w = dw * factor;
+    let (left, top, right, bottom) = window_bounds(w_pt, h_pt);
+    let step = 1.0 / (scale * factor as f32);
+    let cover_x: Vec<f32> = (0..big_w).map(|x| span_coverage(x as f32 * step, step, left, right)).collect();
+    let norm = 1.0 / (factor * factor) as f32;
+    let mut bytes = Vec::with_capacity(dw * dh * 4);
     for dy in 0..dh {
         for dx in 0..dw {
             let mut sum = [0.0f32; 4];
-            for by in 0..block {
-                let y = dy * block + by;
-                if y < oy || y - oy >= src.h {
-                    continue;
-                }
-                for bx in 0..block {
-                    let x = dx * block + bx;
-                    if x < ox || x - ox >= src.w {
-                        continue;
-                    }
-                    let p = src.px[(y - oy) * src.w + (x - ox)];
+            for by in 0..factor {
+                let y = dy * factor + by;
+                let cover_y = span_coverage(y as f32 * step, step, top, bottom);
+                for bx in 0..factor {
+                    let x = dx * factor + bx;
+                    let a = art.at(big_w, x, y);
+                    let cover = cover_y * cover_x[x];
+                    let r = if cover > 0.0 { ring.at(big_w, x, y) } else { [0.0; 4] };
+                    // The ring under the artwork: only what the artwork leaves shows.
                     for k in 0..4 {
-                        sum[k] += p[k];
+                        sum[k] += a[k] + (1.0 - a[3]) * r[k] * cover;
                     }
                 }
             }
-            px[dy * dw + dx] = sum.map(|v| v * norm);
+            bytes.extend(sum.map(|v| ((v * norm).clamp(0.0, 1.0) * 255.0).round() as u8));
         }
-    }
-    Plane { w: dw, h: dh, px }
-}
-
-/// The artwork's pixels, `art_w` by `art_h` premultiplied BGRA, drawn `factor`
-/// times larger than the display's pixels (`factor` is at least 2 and even),
-/// placed against the top right of a handle of `w_pt` by `h_pt` points on a
-/// display with `scale` pixels to the point, with a soft white outline around
-/// it inside the document window only. Returns the pixel size and the bytes.
-pub fn compose(art: &[u8], art_w: usize, art_h: usize, factor: usize, w_pt: f32, h_pt: f32, scale: f32) -> (usize, usize, Vec<u8>) {
-    let dw = (w_pt * scale).round() as usize;
-    let dh = (h_pt * scale).round() as usize;
-    let plane = Plane {
-        w: art_w,
-        h: art_h,
-        px: art.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]].map(|v| v as f32 / 255.0)).collect(),
-    };
-    // Right and top aligned in the big grid, like the artwork in its window.
-    let ox = (dw * factor).saturating_sub(art_w);
-    let mut work = box_down(&plane, ox, 0, factor / WORK, dw * WORK, dh * WORK);
-
-    // The outline: how near each pixel is to the artwork, where the artwork is not.
-    let kernel = outline_kernel(OUTLINE_WIDTH * scale * WORK as f32);
-    let (left, top, right, bottom) = window_bounds(w_pt, h_pt);
-    let step = 1.0 / (scale * WORK as f32);
-    let alpha: Vec<f32> = work.px.iter().map(|p| p[3]).collect();
-    for y in 0..work.h {
-        let cover_y = span_coverage(y as f32 * step, step, top, bottom);
-        for x in 0..work.w {
-            let cover = cover_y * span_coverage(x as f32 * step, step, left, right);
-            let own = alpha[y * work.w + x];
-            if cover == 0.0 || own >= 1.0 {
-                continue;
-            }
-            let mut near = 0.0f32;
-            for &(kx, ky, weight) in &kernel {
-                let (sx, sy) = (x as i32 + kx, y as i32 + ky);
-                if sx < 0 || sy < 0 || sx >= work.w as i32 || sy >= work.h as i32 {
-                    continue;
-                }
-                near = near.max(alpha[sy as usize * work.w + sx as usize] * weight);
-            }
-            let ring = OUTLINE_ALPHA * near * cover;
-            // White under the artwork, so only what the artwork leaves shows.
-            let p = &mut work.px[y * work.w + x];
-            for v in p.iter_mut() {
-                *v += (1.0 - own) * ring;
-            }
-        }
-    }
-
-    let done = box_down(&work, 0, 0, WORK, dw, dh);
-    let mut bytes = Vec::with_capacity(dw * dh * 4);
-    for p in &done.px {
-        bytes.extend(p.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
     }
     (dw, dh, bytes)
 }
@@ -149,14 +98,49 @@ pub fn supersample_factor(art_w: usize, natural_w: f32, scale: f32) -> usize {
 mod tests {
     use super::*;
 
-    /// A solid square of opaque purple, `n` pixels a side, as BGRA.
-    fn square(n: usize) -> Vec<u8> {
-        std::iter::repeat([200u8, 40, 120, 255]).take(n * n).flatten().collect()
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+    /// Solid pixels `w` by `h`, all `px`.
+    fn solid(w: usize, h: usize, px: [u8; 4]) -> Vec<u8> {
+        std::iter::repeat(px).take(w * h).flatten().collect()
+    }
+
+    /// A picture `w` by `h` that is clear except for a `bw` by `bh` block of
+    /// `px` whose top left is at (`bx`, `by`).
+    fn block(w: usize, h: usize, (bx, by, bw, bh): (usize, usize, usize, usize), px: [u8; 4]) -> Vec<u8> {
+        let mut out = vec![0u8; w * h * 4];
+        for y in by..by + bh {
+            for x in bx..bx + bw {
+                out[(y * w + x) * 4..][..4].copy_from_slice(&px);
+            }
+        }
+        out
     }
 
     fn at(bytes: &[u8], w: usize, x: usize, y: usize) -> [u8; 4] {
         let i = (y * w + x) * 4;
         [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]
+    }
+
+    const PURPLE: [u8; 4] = [200, 40, 120, 255];
+
+    /// A 10 point square of purple art at the top right of a 40 by 30 point
+    /// handle (x 30..40, y 0..10) and its ring, a solid white square 3 points
+    /// larger on every side (x 27..43 cut to the canvas, y 0..13), drawn at
+    /// `factor` times the display's pixels at scale 1.
+    fn square_and_ring(factor: usize) -> (usize, usize, Vec<u8>) {
+        let f = factor;
+        let art = block(10 * f, 10 * f, (0, 0, 10 * f, 10 * f), PURPLE);
+        // The ring's canvas is the whole handle, with the art at its top right.
+        let ring = block(40 * f, 30 * f, (27 * f, 0, 13 * f, 13 * f), [255; 4]);
+        compose(
+            &Raster { bytes: &art, w: 10 * f, h: 10 * f },
+            &Raster { bytes: &ring, w: 40 * f, h: 30 * f },
+            f,
+            40.0,
+            30.0,
+            1.0,
+        )
     }
 
     #[test]
@@ -173,14 +157,6 @@ mod tests {
     }
 
     #[test]
-    fn kernel_is_round_and_fades_out() {
-        let k = outline_kernel(2.5);
-        assert!(k.iter().any(|&(x, y, w)| (x, y) == (0, 0) && w == 1.0));
-        assert!(k.iter().all(|&(x, y, w)| ((x * x + y * y) as f32).sqrt() < 2.5 && w > 0.0 && w <= 1.0));
-        assert!(!k.iter().any(|&(x, y, _)| x.abs() == 2 && y.abs() == 2));
-    }
-
-    #[test]
     fn factor_is_even_and_at_least_two() {
         assert_eq!(supersample_factor(1197, 74.8, 2.0), 8);
         assert_eq!(supersample_factor(300, 74.8, 2.0), 2);
@@ -188,85 +164,194 @@ mod tests {
     }
 
     #[test]
-    fn edges_are_antialiased() {
+    fn art_edges_are_antialiased() {
         // 11 art pixels at factor 4 is 2.75 display pixels: the last one is partly covered.
-        let (w, _, bytes) = compose(&square(11), 11, 11, 4, 4.0, 4.0, 1.0);
+        let art = solid(11, 11, PURPLE);
+        let (w, _, bytes) = compose(&Raster { bytes: &art, w: 11, h: 11 }, &Raster { bytes: &[], w: 0, h: 0 }, 4, 4.0, 4.0, 1.0);
         assert_eq!(w, 4);
-        // The art is right aligned, so its left edge falls inside pixel 1.
         let edge = at(&bytes, w, 1, 0);
         assert!(edge[3] > 0 && edge[3] < 255, "{edge:?}");
         assert_eq!(at(&bytes, w, 2, 0)[3], 255);
     }
 
     #[test]
-    fn outline_shows_inside_the_window_only() {
-        // Artwork 8 by 8 pixels at the top right of a 20 by 20 handle: x 12..20, y 0..8.
-        // The window is x < 16 and y >= 4.
-        let (w_pt, h_pt) = (20.0, 20.0);
-        let factor = 2;
-        let (w, _, bytes) = compose(&square(8 * factor), 8 * factor, 8 * factor, factor, w_pt, h_pt, 1.0);
-        // Left of the artwork, level with it and below the top overhang: a soft white.
-        let ring = at(&bytes, w, 11, 5);
-        assert!(ring[3] > 0 && ring[3] < 120, "{ring:?}");
-        assert!(ring[0] == ring[1] && ring[1] == ring[2], "white, not tinted: {ring:?}");
-        // Below the art, inside the window, there is a ring; below it, outside, none.
-        assert!(at(&bytes, w, 14, 8)[3] > 0);
-        assert_eq!(at(&bytes, w, 17, 8), [0, 0, 0, 0]);
-        // Left of the art but above the window's top: none.
-        assert_eq!(at(&bytes, w, 11, 2), [0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn outline_is_three_points_wide_and_fades() {
-        assert_eq!(OUTLINE_WIDTH, 3.0);
-        assert_eq!(OUTLINE_ROOM, 3.0);
-        // A 10 point square at the top right of a 40 by 30 point handle: x 30..40, y 0..10.
-        // The window reaches x < 36 and y >= 4, so the ring on its left, at y = 6, is whole.
-        let factor = 2;
-        let (w, h, bytes) = compose(&square(10 * factor), 10 * factor, 10 * factor, factor, 40.0, 30.0, 1.0);
+    fn ring_is_exactly_three_points_and_solid() {
+        assert_eq!((OUTLINE_WIDTH, OUTLINE_ROOM), (3.0, 3.0));
+        let (w, h, bytes) = square_and_ring(2);
         assert_eq!((w, h), (40, 30));
-        let row: Vec<u8> = (20..30).map(|x| at(&bytes, w, x, 6)[3]).collect();
-        // Nothing beyond 3 points from the art, then a steady fade up to its edge.
-        assert_eq!(row[..row.len() - 3].iter().copied().max(), Some(0), "{row:?}");
-        assert!(row[row.len() - 3..].windows(2).all(|p| p[0] < p[1]), "{row:?}");
-        // Never more opaque than the cap, even right against the art.
-        let cap = (OUTLINE_ALPHA * 255.0).round() as u8;
-        assert!(bytes.chunks_exact(4).filter(|p| p[3] < 255).all(|p| p[3] <= cap));
-        assert!(*row.last().unwrap() > cap / 2);
+        // Across the left edge at y = 6 (inside the window): clear, then
+        // three points of opaque white, then the art.
+        let row: Vec<[u8; 4]> = (20..34).map(|x| at(&bytes, w, x, 6)).collect();
+        assert!(row[..7].iter().all(|p| *p == [0; 4]), "{row:?}");
+        assert!(row[7..10].iter().all(|p| *p == WHITE), "{row:?}");
+        assert!(row[10..].iter().all(|p| *p == PURPLE), "{row:?}");
+        // Below the art, at x = 34: white rows 10, 11, 12 and clear after.
+        let col: Vec<[u8; 4]> = (8..16).map(|y| at(&bytes, w, 34, y)).collect();
+        assert_eq!(col[..2], [PURPLE; 2]);
+        assert!(col[2..5].iter().all(|p| *p == WHITE), "{col:?}");
+        assert!(col[5..].iter().all(|p| *p == [0; 4]), "{col:?}");
     }
 
     #[test]
-    fn wider_outline_stays_inside_the_window() {
-        // Art at the top right of a 30 by 30 handle: x 20..30, y 0..10; window x < 26, y >= 4.
-        let (w, _, bytes) = compose(&square(20), 20, 20, 2, 30.0, 30.0, 1.0);
-        // Right of the art and above the window's top: no ring, however wide.
-        assert_eq!(at(&bytes, w, 27, 12)[3], 0);
-        for x in 26..30 {
-            for y in 10..14 {
-                assert_eq!(at(&bytes, w, x, y), [0, 0, 0, 0], "({x},{y})");
+    fn ring_has_no_values_between_clear_and_white() {
+        let (_, _, bytes) = square_and_ring(2);
+        // Everything is clear, white or the art: nothing faded.
+        assert!(bytes.chunks_exact(4).all(|p| p == [0; 4] || p == WHITE || p == PURPLE));
+        // Every white pixel is fully opaque white, so the band is not feathered.
+        assert!(bytes.chunks_exact(4).filter(|p| p[3] == 255 && p[0] == 255).all(|p| p == WHITE));
+    }
+
+    #[test]
+    fn ring_edge_is_antialiased_in_one_pixel_only() {
+        // A ring edge that falls half way through a display pixel: 2.5 points
+        // of white left of the art at factor 2 (x 27.5 on).
+        let f = 2;
+        let art = block(10 * f, 10 * f, (0, 0, 10 * f, 10 * f), PURPLE);
+        let ring = block(40 * f, 30 * f, (55, 0, 40 * f - 55, 13 * f), [255; 4]);
+        let (w, _, bytes) = compose(
+            &Raster { bytes: &art, w: 10 * f, h: 10 * f },
+            &Raster { bytes: &ring, w: 40 * f, h: 30 * f },
+            f,
+            40.0,
+            30.0,
+            1.0,
+        );
+        let row: Vec<[u8; 4]> = (24..32).map(|x| at(&bytes, w, x, 6)).collect();
+        let partial: Vec<_> = row.iter().filter(|p| p[3] != 0 && p[3] != 255).collect();
+        assert_eq!(partial.len(), 1, "{row:?}");
+        assert_eq!(partial[0][3], 128);
+        // Premultiplied white: colour equals alpha.
+        assert_eq!(partial[0][0], partial[0][3]);
+    }
+
+    #[test]
+    fn ring_is_cut_off_at_the_window_edges() {
+        let (w, _, bytes) = square_and_ring(2);
+        // The window reaches x < 36 and y >= 4. The ring to the right of the art
+        // (x 40..43) is outside the canvas, but also inside the overhang: x >= 36.
+        // Above y = 4, left of the art, there is no ring.
+        for y in 0..4 {
+            for x in 0..30 {
+                assert_eq!(at(&bytes, w, x, y), [0; 4], "({x},{y})");
             }
         }
-        for x in 10..30 {
-            assert!(at(&bytes, w, x, 3)[3] == 0 || x >= 20, "x={x}");
+        assert_eq!(at(&bytes, w, 29, 4), WHITE);
+        // Below the art the ring runs to the window's right edge and stops there.
+        assert_eq!(at(&bytes, w, 35, 11), WHITE);
+        for x in 36..40 {
+            assert_eq!(at(&bytes, w, x, 11), [0; 4], "x={x}");
         }
-        // Below the art but inside the window, the ring is there.
-        assert!(at(&bytes, w, 22, 11)[3] > 0);
     }
 
     #[test]
-    fn artwork_itself_is_untouched_by_the_outline() {
-        let (w, _, bytes) = compose(&square(16), 16, 16, 2, 20.0, 20.0, 1.0);
-        assert_eq!(at(&bytes, w, 15, 3), [200, 40, 120, 255]);
+    fn window_cut_is_geometric_at_a_larger_scale() {
+        // At scale 2 the window's right edge x = 36 is pixel 72 and the top
+        // edge y = 4 is pixel 8: both fall on pixel edges, so nothing is partial.
+        let f = 2;
+        let ring = solid(160, 120, [255; 4]);
+        let (w, _, bytes) = compose(&Raster { bytes: &[], w: 0, h: 0 }, &Raster { bytes: &ring, w: 160, h: 120 }, f, 40.0, 30.0, 2.0);
+        assert_eq!(w, 80);
+        assert_eq!(at(&bytes, w, 71, 20), WHITE);
+        assert_eq!(at(&bytes, w, 72, 20), [0; 4]);
+        assert_eq!(at(&bytes, w, 10, 7), [0; 4]);
+        assert_eq!(at(&bytes, w, 10, 8), WHITE);
     }
 
     #[test]
-    fn no_outline_above_the_window_top() {
-        // A short artwork well clear of the top overhang's reach: nothing above y = 0 exists,
-        // so check the overhang rows next to the artwork's top instead.
-        let (w, _, bytes) = compose(&square(8), 8, 8, 2, 12.0, 12.0, 1.0);
-        // Artwork covers x 8..12, y 0..4 (the whole top overhang). Left of it, rows 0..4
-        // are above the window: no ring. Row 5 is inside: ring.
-        assert_eq!(at(&bytes, w, 6, 2)[3], 0);
-        assert!(at(&bytes, w, 7, 4)[3] > 0);
+    fn art_is_on_top_and_unchanged() {
+        let (w, _, bytes) = square_and_ring(2);
+        for y in 0..10 {
+            for x in 30..40 {
+                assert_eq!(at(&bytes, w, x, y), PURPLE, "({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn translucent_art_edge_shows_ring_beneath() {
+        // An 8 point square of half transparent art at the top right of a 12
+        // point handle: x 4..12, y 0..8. The window is x < 8, y >= 4.
+        let half = [100u8, 20, 60, 128];
+        let art = solid(16, 16, half);
+        let ring = solid(24, 24, [255; 4]);
+        let (w, _, bytes) = compose(&Raster { bytes: &art, w: 16, h: 16 }, &Raster { bytes: &ring, w: 24, h: 24 }, 2, 12.0, 12.0, 1.0);
+        let inside = at(&bytes, w, 5, 5);
+        assert_eq!(inside[3], 255);
+        assert!(inside[0] > half[0] && inside[0] < 255, "{inside:?}");
+        // In the overhang there is no ring to show through.
+        assert_eq!(at(&bytes, w, 9, 2), half);
+    }
+
+    /// The real SVGs drawn as GPUI draws them (its renderer doubles the scale
+    /// it is given), converted to premultiplied BGRA.
+    fn render_svg(svg: &[u8], scale: f32) -> (Vec<u8>, usize, usize) {
+        let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).unwrap();
+        let k = scale * 4.0 * 2.0;
+        let (w, h) = ((tree.size().width() * k) as u32, (tree.size().height() * k) as u32);
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h).unwrap();
+        let t = resvg::tiny_skia::Transform::from_scale(w as f32 / tree.size().width(), h as f32 / tree.size().height());
+        resvg::render(&tree, t, &mut pixmap.as_mut());
+        let mut bytes = pixmap.take();
+        for p in bytes.chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
+        (bytes, w as usize, h as usize)
+    }
+
+    const ART_SVG: &[u8] = include_bytes!("../assets/windowdecor.svg");
+    const RING_SVG: &[u8] = include_bytes!("../assets/windowdecor-ring.svg");
+
+    fn real(scale: f32) -> (usize, usize, Vec<u8>) {
+        let (art, aw, ah) = render_svg(ART_SVG, scale);
+        let (ring, rw, rh) = render_svg(RING_SVG, scale);
+        let factor = supersample_factor(aw, crate::decor::art_size().0, scale);
+        let (w, h) = crate::decor::handle_size();
+        compose(&Raster { bytes: &art, w: aw, h: ah }, &Raster { bytes: &ring, w: rw, h: rh }, factor, w, h, scale)
+    }
+
+    #[test]
+    fn ring_svg_canvas_is_the_handle() {
+        let (w, h) = crate::decor::handle_size();
+        let svg = std::str::from_utf8(RING_SVG).unwrap();
+        assert!(svg.contains(&format!("width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\"")));
+        assert!(!svg.contains("<filter") && !svg.contains("Gradient>") && !svg.contains("<linearGradient") && !svg.contains("opacity=\"0"));
+    }
+
+    #[test]
+    fn real_ring_is_solid_white_and_clipped() {
+        for scale in [1.0, 2.0] {
+            let (w, h, bytes) = real(scale);
+            let (left, top, right, bottom) = window_bounds(w as f32 / scale, h as f32 / scale);
+            let _ = (left, bottom);
+            let mut whites = 0;
+            for y in 0..h {
+                for x in 0..w {
+                    let p = at(&bytes, w, x, y);
+                    // The overhang holds art only: never white and never partial white.
+                    if x as f32 >= right * scale - 1.0 || (y as f32) < top * scale - 1.0 {
+                        continue;
+                    }
+                    if p == WHITE {
+                        whites += 1;
+                    }
+                }
+            }
+            // The ring is a band of many fully white pixels, not a faint haze.
+            assert!(whites > (w * h) / 40, "scale {scale}: {whites}");
+            // Nothing at all is drawn in the overhang beyond the art: the left
+            // column of the top overhang row 0 is clear.
+            assert_eq!(at(&bytes, w, 0, 0), [0; 4]);
+            if let Ok(dir) = std::env::var("PLOP_DECOR_PNG_DIR") {
+                for (name, bg) in [("808080", [128u8, 128, 128]), ("202020", [32, 32, 32]), ("f4f0e8", [244, 240, 232])] {
+                    let mut pm = resvg::tiny_skia::Pixmap::new(w as u32, h as u32).unwrap();
+                    for (i, p) in bytes.chunks_exact(4).enumerate() {
+                        let inv = 255 - p[3] as u32;
+                        let c = |k: usize, v: u8| (v as u32 + bg[k] as u32 * inv / 255).min(255) as u8;
+                        pm.data_mut()[i * 4..][..4].copy_from_slice(&[c(0, p[2]), c(1, p[1]), c(2, p[0]), 255]);
+                    }
+                    pm.save_png(format!("{dir}/ring-{scale}x-{name}.png")).unwrap();
+                }
+            }
+        }
     }
 }

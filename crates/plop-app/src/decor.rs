@@ -23,7 +23,7 @@ pub const MIN_WINDOW_HEIGHT: f32 = 280.0;
 
 /// The size of the handle's own small window, whole points so edges stay sharp.
 /// The artwork is at its top right, with room on the left and bottom for the
-/// soft outline around it to fit.
+/// white ring around it to fit.
 pub fn handle_size() -> (f32, f32) {
     let room = crate::decor_raster::OUTLINE_ROOM;
     ((ART_WIDTH * ART_SCALE).ceil() + room, (ART_HEIGHT * ART_SCALE).ceil() + room)

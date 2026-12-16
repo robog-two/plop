@@ -31,20 +31,33 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 type NsWindow = *mut AnyObject;
 
 const SVG: &[u8] = include_bytes!("../assets/windowdecor.svg");
-/// The artwork is drawn from the SVG at this many times the display's pixels,
-/// then averaged down in decor_raster.rs, which is what smooths its edges.
+/// The white ring around the artwork, its own SVG so it is drawn with the same
+/// renderer, and so the same antialiasing, as the artwork. Its canvas is the
+/// handle's whole picture; see the comment at the top of that file.
+const RING_SVG: &[u8] = include_bytes!("../assets/windowdecor-ring.svg");
+/// Both are drawn from their SVGs at this many times the display's pixels,
+/// then averaged down in decor_raster.rs, which is what smooths their edges.
 const RENDER_SCALE: f32 = 4.0;
 
 /// The handle's picture for a display with this many pixels to the point: the
-/// artwork with its soft outline, exactly as many pixels as the handle's window
+/// artwork over its white ring, exactly as many pixels as the handle's window
 /// has, so nothing is resampled when it is drawn.
 fn build_image(cx: &App, scale: f32) -> Option<Arc<RenderImage>> {
     let art = cx.svg_renderer().render_single_frame(SVG, scale * RENDER_SCALE).ok()?;
-    let size = art.size(0);
-    let (art_w, art_h) = (size.width.0 as usize, size.height.0 as usize);
+    let ring = cx.svg_renderer().render_single_frame(RING_SVG, scale * RENDER_SCALE).ok()?;
+    let (art_size, ring_size) = (art.size(0), ring.size(0));
+    let (art_w, art_h) = (art_size.width.0 as usize, art_size.height.0 as usize);
+    let (ring_w, ring_h) = (ring_size.width.0 as usize, ring_size.height.0 as usize);
     let factor = decor_raster::supersample_factor(art_w, decor::art_size().0, scale);
     let (w, h) = decor::handle_size();
-    let (px_w, px_h, bytes) = decor_raster::compose(art.as_bytes(0)?, art_w, art_h, factor, w, h, scale);
+    let (px_w, px_h, bytes) = decor_raster::compose(
+        &decor_raster::Raster { bytes: art.as_bytes(0)?, w: art_w, h: art_h },
+        &decor_raster::Raster { bytes: ring.as_bytes(0)?, w: ring_w, h: ring_h },
+        factor,
+        w,
+        h,
+        scale,
+    );
     let image = RgbaImage::from_raw(px_w as u32, px_h as u32, bytes)?;
     Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
 }

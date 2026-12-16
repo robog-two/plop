@@ -4437,6 +4437,7 @@ dependencies = [
  "plop-index",
  "plop-store",
  "raw-window-handle",
+ "resvg",
  "rusqlite",
  "serde_json",
  "sha2",
