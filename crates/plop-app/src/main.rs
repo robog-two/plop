@@ -860,7 +860,6 @@ impl Root {
         cx.notify();
     }
 
-    /// Persist each edit, grouping contiguous typing until a period or pause.
     /// Drops the count message when the writer edited or it has been up long enough.
     fn clear_count(&mut self, edited: bool, cx: &mut Context<Self>) {
         let Some(notice) = &self.count_notice else { return };
@@ -871,6 +870,7 @@ impl Root {
         }
     }
 
+    /// Persist each edit, grouping contiguous typing until a period or pause.
     fn edited(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
         self.edit_count += 1;
@@ -1419,9 +1419,9 @@ impl Focusable for Root {
 
 impl Root {
     /// The status message at the bottom center, over a soft glow. It floats
-    /// above the text, never takes clicks, and sits above the End bar when
-    /// that bar reaches the bottom of the window.
-    fn status_overlay(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    /// above the text and never takes clicks. It is fixed to the bottom edge
+    /// of the window, so scrolling the document never moves it.
+    fn status_overlay(&mut self, theme: Theme, window: &mut Window) -> Option<gpui::AnyElement> {
         use plop_app::status_glow as glow;
         let line = self.status_line();
         let now = bubbles::epoch_ms();
@@ -1442,13 +1442,9 @@ impl Root {
         }
         let panel_open = self.history.is_some() || self.resolved.is_some() || self.bubbled_popup.is_some();
         let size = window.viewport_size();
-        let window_height: f32 = size.height.into();
         let window_width: f32 = size.width.into();
         // Side room for the message: 72 points, less in a narrow window so the text keeps its space.
         let status_pad = (0.1 * window_width).min(72.0);
-        let end_top = self.editor.read(cx).end_bar_top(window);
-        let bottom = glow::area_bottom(window_height, end_top);
-        let from_bottom = px(window_height - bottom);
         let text_width = glow::estimate_text_width(self.status_shown.chars().count());
         let layers = glow::crescent(window_width, text_width, platform::reduce_transparency());
         let outer = layers.first().map_or(glow::BAND_HEIGHT, |l| l.height - l.sink);
@@ -1466,7 +1462,7 @@ impl Root {
             div()
                 .absolute()
                 .left_0()
-                .bottom(from_bottom)
+                .bottom_0()
                 .w_full()
                 .h(px(outer.max(glow::BAND_HEIGHT + glow::TEXT_LIFT)))
                 .opacity(progress)
@@ -1506,7 +1502,7 @@ impl Render for Root {
             window.set_window_title(&title);
             self.shown_title = title;
         }
-        let status = self.status_overlay(theme, window, cx);
+        let status = self.status_overlay(theme, window);
         let update_notice = self.update_popup(theme, window, cx);
         let find_panel = self.find_panel(theme, window, cx);
         div()

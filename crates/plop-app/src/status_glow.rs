@@ -70,15 +70,6 @@ pub fn center_alpha(layers: &[Layer]) -> f32 {
     1.0 - layers.iter().fold(1.0, |rest, l| rest * (1.0 - l.alpha))
 }
 
-/// The bottom of the message area, in window coordinates (y down). The End bar
-/// is never covered: when it shows, the area ends at its top edge.
-pub fn area_bottom(window_height: f32, end_bar_top: Option<f32>) -> f32 {
-    match end_bar_top {
-        Some(top) => top.clamp(0.0, window_height),
-        None => window_height,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,13 +115,5 @@ mod tests {
         let l = crescent(1000.0, estimate_text_width(40), true);
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].alpha, 1.0);
-    }
-
-    #[test]
-    fn the_message_area_ends_above_the_end_bar() {
-        assert_eq!(area_bottom(800.0, None), 800.0);
-        assert_eq!(area_bottom(800.0, Some(762.0)), 762.0);
-        assert_eq!(area_bottom(800.0, Some(900.0)), 800.0);
-        assert_eq!(area_bottom(800.0, Some(-5.0)), 0.0);
     }
 }
