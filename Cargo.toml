@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/plop-app", "crates/plop-store", "crates/plop-embed", "crates/plop-index"]
+members = ["crates/plop-app", "crates/plop-store", "crates/plop-embed", "crates/plop-index", "crates/plop-check"]
 
 # Rust 1.98 stable lacks two std features that gpui 0.3.0 uses. The vendor
 # folders hold the published 0.3.0 source with small fixes:
@@ -23,4 +23,9 @@ opt-level = 3
 [profile.dev.package.gemm-common]
 opt-level = 3
 [profile.dev.package.gemm]
+opt-level = 3
+# Harper builds its rule set when the checker starts, which is slow unoptimized.
+[profile.dev.package.harper-core]
+opt-level = 3
+[profile.dev.package.harper-brill]
 opt-level = 3
