@@ -251,7 +251,7 @@ impl Root {
                 .absolute()
                 .right(px(update_popup::right_offset(panel_open)))
                 .bottom(px(bottom))
-                .w(px(find::panel_width(replace_open, window_width)))
+                .w(px(find::panel_width(replace_open, !label.is_empty(), window_width)))
                 .h(px(find::PANEL_HEIGHT))
                 .occlude()
                 .opacity(progress)
@@ -275,16 +275,18 @@ impl Root {
                     button("find-next", t("find.next_label"), chevron(find_icon::chevron(true), chevron_size, theme.text).into_any_element())
                         .on_click(cx.listener(|this, _, window, cx| this.step_find(Step::Next, window, cx))),
                 )
-                .child(
-                    div()
-                        .w(px(find::COUNT_WIDTH))
-                        .flex_none()
-                        .text_size(px(12.))
-                        .text_color(theme.muted)
-                        .text_center()
-                        .whitespace_nowrap()
-                        .child(label),
-                )
+                .when(!label.is_empty(), |p| {
+                    p.child(
+                        div()
+                            .w(px(find::COUNT_WIDTH))
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(theme.muted)
+                            .text_center()
+                            .whitespace_nowrap()
+                            .child(label),
+                    )
+                })
                 .when(replace_open, |p| {
                     p.child(
                         button("find-replace", t("find.replace_label"), letters(find_icon::REPLACE_SVG, theme.text).into_any_element())

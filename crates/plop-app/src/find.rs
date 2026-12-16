@@ -149,13 +149,18 @@ pub const STATUS_STACK: f32 = 44.0;
 const EDGE: f32 = 16.0;
 
 /// The panel's width. Opening Replace adds a second field, the replace
-/// button and their gaps. In a narrow window it shrinks to fit.
-pub fn panel_width(replace_open: bool, window_width: f32) -> f32 {
-    // Find field, two arrows, count and the R button.
-    let mut parts = 5.0;
-    let mut width = FIELD_WIDTH + BUTTON_WIDTH * 3.0 + COUNT_WIDTH;
+/// button and their gaps. The count only takes room while it has text (see
+/// `count_label`). In a narrow window the panel shrinks to fit.
+pub fn panel_width(replace_open: bool, show_count: bool, window_width: f32) -> f32 {
+    // Find field and two arrows, then the button that opens or closes Replace.
+    let mut parts = 4.0;
+    let mut width = FIELD_WIDTH + BUTTON_WIDTH * 3.0;
+    if show_count {
+        width += COUNT_WIDTH;
+        parts += 1.0;
+    }
     if replace_open {
-        // The replace field and the plain R button.
+        // The replace field and the replace button.
         width += FIELD_WIDTH + BUTTON_WIDTH;
         parts += 2.0;
     }
@@ -317,11 +322,25 @@ mod tests {
 
     #[test]
     fn replace_makes_the_panel_wider_and_it_fits_narrow_windows() {
-        let small = panel_width(false, 1000.0);
-        let wide = panel_width(true, 1000.0);
+        let small = panel_width(false, true, 1000.0);
+        let wide = panel_width(true, true, 1000.0);
         assert_eq!(wide - small, FIELD_WIDTH + BUTTON_WIDTH + PANEL_GAP * 2.0);
-        assert_eq!(panel_width(true, 300.0), 268.0);
+        assert_eq!(panel_width(true, true, 300.0), 268.0);
         assert!(small < wide);
+    }
+
+    #[test]
+    fn an_empty_count_takes_no_width_and_no_gap() {
+        for replace in [false, true] {
+            let with = panel_width(replace, true, 1000.0);
+            let without = panel_width(replace, false, 1000.0);
+            assert_eq!(with - without, COUNT_WIDTH + PANEL_GAP);
+        }
+        // Find only, no count: field, three buttons, three gaps, padding.
+        assert_eq!(panel_width(false, false, 1000.0), FIELD_WIDTH + BUTTON_WIDTH * 3.0 + PANEL_GAP * 3.0 + PANEL_PAD * 2.0);
+        // The count shows for "No results" too, and is empty only without a query.
+        assert!(count_label(None, 0, true).is_empty());
+        assert!(!count_label(None, 0, false).is_empty());
     }
 
     #[test]
