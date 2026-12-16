@@ -26,6 +26,7 @@ futures = "0.3"
 plop-store = { path = "../plop-store" }
 plop-embed = { path = "../plop-embed" }
 plop-index = { path = "../plop-index" }
+plop-check = { path = "../plop-check" }
 unicode-segmentation = "1"
 image = { version = "0.25", default-features = false }
 # The launch check for a newer release (see update.rs). ureq is already built
