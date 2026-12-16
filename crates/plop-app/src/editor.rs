@@ -1377,22 +1377,20 @@ impl Element for EditorElement {
                 let a = place(line, lo - p.vis.start, p.line_height, lo < hi).unwrap_or_default();
                 let b = line.position_for_index(hi - p.vis.start, p.line_height).unwrap_or_default();
                 let right_edge = bounds.size.width - p.indent;
-                let mut push = |x0: Pixels, y: Pixels, x1: Pixels| {
+                let spans = highlight::selection_spans(
+                    (a.x.into(), a.y.into()),
+                    (b.x.into(), b.y.into()),
+                    p.line_height.into(),
+                    right_edge.into(),
+                );
+                for span in spans {
                     selection.push(fill(
-                        Bounds::new(point(bounds.left() + p.indent + x0, y0 + y), size((x1 - x0).max(px(2.)), p.line_height)),
+                        Bounds::new(
+                            point(bounds.left() + p.indent + px(span.x0), y0 + px(span.y)),
+                            size(px(span.x1 - span.x0).max(px(2.)), p.line_height),
+                        ),
                         theme.selection,
                     ));
-                };
-                if a.y == b.y {
-                    push(a.x, a.y, b.x);
-                } else {
-                    push(a.x, a.y, right_edge);
-                    let mut y = a.y + p.line_height;
-                    while y < b.y {
-                        push(px(0.), y, right_edge);
-                        y += p.line_height;
-                    }
-                    push(px(0.), b.y, b.x);
                 }
             }
         }

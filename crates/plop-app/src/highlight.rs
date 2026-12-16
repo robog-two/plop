@@ -13,27 +13,27 @@ pub struct Span {
 /// The bands covering the text from the point `from` to the point `to`, which
 /// are where the stretch starts and ends inside the paragraph. A stretch on
 /// one line is one band. Over several lines, the first line runs to
-/// `right_edge`, the lines between are full, and the last ends at `to`.
-/// Bands with no width are left out.
-pub fn line_spans(from: (f32, f32), to: (f32, f32), line_height: f32, right_edge: f32) -> Vec<Span> {
-    let mut out = Vec::new();
-    let mut push = |x0: f32, y: f32, x1: f32| {
-        if x1 > x0 {
-            out.push(Span { x0, y, x1 });
-        }
-    };
-    // Lines are a whole line height apart, so half a line tells them apart.
-    if (to.1 - from.1).abs() < line_height / 2. {
-        push(from.0, from.1, to.0);
-    } else {
-        push(from.0, from.1, right_edge);
-        let mut y = from.1 + line_height;
-        while y + line_height / 2. < to.1 {
-            push(0., y, right_edge);
-            y += line_height;
-        }
-        push(0., to.1, to.0);
+/// `right_edge`, the lines between are full, and the last ends at `to`. Bands
+/// with no width are kept, for a selection that is drawn at least a little wide.
+/// The lines are counted by rounding the distance in line heights, so a line
+/// height that is not a whole number cannot add or drop a line.
+pub fn selection_spans(from: (f32, f32), to: (f32, f32), line_height: f32, right_edge: f32) -> Vec<Span> {
+    let lines = if line_height > 0. { ((to.1 - from.1) / line_height).round().max(0.) as usize } else { 0 };
+    if lines == 0 {
+        return vec![Span { x0: from.0, y: from.1, x1: to.0 }];
     }
+    let mut out = vec![Span { x0: from.0, y: from.1, x1: right_edge }];
+    for i in 1..lines {
+        out.push(Span { x0: 0., y: from.1 + line_height * i as f32, x1: right_edge });
+    }
+    out.push(Span { x0: 0., y: to.1, x1: to.0 });
+    out
+}
+
+/// As `selection_spans`, leaving out the bands with no width.
+pub fn line_spans(from: (f32, f32), to: (f32, f32), line_height: f32, right_edge: f32) -> Vec<Span> {
+    let mut out = selection_spans(from, to, line_height, right_edge);
+    out.retain(|s| s.x1 > s.x0);
     out
 }
 
@@ -82,5 +82,42 @@ mod tests {
         let spans = line_spans((5., 0.), (30., lh * 3.), lh, 300.);
         assert_eq!(spans.len(), 4);
         assert_eq!(spans[3].x1, 30.);
+    }
+
+    fn assert_each_line_once(spans: &[Span], lh: f32, lines: usize) {
+        assert_eq!(spans.len(), lines);
+        for pair in spans.windows(2) {
+            let gap = pair[1].y - (pair[0].y + lh);
+            assert!(gap > -0.01, "bands overlap by {}", -gap);
+            assert!(gap < 0.01, "bands leave a gap of {gap}");
+        }
+    }
+
+    #[test]
+    fn fractional_line_heights_never_stack_bands() {
+        for lh in [22.4_f32, 19.6, 1.55 * 14., 1.55 * 15.5, 21.600002, 0.1 * 3.] {
+            for lines in 1..60usize {
+                for top in [0., lh * 2., 3.7 + lh] {
+                    let to_y = top + lh * (lines - 1) as f32;
+                    let spans = selection_spans((5., top), (30., to_y), lh, 300.);
+                    assert_each_line_once(&spans, lh, lines);
+                    assert_eq!(spans.last().unwrap().y, to_y);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_selection_ending_at_the_start_of_a_line_still_has_that_line() {
+        let spans = selection_spans((100., 0.), (0., 22.4), 22.4, 300.);
+        assert_eq!(spans, vec![span(100., 0., 300.), span(0., 22.4, 0.)]);
+    }
+
+    #[test]
+    fn a_last_line_a_little_off_the_grid_is_not_doubled() {
+        // The end sits a hair above a whole number of lines.
+        let lh = 22.4;
+        let spans = selection_spans((0., 0.), (50., lh * 3. - 0.001), lh, 300.);
+        assert_each_line_once(&spans, lh, 4);
     }
 }
