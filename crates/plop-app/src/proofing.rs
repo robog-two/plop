@@ -37,6 +37,10 @@ pub fn pieces(text: &str, paragraphs: &[Range<usize>]) -> Vec<Range<usize>> {
         while start < p.end {
             let mut end = (start + MAX_PIECE).min(p.end);
             if end < p.end {
+                // The limit can fall inside a character, which must not be sliced.
+                while end > start && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
                 // Cut after the last space inside the piece, or anywhere on a character edge.
                 end = match text[start..end].rfind(' ') {
                     Some(i) if i > 0 => start + i + 1,
@@ -249,6 +253,19 @@ mod tests {
             assert!(text.is_char_boundary(p.start) && text.is_char_boundary(p.end));
         }
         assert_eq!(cut.iter().map(|p| p.len()).sum::<usize>(), text.len());
+    }
+
+    #[test]
+    fn a_long_paragraph_of_mixed_widths_is_cut_without_slicing_a_character() {
+        for unit in ["é", "€", "😀", "ab é"] {
+            let text = format!("x{}", unit.repeat(4000));
+            let cut = pieces(&text, &[0..text.len()]);
+            assert_eq!(cut.iter().map(|p| p.len()).sum::<usize>(), text.len());
+            for p in &cut {
+                assert!(text.is_char_boundary(p.start) && text.is_char_boundary(p.end));
+                assert!(p.len() <= MAX_PIECE);
+            }
+        }
     }
 
     #[test]
