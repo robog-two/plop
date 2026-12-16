@@ -135,6 +135,39 @@ pub fn resume_at(range: &Range<usize>, new_len: usize) -> usize {
 }
 
 /// Width of a text field, and of the buttons and the count, in points.
+/// The byte offset at the character boundary closest to `x`, where `x_of(i)`
+/// is how far boundary `i` is from the start of the text. Left of the text is
+/// 0 and right of it is the end.
+pub fn index_at_x(text: &str, x: f32, x_of: impl Fn(usize) -> f32) -> usize {
+    let mut best = (0, (x - x_of(0)).abs());
+    for (i, c) in text.char_indices() {
+        let end = i + c.len_utf8();
+        let gap = (x - x_of(end)).abs();
+        if gap < best.1 {
+            best = (end, gap);
+        }
+    }
+    best.0
+}
+
+/// The scroll of a field's text, in pixels from its start, that keeps the
+/// caret in view: unchanged when it already is, never past the text's end,
+/// and never negative.
+pub fn scroll_to_show(scroll: f32, caret_x: f32, text_width: f32, view_width: f32) -> f32 {
+    let max = (text_width - view_width + CARET_ROOM).max(0.0);
+    let mut scroll = scroll;
+    if caret_x - scroll > view_width - CARET_ROOM {
+        scroll = caret_x - view_width + CARET_ROOM;
+    }
+    if caret_x - scroll < 0.0 {
+        scroll = caret_x;
+    }
+    scroll.clamp(0.0, max)
+}
+
+/// Room kept right of the caret so that it is not cut at the field's edge.
+pub const CARET_ROOM: f32 = 2.0;
+
 pub const FIELD_WIDTH: f32 = 150.0;
 pub const BUTTON_WIDTH: f32 = 28.0;
 pub const COUNT_WIDTH: f32 = 72.0;
@@ -181,6 +214,37 @@ pub fn bottom_offset(update_notice: bool, status_message: bool) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    /// Every character is 10 wide.
+    fn fixed(text: &str) -> impl Fn(usize) -> f32 + '_ {
+        move |i| text[..i].chars().count() as f32 * 10.0
+    }
+
+    #[test]
+    fn x_maps_to_the_closest_character_boundary() {
+        let text = "ab\u{e9}d";
+        assert_eq!(index_at_x(text, -5.0, fixed(text)), 0);
+        assert_eq!(index_at_x(text, 4.0, fixed(text)), 0);
+        assert_eq!(index_at_x(text, 6.0, fixed(text)), 1);
+        assert_eq!(index_at_x(text, 24.0, fixed(text)), 2);
+        assert_eq!(index_at_x(text, 26.0, fixed(text)), 4);
+        assert_eq!(index_at_x(text, 1000.0, fixed(text)), 5);
+        assert_eq!(index_at_x("", 10.0, |_| 0.0), 0);
+    }
+
+    #[test]
+    fn the_scroll_keeps_the_caret_in_view() {
+        // Fits: no scroll.
+        assert_eq!(scroll_to_show(0.0, 30.0, 50.0, 100.0), 0.0);
+        // Caret past the right edge scrolls just enough.
+        assert_eq!(scroll_to_show(0.0, 150.0, 150.0, 100.0), 52.0);
+        // Caret inside the view leaves it alone.
+        assert_eq!(scroll_to_show(40.0, 100.0, 300.0, 100.0), 40.0);
+        // Caret left of the view scrolls back to it.
+        assert_eq!(scroll_to_show(80.0, 20.0, 300.0, 100.0), 20.0);
+        // Deleting text never leaves a gap at the end.
+        assert_eq!(scroll_to_show(200.0, 60.0, 60.0, 100.0), 0.0);
+    }
+
     use super::*;
     use crate::tags;
 
