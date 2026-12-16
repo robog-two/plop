@@ -1,11 +1,11 @@
 //! The Find in Document panel at the bottom right of the document window: a
-//! find field, arrows through the matches, the match count and an R button
+//! find field, arrows through the matches, the match count and an "Rp" button
 //! that opens a replace field. It is a translucent card like the other cards
 //! of the app, and sits above the update notice and the status message.
 
 use gpui::{
     Focusable,
-    canvas, div, point, prelude::*, px, Div, Hsla, MouseButton, PathBuilder, Role, Stateful, Window,
+    canvas, div, point, prelude::*, px, AnyElement, Div, Hsla, MouseButton, PathBuilder, Role, Stateful, Window,
 };
 use plop_app::find::{self, Step};
 use plop_app::find_icon::{self, Seg};
@@ -18,29 +18,33 @@ use crate::{bubbles, platform, theme::Theme, update_popup, Root};
 const CARD_ALPHA: f32 = 0.78;
 const ROW_HEIGHT: f32 = 24.0;
 
-/// A stroked icon: paths with the offset each starts at, in an icon box.
-fn icon(size: (f32, f32), paths: Vec<(Vec<Seg>, (f32, f32))>, color: Hsla) -> impl IntoElement {
+/// A stroked chevron in its box.
+fn chevron(segs: Vec<Seg>, size: (f32, f32), color: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            for (segs, (dx, dy)) in &paths {
-                let at = |x: f32, y: f32| bounds.origin + point(px(dx + x), px(dy + y));
-                let mut path = PathBuilder::stroke(px(find_icon::STROKE));
-                for seg in segs {
-                    match *seg {
-                        Seg::Move(x, y) => path.move_to(at(x, y)),
-                        Seg::Line(x, y) => path.line_to(at(x, y)),
-                        Seg::Cubic(a, b, c) => path.cubic_bezier_to(at(c.0, c.1), at(a.0, a.1), at(b.0, b.1)),
-                    }
+            let at = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
+            let mut path = PathBuilder::stroke(px(find_icon::STROKE));
+            for seg in &segs {
+                match *seg {
+                    Seg::Move(x, y) => path.move_to(at(x, y)),
+                    Seg::Line(x, y) => path.line_to(at(x, y)),
+                    Seg::Cubic(a, b, c) => path.cubic_bezier_to(at(c.0, c.1), at(a.0, a.1), at(b.0, b.1)),
                 }
-                if let Ok(path) = path.build() {
-                    window.paint_path(path, color);
-                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
             }
         },
     )
     .w(px(size.0))
     .h(px(size.1))
+}
+
+/// The filled SVG artwork, tinted with the panel's text colour (gpui paints
+/// an SVG as a mask in the element's text colour).
+fn letters(svg: &'static [u8], color: Hsla) -> impl IntoElement {
+    gpui::svg().data(svg).w(px(find_icon::LETTERS_WIDTH)).h(px(find_icon::LETTERS_HEIGHT)).text_color(color)
 }
 
 impl Root {
@@ -126,7 +130,7 @@ impl Root {
         self.go_to_match(next, window, cx);
     }
 
-    /// The plain R button: replaces the current match and moves to the next.
+    /// The "Rp" button: replaces the current match and moves to the next.
     /// With no current match it selects one first.
     pub(crate) fn replace_current(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
         self.refresh_find(cx);
@@ -221,7 +225,7 @@ impl Root {
         let bottom = find::bottom_offset(self.update_notice.is_some(), self.status_line().is_some());
         let alpha = if platform::reduce_transparency() { 1.0 } else { CARD_ALPHA };
         let label = find::count_label(self.find_current, self.find_matches.len(), self.find.read(cx).query().is_empty());
-        let button = |id: &'static str, aria: String, size: (f32, f32), paths: Vec<(Vec<Seg>, (f32, f32))>| {
+        let button = |id: &'static str, aria: String, icon: AnyElement| {
             div()
                 .id(id)
                 .role(Role::Button)
@@ -235,9 +239,8 @@ impl Root {
                 .rounded(px(6.))
                 .cursor_pointer()
                 .hover(move |s| s.bg(theme.button))
-                .child(icon(size, paths, theme.text))
+                .child(icon)
         };
-        let r_size = (find_icon::R_WIDTH, find_icon::R_HEIGHT);
         let chevron_size = (4.5, 9.0);
         let replace_open = self.find_replace;
         Some(
@@ -265,11 +268,11 @@ impl Root {
                 .child(self.find_text_box(Which::Find, theme, window, cx))
                 .when(replace_open, |p| p.child(self.find_text_box(Which::Replace, theme, window, cx)))
                 .child(
-                    button("find-previous", t("find.previous_label"), chevron_size, vec![(find_icon::chevron(false), (0.0, 0.0))])
+                    button("find-previous", t("find.previous_label"), chevron(find_icon::chevron(false), chevron_size, theme.text).into_any_element())
                         .on_click(cx.listener(|this, _, window, cx| this.step_find(Step::Previous, window, cx))),
                 )
                 .child(
-                    button("find-next", t("find.next_label"), chevron_size, vec![(find_icon::chevron(true), (0.0, 0.0))])
+                    button("find-next", t("find.next_label"), chevron(find_icon::chevron(true), chevron_size, theme.text).into_any_element())
                         .on_click(cx.listener(|this, _, window, cx| this.step_find(Step::Next, window, cx))),
                 )
                 .child(
@@ -284,20 +287,14 @@ impl Root {
                 )
                 .when(replace_open, |p| {
                     p.child(
-                        button("find-replace", t("find.replace_label"), r_size, vec![(find_icon::letter_r(), (0.0, 0.0))])
+                        button("find-replace", t("find.replace_label"), letters(find_icon::REPLACE_SVG, theme.text).into_any_element())
                             .on_click(cx.listener(|this, _, window, cx| this.replace_current(window, cx))),
                     )
                 })
                 .child(if replace_open {
-                    let offset = find_icon::struck_offset();
-                    button(
-                        "find-close-replace",
-                        t("find.close_replace_label"),
-                        find_icon::struck_size(),
-                        vec![(find_icon::letter_r(), offset), (find_icon::slash(), offset)],
-                    )
+                    button("find-close-replace", t("find.close_replace_label"), letters(find_icon::RETURN_SVG, theme.text).into_any_element())
                 } else {
-                    button("find-show-replace", t("find.show_replace_label"), r_size, vec![(find_icon::letter_r(), (0.0, 0.0))])
+                    button("find-show-replace", t("find.show_replace_label"), letters(find_icon::REPLACE_SVG, theme.text).into_any_element())
                 }
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_replace(window, cx)))),
         )
