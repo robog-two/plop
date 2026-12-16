@@ -1,3 +1,3 @@
-## What's new in 0.4.7
+## What's new in 0.4.8
 
-- You can now export a document as a Word document (.docx) or an OpenDocument Text file (.odt). Find both under File, then Export.
+- Plop can now check your spelling and grammar. Turn it on or off under View, then Spelling & Grammar Errors. It is off each time you open a document. Misspelled words get a purple wavy underline, and grammar problems get a blue one.
