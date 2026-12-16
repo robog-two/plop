@@ -44,6 +44,10 @@ pub fn main_screen_area() -> Rect {
 pub fn attach_bubble(_bubble: NsWindow, _parent: NsWindow) {}
 pub fn raise_above(_window: NsWindow, _parent: NsWindow) {}
 pub fn close(_window: NsWindow) {}
+pub fn is_child(_window: NsWindow) -> bool {
+    false
+}
+
 pub fn set_visible(_window: NsWindow, _visible: bool) {}
 pub fn reduce_transparency() -> bool {
     false

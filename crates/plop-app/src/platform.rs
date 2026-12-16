@@ -463,7 +463,15 @@ pub fn set_visible(window: NsWindow, visible: bool) {
     }
 }
 
-/// A hidden bubble is taken out of its parent's children and off the screen.
+/// Whether the window is a child of another window right now.
+pub fn is_child(window: NsWindow) -> bool {
+    unsafe {
+        let parent: *mut AnyObject = msg_send![window, parentWindow];
+        !parent.is_null()
+    }
+}
+
+/// A hidden bubble is taken out of its parent's children and made transparent.
 /// A capture of the window covers the window and all its child windows, so a
 /// hidden child, even a transparent one, would stretch the picture.
 fn set_visible_now(window: NsWindow, visible: bool) {
@@ -473,8 +481,10 @@ fn set_visible_now(window: NsWindow, visible: bool) {
         let owner = BUBBLE_PARENTS.with(|m| m.borrow().get(&(window as usize)).copied()).map_or(parent, |p| p as *mut AnyObject);
         let change = crate::bubbles::child_change(attached, visible);
         if change == crate::bubbles::ChildChange::Remove && attached {
+            // The window stays ordered in, only transparent: ordering it out
+            // would stop GPUI's display link and a later add would not bring
+            // it back on screen.
             let _: () = msg_send![owner, removeChildWindow: window];
-            let _: () = msg_send![window, orderOut: std::ptr::null_mut::<AnyObject>()];
         }
         let _: () = msg_send![window, setAlphaValue: if visible { 1.0f64 } else { 0.0f64 }];
         let _: () = msg_send![window, setIgnoresMouseEvents: Bool::new(!visible)];

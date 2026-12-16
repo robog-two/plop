@@ -306,6 +306,13 @@ pub fn child_change(is_child: bool, visible: bool) -> ChildChange {
     }
 }
 
+/// Whether the platform must be told about a bubble this frame: when its
+/// visibility changed, or when it should be shown and its window is not a
+/// child, so the hub's flag can never stay out of step with the window.
+fn needs_platform_visibility(flag: bool, want: bool, is_child: bool) -> bool {
+    flag != want || (want && !is_child)
+}
+
 impl BubbleHub {
     fn new() -> Self {
         let sample = sample_mode();
@@ -1099,10 +1106,11 @@ impl BubbleHub {
                     App::notify(cx, id);
                 }
             }
-            if visible != b.visible {
+            if needs_platform_visibility(b.visible, visible, platform::is_child(ns)) {
+                let changed = visible != b.visible;
                 b.visible = visible;
                 platform::set_visible(ns, visible);
-                if visible {
+                if visible && changed {
                     // A bubble added as a child lands in front of the others.
                     self.raised = None;
                 }
@@ -1868,6 +1876,15 @@ mod tests {
         let mut new = anchors(0..2, 10.);
         new.rows = old.rows[..2].into();
         assert_eq!(scroll_delta(&old, &new), 0.);
+    }
+
+    #[test]
+    fn a_shown_bubble_that_is_not_a_child_is_added_again() {
+        assert!(needs_platform_visibility(true, true, false));
+        assert!(needs_platform_visibility(false, true, false));
+        assert!(needs_platform_visibility(true, false, true));
+        assert!(!needs_platform_visibility(true, true, true));
+        assert!(!needs_platform_visibility(false, false, false));
     }
 
     #[test]
