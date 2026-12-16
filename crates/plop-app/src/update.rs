@@ -110,20 +110,32 @@ pub fn write_dismissed(support: &Path, version: Version) -> std::io::Result<()> 
     fs::rename(temp, support.join(DISMISSED_FILE))
 }
 
-/// Asks GitHub for the latest release and returns the answer's text. Any
-/// failure, such as no network, a rate limit or a slow answer, gives None.
-pub fn fetch(app_version: &str) -> Option<String> {
+/// Asks GitHub for the latest release and returns the answer's text. The TLS
+/// provider and root certificates are named outright: ureq's defaults are
+/// rustls and bundled roots, neither of which this build includes, so leaving
+/// them out would fail every https request (Security.framework on macOS).
+pub fn fetch_result(app_version: &str) -> Result<String, ureq::Error> {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
         .user_agent(format!("Plop/{app_version}"))
+        .tls_config(tls)
         .build()
         .into();
     let mut response = agent
         .get(LATEST_URL)
         .header("Accept", "application/vnd.github+json")
-        .call()
-        .ok()?;
-    response.body_mut().with_config().limit(MAX_BODY).read_to_string().ok()
+        .call()?;
+    response.body_mut().with_config().limit(MAX_BODY).read_to_string()
+}
+
+/// Like `fetch_result`, but any failure, such as no network, a rate limit or a
+/// slow answer, gives None.
+pub fn fetch(app_version: &str) -> Option<String> {
+    fetch_result(app_version).ok()
 }
 
 #[cfg(test)]
@@ -132,6 +144,44 @@ mod tests {
 
     const BODY: &str = r#"{"tag_name":"v0.4.0","draft":false,"prerelease":false,
         "html_url":"https://github.com/robog-two/plop/releases/tag/v0.4.0","name":"x"}"#;
+
+    /// GitHub's real answer for the latest release (v0.4.2 when saved), minus the
+    /// author and uploader account details.
+    const REAL: &str = include_str!("../testdata/github-latest-release.json");
+
+    #[test]
+    fn reads_githubs_real_answer() {
+        let release = parse_release(REAL).expect("the real answer parses");
+        assert_eq!(release.version, Version(0, 4, 2));
+        assert_eq!(release.url, "https://github.com/robog-two/plop/releases/tag/v0.4.2");
+        assert!(REAL.len() < MAX_BODY as usize);
+        // Behind the release: the notice shows, unless it was dismissed.
+        assert_eq!(decide(REAL, "0.4.1", None), Some(release));
+        assert_eq!(decide(REAL, "0.4.1", Some("0.4.2")), None);
+        // Up to date, or ahead of the latest release: nothing.
+        assert_eq!(decide(REAL, "0.4.2", None), None);
+        assert_eq!(decide(REAL, "0.4.3", None), None);
+    }
+
+    /// The one live check. It asks GitHub for real, so it only runs on request:
+    /// `cargo test -p plop-app --lib update -- --ignored`. With no network it
+    /// says so and passes, but a TLS or parsing failure fails it.
+    #[test]
+    #[ignore = "asks api.github.com"]
+    fn live_latest_release_reads() {
+        match fetch_result("0.0.0-test") {
+            Ok(body) => {
+                let release = parse_release(&body).expect("GitHub's answer parses");
+                assert!(decide(&body, "0.0.1", None).is_some());
+                assert!(release.url.starts_with(RELEASE_PREFIX));
+            }
+            Err(ureq::Error::HostNotFound | ureq::Error::ConnectionFailed | ureq::Error::Timeout(_) | ureq::Error::Io(_)) => {
+                eprintln!("no network, live check skipped");
+            }
+            Err(ureq::Error::StatusCode(403 | 429)) => eprintln!("rate limited, live check skipped"),
+            Err(other) => panic!("the request failed: {other}"),
+        }
+    }
 
     #[test]
     fn parses_versions() {

@@ -1,0 +1,37 @@
+{
+ "url": "https://api.github.com/repos/robog-two/plop/releases/484060586",
+ "assets_url": "https://api.github.com/repos/robog-two/plop/releases/484060586/assets",
+ "upload_url": "https://uploads.github.com/repos/robog-two/plop/releases/484060586/assets{?name,label}",
+ "html_url": "https://github.com/robog-two/plop/releases/tag/v0.4.2",
+ "id": 484060586,
+ "node_id": "RE_kwDOWRc_984c2i2q",
+ "tag_name": "v0.4.2",
+ "target_commitish": "bb9aca1b67d95c6152db0496f63efdf3447c6e0a",
+ "name": "Plop 0.4.2",
+ "draft": false,
+ "immutable": false,
+ "prerelease": false,
+ "created_at": "2026-12-15T23:40:16Z",
+ "updated_at": "2026-12-16T00:04:30Z",
+ "published_at": "2026-12-16T00:04:30Z",
+ "assets": [
+  {
+   "url": "https://api.github.com/repos/robog-two/plop/releases/assets/887781788",
+   "id": 887781788,
+   "node_id": "RA_kwDOWRc_98406nmc",
+   "name": "Plop-0.4.2.zip",
+   "label": "",
+   "content_type": "application/zip",
+   "state": "uploaded",
+   "size": 95535696,
+   "digest": "sha256:a78e7d5a56550096ff57d3104f29efc430a7de0f1e6757f8d0bc7541427ee236",
+   "download_count": 0,
+   "created_at": "2026-12-16T00:04:24Z",
+   "updated_at": "2026-12-16T00:04:29Z",
+   "browser_download_url": "https://github.com/robog-two/plop/releases/download/v0.4.2/Plop-0.4.2.zip"
+  }
+ ],
+ "tarball_url": "https://api.github.com/repos/robog-two/plop/tarball/v0.4.2",
+ "zipball_url": "https://api.github.com/repos/robog-two/plop/zipball/v0.4.2",
+ "body": "## What's new in 0.4.2\n\n- The View menu has a new Count submenu. Choose Characters, Words or Pages to see how long your document is. The page count is an estimate based on how Plop prints to PDF.\n\nPlop 0.x releases are beta software.\n\nDownload Plop-0.4.2.zip for Intel and Apple silicon Macs running macOS 13 or later. The app is signed and notarized.\n\n**Upgrading from 0.1.0?** Back up your documents before opening them. Plop migrates older documents to the new format.\n"
+}
