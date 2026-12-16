@@ -86,6 +86,8 @@ pub struct Root {
     ns_window: Option<platform::NsWindow>,
     hub: Option<Entity<BubbleHub>>,
     status: Option<String>,
+    /// The status is a count message, which goes away on typing or after a while.
+    count_notice: Option<plop_app::count::CountNotice>,
     /// The status line is showing a failed save, which a good save clears.
     save_failed: bool,
     package: PathBuf,
@@ -308,6 +310,7 @@ impl Root {
             }
             if matches!(event, EditorEvent::Key | EditorEvent::Extracted) {
                 this.edited(cx);
+                this.clear_count(true, cx);
             }
             if matches!(event, EditorEvent::Revealed) {
                 this.refresh_find(cx);
@@ -559,6 +562,7 @@ impl Root {
             bubbled_dirty: false,
             status_fade: Default::default(),
             status_shown: String::new(),
+            count_notice: None,
         };
         root.register(window.window_handle(), cx);
         // Development snapshots can show the Find panel: 1 for Find, 2 with Replace open.
@@ -857,6 +861,16 @@ impl Root {
     }
 
     /// Persist each edit, grouping contiguous typing until a period or pause.
+    /// Drops the count message when the writer edited or it has been up long enough.
+    fn clear_count(&mut self, edited: bool, cx: &mut Context<Self>) {
+        let Some(notice) = &self.count_notice else { return };
+        if notice.should_clear(self.status.as_deref(), bubbles::epoch_ms(), edited) {
+            self.status = None;
+            self.count_notice = None;
+            cx.notify();
+        }
+    }
+
     fn edited(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
         self.edit_count += 1;

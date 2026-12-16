@@ -96,6 +96,35 @@ pub fn pages_message(n: usize) -> String {
     message("count.pages_one", "count.pages_many", n)
 }
 
+/// How long a count message stays up when nothing is typed.
+pub const NOTICE_MS: f64 = 15_000.0;
+
+/// A count message in the status line, and when it appeared. Only a status
+/// that still reads the same text is this notice, so a save or export problem
+/// that took its place is never dismissed by it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CountNotice {
+    text: String,
+    since: f64,
+}
+
+impl CountNotice {
+    /// A count message shown at `now` (milliseconds). A newer one restarts the clock.
+    pub fn new(text: &str, now: f64) -> Self {
+        CountNotice { text: text.to_string(), since: now }
+    }
+
+    pub fn since(&self) -> f64 {
+        self.since
+    }
+
+    /// Whether the status line should drop its message: the writer edited the
+    /// text, or the notice is 15 seconds old. Any other status stays.
+    pub fn should_clear(&self, status: Option<&str>, now: f64, edited: bool) -> bool {
+        status == Some(self.text.as_str()) && (edited || now - self.since >= NOTICE_MS)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +201,31 @@ mod tests {
         assert!(pages_estimate(&one_paragraph(per_page * 2), Paper::A4) >= 2);
         assert!(pages_estimate(&lines(per_page * 3), Paper::A4) >= 3);
         assert_eq!(pages_estimate(&lines(3), Paper::Letter), 1);
+    }
+
+    #[test]
+    fn count_notice_clears_on_typing_or_after_fifteen_seconds() {
+        let n = CountNotice::new("12 words", 1000.0);
+        assert!(!n.should_clear(Some("12 words"), 1000.0, false));
+        assert!(!n.should_clear(Some("12 words"), 15_999.0, false));
+        assert!(n.should_clear(Some("12 words"), 16_000.0, false));
+        assert!(n.should_clear(Some("12 words"), 1001.0, true));
+    }
+
+    #[test]
+    fn count_notice_never_clears_other_statuses() {
+        let n = CountNotice::new("12 words", 0.0);
+        assert!(!n.should_clear(Some("Save failed"), 99_000.0, true));
+        assert!(!n.should_clear(None, 99_000.0, true));
+    }
+
+    #[test]
+    fn newer_count_restarts_the_clock() {
+        let old = CountNotice::new("12 words", 0.0);
+        let new = CountNotice::new("13 words", 10_000.0);
+        assert!(old.should_clear(Some("12 words"), 15_000.0, false));
+        assert!(!new.should_clear(Some("13 words"), 15_000.0, false));
+        assert!(new.should_clear(Some("13 words"), 25_000.0, false));
+        assert!(!old.should_clear(Some("13 words"), 25_000.0, false));
     }
 }

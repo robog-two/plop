@@ -45,9 +45,24 @@ impl Root {
     /// Says a count of the front document in the status line.
     pub(crate) fn show_count(&mut self, say: fn(usize) -> String, count: impl FnOnce(&str) -> usize, cx: &mut Context<Self>) {
         let n = count(self.editor.read(cx).raw());
-        self.status = Some(say(n));
+        let text = say(n);
+        let notice = plop_app::count::CountNotice::new(&text, crate::bubbles::epoch_ms());
+        let since = notice.since();
+        self.status = Some(text);
+        self.count_notice = Some(notice);
         self.save_failed = false;
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(plop_app::count::NOTICE_MS as u64)).await;
+            this.update(cx, |this, cx| {
+                // A newer count has its own timer.
+                if this.count_notice.as_ref().is_some_and(|n| n.since() == since) {
+                    this.clear_count(false, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn export_done(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
