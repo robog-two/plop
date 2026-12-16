@@ -28,6 +28,7 @@ pub mod motion;
 pub mod paths;
 pub mod pending;
 pub mod popover;
+pub mod proof_worker;
 pub mod proofing;
 pub mod related;
 pub mod reopen;

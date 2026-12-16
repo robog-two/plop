@@ -73,6 +73,7 @@ impl Root {
         });
         self.sync_comments(cx);
         self.refresh_find(cx);
+        self.proof_changed(cx);
         self.last_search = None;
         self.schedule_search(Duration::ZERO, cx);
         cx.notify();

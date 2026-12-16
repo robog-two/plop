@@ -162,6 +162,10 @@ pub fn run_headless() {
     // The snapshots take about ten seconds of the app's own time.
     for _ in 0..400 {
         cx.run_until_parked();
+        if std::env::var("PLOP_SNAPSHOT_PROOF").is_ok() {
+            // The checker runs on a thread of its own, in real time.
+            std::thread::sleep(Duration::from_millis(10));
+        }
         cx.advance_clock(Duration::from_millis(50));
     }
     cx.run_until_parked();

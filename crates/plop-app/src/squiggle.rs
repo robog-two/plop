@@ -16,7 +16,7 @@ pub struct Wave {
 /// How far below the top of a line the centre of the wave sits, as a
 /// fraction of the font size. Just under the baseline, above the descenders
 /// of most letters, and always inside the line.
-const BELOW_TOP: f32 = 1.17;
+const BELOW_TOP: f32 = 1.27;
 
 /// Height of a wave above and below its centre, and the length of one full
 /// wave, for a font size.

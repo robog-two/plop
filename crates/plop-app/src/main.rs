@@ -67,7 +67,7 @@ use plop_store::{Store, StoreError};
 use plop_app::strings::{t, tf};
 use theme::Theme;
 
-actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, ResolvedComments, BubbledText, Open, ExportMarkdown, ExportPdf, ExportDocx, ExportOdt, CountCharacters, CountPages, CountWords, FindInDocument, Sources, Undo, Redo, AddComment, ReplyToComment, ResolveComment, ExtractToBubble]);
+actions!(plop, [About, Quit, Close, Minimize, Zoom, Checkpoint, MoveTo, DocumentHistory, ResolvedComments, BubbledText, Open, ExportMarkdown, ExportPdf, ExportDocx, ExportOdt, CountCharacters, CountPages, CountWords, FindInDocument, Sources, Undo, Redo, AddComment, ReplyToComment, ResolveComment, ExtractToBubble, ToggleSpellingGrammar]);
 
 /// A period belongs to this undo step and leaves no step open for the next key.
 fn extend_typing(burst: &mut Option<(Instant, usize)>, span: Option<editor::TypingSpan>, now: Instant) -> bool {
@@ -159,6 +159,9 @@ pub struct Root {
     status_fade: plop_app::transition::Transition,
     /// The message last shown, kept while it fades out.
     status_shown: String,
+    /// Spelling and grammar checking: off for every document that opens.
+    proof: plop_app::proofing::State,
+    proof_worker: Option<plop_app::proof_worker::Worker>,
 }
 
 /// Which document a new window opens.
@@ -289,7 +292,14 @@ impl Root {
             // The sample document and its bubbles are only for the self check
             // and the snapshots. Nothing is written.
             let package = session::start_package(explicit.as_deref(), None, &support);
-            Start { store: None, package, text: plop_app::sample::DOCUMENT.to_string(), status: None }
+            #[allow(unused_mut)]
+            let mut text = plop_app::sample::DOCUMENT.to_string();
+            // Development snapshots can show the spelling and grammar squiggles.
+            #[cfg(feature = "snapshot")]
+            if std::env::var("PLOP_SNAPSHOT_PROOF").is_ok() {
+                text.insert_str(0, "This sentance has a speling mistake and an grammar problem, and the paragraph is written long enough that it must wrap onto a second line so a squiggle can cross the wrap, with enviroment misspeled near the end of that line. Their going to the store, and we was happy about it.\n\n");
+            }
+            Start { store: None, package, text, status: None }
         } else {
             match wanted {
                 Wanted::Prepared(start) => start,
@@ -318,6 +328,7 @@ impl Root {
             }
             if matches!(event, EditorEvent::Revealed) {
                 this.refresh_find(cx);
+                this.proof_changed(cx);
                 return;
             }
             let Some(hub) = this.hub.clone() else { return };
@@ -569,9 +580,15 @@ impl Root {
             bubbled_dirty: false,
             status_fade: Default::default(),
             status_shown: String::new(),
+            proof: Default::default(),
+            proof_worker: None,
             count_notice: None,
         };
         root.register(window.window_handle(), cx);
+        #[cfg(feature = "snapshot")]
+        if std::env::var("PLOP_SNAPSHOT_PROOF").is_ok() {
+            root.toggle_proofing(cx);
+        }
         // Development snapshots can show the Find panel: 1 for Find, 2 with Replace open.
         #[cfg(feature = "snapshot")]
         if let Ok(mode) = std::env::var("PLOP_SNAPSHOT_FIND") {
@@ -887,11 +904,82 @@ impl Root {
         self.send_text(extend, cx);
         self.sync_comments(cx);
         self.refresh_find(cx);
+        self.proof_changed(cx);
         // Bubbles return one second after the last edit, with passages found
         // for the new text.
         self.last_key = Some(Instant::now());
         self.last_search = None;
         self.schedule_search(RETURN_DELAY + Duration::from_millis(50), cx);
+    }
+
+    /// The Spelling & Grammar Errors item in the View menu.
+    fn toggle_proofing(&mut self, cx: &mut Context<Self>) {
+        let on = self.proof.toggle();
+        self.editor.update(cx, |e, cx| e.set_proofing(on, cx));
+        if on {
+            self.proof_worker = Some(plop_app::proof_worker::Worker::start());
+            self.schedule_proof(Duration::ZERO, cx);
+        } else {
+            // Dropping the worker ends its thread and forgets what it found.
+            self.proof_worker = None;
+        }
+        cx.notify();
+    }
+
+    /// The visible text changed. Checking waits for half a second of quiet.
+    fn proof_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.proof.on {
+            return;
+        }
+        self.proof.edited(Instant::now());
+        if let Some(worker) = &self.proof_worker {
+            worker.set_latest(self.proof.revision);
+        }
+        self.schedule_proof(plop_app::proofing::QUIET, cx);
+    }
+
+    /// Checks the text after `delay`, unless it changes again first, on the
+    /// worker thread. Only an answer for the text as it still is gets drawn.
+    fn schedule_proof(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        let revision = self.proof.revision;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let job = this
+                .update(cx, |this, cx| {
+                    let now = Instant::now();
+                    if !this.proof.accepts(revision) || !plop_app::proofing::quiet_enough(this.proof.last_edit, now) {
+                        return None;
+                    }
+                    let editor = this.editor.read(cx);
+                    // Revealed codes are not the text to check.
+                    if editor.document().reveal {
+                        return None;
+                    }
+                    let doc = editor.document();
+                    let paragraphs: Vec<_> = doc.paragraphs().into_iter().map(|p| p.vis).collect();
+                    let pieces = plop_app::proofing::pieces(&doc.vis, &paragraphs);
+                    this.proof_worker.as_ref().map(|w| w.check(revision, doc.vis.clone(), pieces))
+                })
+                .ok()
+                .flatten();
+            let Some(answer) = job else { return };
+            let Ok(Some(marks)) = answer.await else { return };
+            this.update(cx, |this, cx| {
+                if this.proof.accepts(revision) {
+                    this.editor.update(cx, |e, cx| e.set_proof_marks(marks, cx));
+                }
+            })
+            .ok();
+            // Once the caret's word is no longer held back, draw it too.
+            cx.background_executor().timer(plop_app::proofing::CARET_HOLD).await;
+            this.update(cx, |this, cx| {
+                if this.proof.accepts(revision) {
+                    this.editor.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Keeps the comments on their text after an edit, and shows them again
@@ -1388,6 +1476,9 @@ impl Root {
         self.status = None;
         self.save_failed = false;
         session::write_last(&self.support, &self.package).ok();
+        // Another document starts with checking off.
+        self.proof.reset();
+        self.proof_worker = None;
         self.editor.update(cx, |e, cx| {
             e.set_raw(&text, cx);
             e.resend_anchors(cx);
@@ -1539,6 +1630,7 @@ impl Render for Root {
                     this.resolve_comment(id, window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &ToggleSpellingGrammar, _, cx| this.toggle_proofing(cx)))
             .on_action(cx.listener(|this, _: &Checkpoint, window, cx| this.checkpoint(window, cx)))
             .on_action(cx.listener(|this, _: &DocumentHistory, window, cx| this.show_history(window, cx)))
             .on_action(cx.listener(|this, _: &ResolvedComments, window, cx| this.show_resolved(window, cx)))
@@ -1623,6 +1715,7 @@ fn action_for(command: Command) -> Box<dyn Action> {
         Command::CountPages => Box::new(CountPages),
         Command::CountWords => Box::new(CountWords),
         Command::Find => Box::new(FindInDocument),
+        Command::SpellingGrammar => Box::new(ToggleSpellingGrammar),
         Command::Sources => Box::new(Sources),
         Command::Undo => Box::new(Undo),
         Command::Redo => Box::new(Redo),

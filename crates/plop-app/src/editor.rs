@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gpui::{
     actions, div, fill, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context,
     DispatchPhase, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hsla, KeyBinding, LayoutId,
+    Focusable, FontFeatures, PathBuilder, FontStyle, FontWeight, GlobalElementId, Hsla, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
     ScrollEvent, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
@@ -20,6 +20,8 @@ use plop_app::hit::{self, Row};
 use plop_app::lists::{self, Backspace as BackspaceRule, Enter as EnterRule, ListKind};
 use plop_app::menu::{ContextState, Format, State};
 use plop_app::pending::{self, Event as PendingEvent};
+use plop_app::proofing::{self, Mark};
+use plop_app::squiggle;
 use plop_app::styling::{self, Inline, Pending};
 use plop_app::tags::{self, Doc};
 
@@ -204,6 +206,14 @@ pub struct Editor {
     comment_marks: Vec<Range<usize>>,
     /// The matches of Find in Document, as visible offsets, lightly marked.
     find_marks: Vec<Range<usize>>,
+    /// Spelling and grammar checking is on for this document.
+    proofing: bool,
+    /// The problems found, as visible offsets, drawn as squiggles under the text.
+    proof_marks: Vec<Mark>,
+    /// The visible text the marks belong to, to move them along with an edit.
+    proof_vis: String,
+    /// When the text last changed, while checking is on.
+    proof_edit: Option<std::time::Instant>,
     // Adjacent insertions may share an undo step. Other edits are independent.
     pub typing_span: Option<TypingSpan>,
     /// Set while Extract to Bubble edits, so the edit is told apart from typing.
@@ -239,6 +249,10 @@ impl Editor {
             last_format: None,
             comment_marks: Vec::new(),
             find_marks: Vec::new(),
+            proofing: false,
+            proof_marks: Vec::new(),
+            proof_vis: String::new(),
+            proof_edit: None,
             typing_span: None,
             extracting: false,
             theme,
@@ -258,11 +272,16 @@ impl Editor {
     /// Puts a whole new text in the editor, as when another document opens.
     /// It does not count as an edit.
     pub fn set_raw(&mut self, raw: &str, cx: &mut Context<Self>) {
+        // Checking is off again for every document that opens.
+        self.proofing = false;
+        self.proof_marks.clear();
+        self.proof_edit = None;
         self.load_doc(tags::parse(&tags::normalize(raw)), 0..0, cx);
     }
 
     fn load_doc(&mut self, doc: Doc, selection: Range<usize>, cx: &mut Context<Self>) {
         self.doc = Arc::new(doc);
+        self.follow_proof_edit();
         self.sel = selection;
         self.typing_span = None;
         self.reversed = false;
@@ -296,16 +315,19 @@ impl Editor {
     /// What the Format menu shows for the caret or selection.
     pub fn format(&self) -> Format {
         if self.doc.reveal {
-            return pending::format_for(
-                styling::StyleState { bold: false, italic: false, heading: None, list: None },
-                Pending::default(),
-                true,
-                true,
-            );
+            return Format {
+                proofing: self.proofing,
+                ..pending::format_for(
+                    styling::StyleState { bold: false, italic: false, heading: None, list: None },
+                    Pending::default(),
+                    true,
+                    true,
+                )
+            };
         }
         let shown = pending::format_for(styling::style_state(&self.doc, &self.sel), self.pending, self.sel.is_empty(), false);
         let in_comment = self.comment_marks.iter().any(|m| comments::covers(m, &self.sel));
-        Format { selection: !self.sel.is_empty(), in_comment, ..shown }
+        Format { selection: !self.sel.is_empty(), in_comment, proofing: self.proofing, ..shown }
     }
 
     /// Sets the text ranges to mark as commented on.
@@ -323,6 +345,44 @@ impl Editor {
             self.find_marks = marks;
             cx.notify();
         }
+    }
+
+    pub fn proofing(&self) -> bool {
+        self.proofing
+    }
+
+    /// Turns the underlining of spelling and grammar problems on or off.
+    /// Off drops every mark.
+    pub fn set_proofing(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.proofing == on {
+            return;
+        }
+        self.proofing = on;
+        self.proof_marks.clear();
+        self.proof_edit = None;
+        self.proof_vis = if on { self.doc.vis.clone() } else { String::new() };
+        self.announce_format(cx);
+        cx.notify();
+    }
+
+    /// Replaces the problems to underline, with the ones found in the text as it is now.
+    pub fn set_proof_marks(&mut self, marks: Vec<Mark>, cx: &mut Context<Self>) {
+        if self.proofing && self.proof_marks != marks {
+            self.proof_marks = marks;
+            cx.notify();
+        }
+    }
+
+    /// The problems drawn now are the ones found for an older text. Moves
+    /// them along with an edit and drops the ones the edit touched.
+    fn follow_proof_edit(&mut self) {
+        if !self.proofing || self.proof_vis == self.doc.vis {
+            return;
+        }
+        let (start, removed, inserted) = comments::edit_between(&self.proof_vis, &self.doc.vis);
+        self.proof_marks = proofing::shift_marks(&self.proof_marks, start, removed, inserted);
+        self.proof_vis = self.doc.vis.clone();
+        self.proof_edit = Some(std::time::Instant::now());
     }
 
     /// Selects a visible range, as a match of Find in Document, and scrolls
@@ -496,6 +556,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.doc = Arc::new(Doc::new(&raw, self.doc.reveal));
+        self.follow_proof_edit();
         let caret = caret.min(self.doc.vis.len());
         self.sel = caret..caret;
         self.reversed = false;
@@ -744,6 +805,9 @@ impl Editor {
         let doc = Doc::new(&self.doc.raw, !self.doc.reveal);
         self.sel = doc.raw_to_vis(raw_start)..doc.raw_to_vis(raw_end);
         self.doc = Arc::new(doc);
+        // The checked text is the one without the tags. Its marks come back with a new check.
+        self.proof_marks.clear();
+        self.proof_vis = self.doc.vis.clone();
         self.reversed = false;
         self.caret_below = false;
         self.marked = None;
@@ -1130,7 +1194,15 @@ struct EditorElement {
     editor: Entity<Editor>,
 }
 
+/// A squiggle ready to stroke: its corners on screen, its color and its width.
+struct Squiggle {
+    points: Vec<Point<Pixels>>,
+    color: Hsla,
+    width: f32,
+}
+
 struct Prepaint {
+    squiggles: Vec<Squiggle>,
     marks: Vec<PaintQuad>,
     selection: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
@@ -1323,7 +1395,10 @@ impl Element for EditorElement {
         let layout = editor.layout.as_ref().unwrap();
         let mut selection = Vec::new();
         let mut marks = Vec::new();
+        let mut squiggles = Vec::new();
         let mut cursor = None;
+        let holding = editor.proofing && proofing::holding(editor.proof_edit, std::time::Instant::now());
+        let proof_caret = sel.is_empty().then_some(cursor_at);
         for p in &layout.paras[layout.drawn.clone()] {
             let y0 = bounds.top() + p.top - scroll_y;
             // Commented text, behind the selection. Revealed codes have other
@@ -1351,6 +1426,37 @@ impl Element for EditorElement {
                             ),
                             color,
                         ));
+                    }
+                }
+            }
+            // Squiggles under the problems in this paragraph. Revealed codes show
+            // other text than the checked one.
+            if let (true, false, Some(line)) = (editor.proofing, editor.doc.reveal, &p.line) {
+                let font_size = f32::from(p.line_height) / plop_app::fonts::LINE_HEIGHT;
+                for mark in proofing::visible(&editor.proof_marks, &editor.doc.vis, proof_caret, holding) {
+                    let (lo, hi) = (mark.range.start.max(p.vis.start), mark.range.end.min(p.vis.end));
+                    if lo >= hi {
+                        continue;
+                    }
+                    let a = place(line, lo - p.vis.start, p.line_height, true).unwrap_or_default();
+                    let b = line.position_for_index(hi - p.vis.start, p.line_height).unwrap_or_default();
+                    let waves = squiggle::waves(
+                        (a.x.into(), a.y.into()),
+                        (b.x.into(), b.y.into()),
+                        p.line_height.into(),
+                        font_size,
+                        (bounds.size.width - p.indent).into(),
+                    );
+                    for wave in waves {
+                        let corners = squiggle::wave_points(wave, squiggle::amplitude(font_size), squiggle::period(font_size));
+                        if corners.len() < 2 {
+                            continue;
+                        }
+                        squiggles.push(Squiggle {
+                            points: corners.into_iter().map(|(x, y)| point(bounds.left() + p.indent + px(x), y0 + px(y))).collect(),
+                            color: theme.squiggle(mark.spelling),
+                            width: squiggle::thickness(font_size),
+                        });
                     }
                 }
             }
@@ -1395,7 +1501,7 @@ impl Element for EditorElement {
             }
         }
         let cursor = if focused { cursor } else { None };
-        Prepaint { marks, selection, cursor }
+        Prepaint { squiggles, marks, selection, cursor }
     }
 
     fn paint(
@@ -1423,6 +1529,19 @@ impl Element for EditorElement {
         }
         for quad in prepaint.selection.drain(..) {
             window.paint_quad(quad);
+        }
+        for sq in prepaint.squiggles.drain(..) {
+            let mut path = PathBuilder::stroke(px(sq.width));
+            let mut points = sq.points.into_iter();
+            if let Some(first) = points.next() {
+                path.move_to(first);
+            }
+            for p in points {
+                path.line_to(p);
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, sq.color);
+            }
         }
         // Take the layout out while drawing so the editor is not borrowed.
         let (scroll_y, layout) = self.editor.update(cx, |e, _| (e.scroll_y, e.layout.take()));
