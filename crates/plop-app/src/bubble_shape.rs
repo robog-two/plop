@@ -1,7 +1,11 @@
 //! The shape and size of a comment bubble. Pure numbers with no window code.
 //! A comment bubble has the usual bubble radius on three corners and a
 //! cinched bottom left corner: a small tight radius, so the bubble tapers to
-//! a soft little tail like a chat bubble, without coming to a point.
+//! a soft little tail like a chat bubble, without coming to a point. The
+//! cinched corner is the bottom one facing away from the page: bottom left
+//! for a bubble on the left of the page, bottom right for one on the right.
+
+use crate::bubble_layout::Side;
 
 /// The radius of the cinched corner, in points.
 pub const CINCH: f32 = 4.0;
@@ -89,11 +93,110 @@ pub struct Radii {
 
 /// The corner radii of a comment bubble of `w` by `h` points whose usual
 /// radius is `usual`. No radius is more than half of the shorter side, and
-/// the bottom left one is never larger than the usual one.
-pub fn comment_radii(w: f32, h: f32, usual: f32) -> Radii {
+/// the cinched bottom corner, the one away from the page on `side`, is never
+/// larger than the usual one.
+pub fn comment_radii(w: f32, h: f32, usual: f32, side: Side) -> Radii {
     let most = (w.min(h) / 2.0).max(0.0);
     let usual = usual.clamp(0.0, most);
-    Radii { top_left: usual, top_right: usual, bottom_right: usual, bottom_left: CINCH.min(usual) }
+    let cinched = CINCH.min(usual);
+    match side {
+        Side::Left => Radii { top_left: usual, top_right: usual, bottom_right: usual, bottom_left: cinched },
+        Side::Right => Radii { top_left: usual, top_right: usual, bottom_right: cinched, bottom_left: usual },
+    }
+}
+
+/// Which bottom corner of a bubble is pinched into a tail, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pinch {
+    None,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Pinch {
+    /// The corner of a comment bubble on `side` of the page that faces away from it.
+    pub fn away_from_page(side: Side) -> Pinch {
+        match side {
+            Side::Left => Pinch::BottomLeft,
+            Side::Right => Pinch::BottomRight,
+        }
+    }
+}
+
+/// The outline of a bubble in a square from -1 to 1 in both directions, y
+/// growing downward: a rounded square with a radius for each corner, in half
+/// widths. All four at 1 is the unit circle. Pure maths for the glass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Outline {
+    pub top_left: f32,
+    pub top_right: f32,
+    pub bottom_right: f32,
+    pub bottom_left: f32,
+}
+
+impl Outline {
+    pub const CIRCLE: Outline = Outline { top_left: 1.0, top_right: 1.0, bottom_right: 1.0, bottom_left: 1.0 };
+
+    /// A circle of `half` points radius with the `pinch` corner drawn in to
+    /// the radius of the cinch.
+    pub fn new(pinch: Pinch, half: f32) -> Outline {
+        let tail = (CINCH / half.max(1.0)).clamp(0.0, 1.0);
+        match pinch {
+            Pinch::None => Outline::CIRCLE,
+            Pinch::BottomLeft => Outline { bottom_left: tail, ..Outline::CIRCLE },
+            Pinch::BottomRight => Outline { bottom_right: tail, ..Outline::CIRCLE },
+        }
+    }
+
+    pub fn is_circle(&self) -> bool {
+        *self == Outline::CIRCLE
+    }
+
+    /// The signed distance to the edge: negative inside, zero on it.
+    pub fn sd(&self, x: f32, y: f32) -> f32 {
+        if self.is_circle() {
+            return x.hypot(y) - 1.0;
+        }
+        let r = match (x < 0.0, y < 0.0) {
+            (true, true) => self.top_left,
+            (false, true) => self.top_right,
+            (false, false) => self.bottom_right,
+            (true, false) => self.bottom_left,
+        };
+        let (qx, qy) = (x.abs() - (1.0 - r), y.abs() - (1.0 - r));
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+    }
+
+    /// How far the edge is from the middle along the unit direction `(dx, dy)`.
+    pub fn reach(&self, dx: f32, dy: f32) -> f32 {
+        if self.is_circle() {
+            return 1.0;
+        }
+        let (mut near, mut far) = (0.0f32, 2.0f32);
+        for _ in 0..24 {
+            let mid = (near + far) / 2.0;
+            if self.sd(dx * mid, dy * mid) < 0.0 {
+                near = mid;
+            } else {
+                far = mid;
+            }
+        }
+        (near + far) / 2.0
+    }
+
+    /// The distance from the middle in units of the way to the edge: zero in
+    /// the middle and one on the edge, in every direction. For the circle it
+    /// is the radius.
+    pub fn rho(&self, x: f32, y: f32) -> f32 {
+        let d = x.hypot(y);
+        if self.is_circle() {
+            return d;
+        }
+        if d < 1e-6 {
+            return 0.0;
+        }
+        d / self.reach(x / d, y / d)
+    }
 }
 
 /// The corner radii of a bubble of `w` by `h` points with the usual look: the
@@ -276,11 +379,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_cinched_corner_is_the_bottom_one_away_from_the_page() {
+        let l = comment_radii(220.0, 90.0, 10.0, Side::Left);
+        assert_eq!((l.bottom_left, l.bottom_right), (CINCH, 10.0));
+        let r = comment_radii(220.0, 90.0, 10.0, Side::Right);
+        assert_eq!((r.bottom_right, r.bottom_left), (CINCH, 10.0));
+        assert_eq!((r.top_left, r.top_right), (10.0, 10.0));
+        assert_eq!(Pinch::away_from_page(Side::Left), Pinch::BottomLeft);
+        assert_eq!(Pinch::away_from_page(Side::Right), Pinch::BottomRight);
+    }
+
+    #[test]
+    fn a_circle_outline_is_the_unit_circle() {
+        let o = Outline::new(Pinch::None, 20.0);
+        assert!(o.is_circle());
+        for (x, y) in [(0.0, 0.0), (0.5, -0.3), (1.2, 0.4), (-0.7, 0.7)] {
+            assert_eq!(o.sd(x, y), x.hypot(y) - 1.0);
+            assert_eq!(o.rho(x, y), x.hypot(y));
+        }
+    }
+
+    #[test]
+    fn the_tail_is_on_the_correct_side() {
+        let left = Outline::new(Pinch::BottomLeft, 20.0);
+        let right = Outline::new(Pinch::BottomRight, 20.0);
+        // Inside the square corner, outside the circle.
+        assert!(left.sd(-0.9, 0.9) < 0.0 && left.sd(0.9, 0.9) > 0.0);
+        assert!(right.sd(0.9, 0.9) < 0.0 && right.sd(-0.9, 0.9) > 0.0);
+        // The other corners stay round.
+        assert!(left.sd(0.9, -0.9) > 0.0 && left.sd(-0.9, -0.9) > 0.0);
+        // The tail is mirrored.
+        for (x, y) in [(-0.9, 0.9), (0.3, 0.6), (-0.2, -0.8)] {
+            assert!((left.sd(x, y) - right.sd(-x, y)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn the_edge_of_a_pinched_outline_is_continuous_and_stays_in_the_square() {
+        let o = Outline::new(Pinch::BottomLeft, 20.0);
+        let mut last = o.reach(1.0, 0.0);
+        for i in 1..=720 {
+            let a = i as f32 * std::f32::consts::TAU / 720.0;
+            let r = o.reach(a.cos(), a.sin());
+            assert!((1.0 - 1e-3..=1.35).contains(&r), "reach {r} at {i}");
+            assert!((r - last).abs() < 0.02, "edge jumps at {i}");
+            last = r;
+            assert!(o.sd(a.cos() * r, a.sin() * r).abs() < 1e-3);
+        }
+        // The tail reaches farthest toward the corner.
+        let diag = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(o.reach(-diag, diag) > 1.25);
+    }
+
+    #[test]
+    fn rho_is_zero_in_the_middle_and_one_on_the_edge() {
+        let o = Outline::new(Pinch::BottomRight, 20.0);
+        assert_eq!(o.rho(0.0, 0.0), 0.0);
+        let r = o.reach(0.6, 0.8);
+        assert!((o.rho(0.6 * r, 0.8 * r) - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
     fn only_the_bottom_left_corner_is_cinched() {
-        let r = comment_radii(40.0, 40.0, 20.0);
+        let r = comment_radii(40.0, 40.0, 20.0, Side::Left);
         assert_eq!((r.top_left, r.top_right, r.bottom_right), (20.0, 20.0, 20.0));
         assert_eq!(r.bottom_left, CINCH);
-        let r = comment_radii(220.0, 90.0, 10.0);
+        let r = comment_radii(220.0, 90.0, 10.0, Side::Left);
         assert_eq!((r.top_left, r.top_right, r.bottom_right, r.bottom_left), (10.0, 10.0, 10.0, CINCH));
     }
 
@@ -291,31 +455,31 @@ mod tests {
         let small = plain_radii(40.0, 40.0, 20.0);
         assert_eq!(small.bottom_left, 20.0);
         assert_eq!(plain_radii(10.0, 100.0, 14.0).bottom_left, 5.0);
-        assert_ne!(plain_radii(220.0, 100.0, 14.0).bottom_left, comment_radii(220.0, 100.0, 14.0).bottom_left);
+        assert_ne!(plain_radii(220.0, 100.0, 14.0).bottom_left, comment_radii(220.0, 100.0, 14.0, Side::Left).bottom_left);
     }
 
     #[test]
     fn the_tail_is_soft_and_never_pointy() {
         assert!(CINCH >= 2.0);
         for usual in [4.0, 6.0, 10.0, 20.0] {
-            let r = comment_radii(100.0, 100.0, usual);
+            let r = comment_radii(100.0, 100.0, usual, Side::Left);
             assert!(r.bottom_left >= 2.0, "radius {usual} gave a point");
         }
     }
 
     #[test]
     fn a_cinch_is_never_larger_than_the_usual_radius() {
-        let r = comment_radii(100.0, 100.0, 3.0);
+        let r = comment_radii(100.0, 100.0, 3.0, Side::Left);
         assert_eq!(r.bottom_left, 3.0);
-        assert_eq!(comment_radii(100.0, 100.0, 0.0).bottom_left, 0.0);
+        assert_eq!(comment_radii(100.0, 100.0, 0.0, Side::Left).bottom_left, 0.0);
     }
 
     #[test]
     fn radii_stay_within_half_of_the_shorter_side() {
-        let r = comment_radii(40.0, 10.0, 20.0);
+        let r = comment_radii(40.0, 10.0, 20.0, Side::Left);
         assert_eq!(r.top_left, 5.0);
         assert!(r.bottom_left <= 5.0);
-        let r = comment_radii(-3.0, 10.0, 20.0);
+        let r = comment_radii(-3.0, 10.0, 20.0, Side::Left);
         assert_eq!(r.top_left, 0.0);
     }
 

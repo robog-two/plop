@@ -4,6 +4,8 @@
 //! Positions are normalised: a bubble is the unit circle, so x and y run from
 //! minus one to one and the rim is at radius one.
 
+use crate::bubble_shape::{Outline, Pinch};
+
 /// How much the middle of the bubble is magnified. 2.2 means text looks 2.2
 /// times as large at the centre as it would without the lens.
 pub const MAGNIFICATION: f32 = 2.2;
@@ -15,6 +17,26 @@ pub const MAGNIFICATION: f32 = 2.2;
 pub fn source_radius(r: f32) -> f32 {
     let k = 1.0 / MAGNIFICATION;
     r * (k + (1.0 - k) * r * r)
+}
+
+/// The flat position behind a position in a bubble of the given outline, or
+/// None outside it. The lens profile depends on how far toward the edge the
+/// position is along its own direction, so a pinched tail is covered by the
+/// same glass with no seam. For the circle it is `bubble_source`.
+pub fn outline_source(outline: &Outline, x: f32, y: f32) -> Option<(f32, f32)> {
+    if outline.is_circle() {
+        return bubble_source(x, y);
+    }
+    if outline.sd(x, y) > 0.0 {
+        return None;
+    }
+    let d = x.hypot(y);
+    if d < 1e-6 {
+        return Some((0.0, 0.0));
+    }
+    let rho = outline.rho(x, y).min(1.0);
+    let scale = source_radius(rho) / d;
+    Some((x * scale, y * scale))
 }
 
 /// The flat position behind a bubble position, or None outside the circle.
@@ -34,6 +56,8 @@ pub fn bubble_source(x: f32, y: f32) -> Option<(f32, f32)> {
 /// built again, and otherwise it is reused as it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GlassKey {
+    /// Which bottom corner is pinched into a tail, for a comment bubble.
+    pub pinch: Pinch,
     pub dark: bool,
     /// Reduce Transparency is on, so the glass is drawn solid.
     pub solid: bool,
@@ -43,7 +67,11 @@ pub struct GlassKey {
 
 impl GlassKey {
     pub fn new(dark: bool, solid: bool, scale: f32) -> GlassKey {
-        GlassKey { dark, solid, scale_milli: (scale * 1000.0).round().max(1.0) as u32 }
+        GlassKey { pinch: Pinch::None, dark, solid, scale_milli: (scale * 1000.0).round().max(1.0) as u32 }
+    }
+
+    pub fn pinched(self, pinch: Pinch) -> GlassKey {
+        GlassKey { pinch, ..self }
     }
 
     pub fn scale(&self) -> f32 {
@@ -124,6 +152,27 @@ pub fn lens_bubble(flat: &Flat, out: usize) -> Vec<u8> {
             let r = x.hypot(y);
             // Fade over the last pixel so the rim is smooth.
             let coverage = ((1.0 - r) * half).clamp(0.0, 1.0) * rim_fade(r);
+            let px = (sx * 0.5 + 0.5) * flat.w as f32;
+            let py = (sy * 0.5 + 0.5) * flat.h as f32;
+            put(&mut bgra, (oy * out + ox) * 4, flat.sample(px, py), coverage);
+        }
+    }
+    bgra
+}
+
+/// Bends flat text into a lens of `out` by `out` pixels with the given
+/// outline, which fills the square. The circle gives `lens_bubble`.
+pub fn lens_outline(flat: &Flat, out: usize, outline: &Outline) -> Vec<u8> {
+    if outline.is_circle() {
+        return lens_bubble(flat, out);
+    }
+    let mut bgra = vec![0u8; out * out * 4];
+    let half = out as f32 / 2.0;
+    for oy in 0..out {
+        for ox in 0..out {
+            let (x, y) = ((ox as f32 + 0.5 - half) / half, (oy as f32 + 0.5 - half) / half);
+            let Some((sx, sy)) = outline_source(outline, x, y) else { continue };
+            let coverage = (-outline.sd(x, y) * half).clamp(0.0, 1.0) * rim_fade(outline.rho(x, y));
             let px = (sx * 0.5 + 0.5) * flat.w as f32;
             let py = (sy * 0.5 + 0.5) * flat.h as f32;
             put(&mut bgra, (oy * out + ox) * 4, flat.sample(px, py), coverage);
@@ -292,4 +341,82 @@ mod tests {
         assert!((sx / sy - 0.3 / -0.4).abs() < 1e-5);
     }
 
+
+    fn pinched() -> Outline {
+        Outline::new(Pinch::BottomLeft, 20.0)
+    }
+
+    #[test]
+    fn the_circle_outline_is_the_old_lens() {
+        let c = Outline::CIRCLE;
+        for (x, y) in [(0.0, 0.0), (0.3, -0.2), (-0.6, 0.7), (0.9, 0.1), (1.1, 0.0)] {
+            assert_eq!(outline_source(&c, x, y), bubble_source(x, y));
+        }
+        let mut rgba = vec![0u8; 16 * 16 * 4];
+        for (i, v) in rgba.iter_mut().enumerate() {
+            *v = (i * 7 % 251) as u8;
+        }
+        let flat = Flat { w: 16, h: 16, rgba };
+        assert_eq!(lens_outline(&flat, 24, &c), lens_bubble(&flat, 24));
+    }
+
+    #[test]
+    fn the_pinched_lens_covers_the_tail_and_maps_inside_the_flat_canvas() {
+        let o = pinched();
+        assert!(outline_source(&o, -0.9, 0.9).is_some());
+        assert!(outline_source(&o, 0.9, 0.9).is_none());
+        for iy in -50..=50 {
+            for ix in -50..=50 {
+                let (x, y) = (ix as f32 / 50.0, iy as f32 / 50.0);
+                if let Some((sx, sy)) = outline_source(&o, x, y) {
+                    assert!(sx.hypot(sy) <= 1.0 + 1e-4, "({x},{y}) maps outside to ({sx},{sy})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_pinched_lens_magnifies_the_middle_like_the_circle() {
+        let o = pinched();
+        let (sx, sy) = outline_source(&o, 0.0, 0.01).unwrap();
+        assert!((sx.hypot(sy) - 0.01 / MAGNIFICATION).abs() < 1e-3);
+        // Away from the tail the same as the circle.
+        let a = outline_source(&o, 0.5, -0.5).unwrap();
+        let b = bubble_source(0.5, -0.5).unwrap();
+        assert!((a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_pinched_lens_map_is_continuous_across_the_tail() {
+        let o = pinched();
+        let step = 0.004;
+        for iy in -240..=240 {
+            for ix in -240..=240 {
+                let (x, y) = (ix as f32 * step, iy as f32 * step);
+                let (Some(a), Some(b)) = (outline_source(&o, x, y), outline_source(&o, x + step, y)) else { continue };
+                assert!((a.0 - b.0).hypot(a.1 - b.1) < 0.05, "seam at ({x},{y})");
+                let (Some(a), Some(b)) = (outline_source(&o, x, y), outline_source(&o, x, y + step)) else { continue };
+                assert!((a.0 - b.0).hypot(a.1 - b.1) < 0.05, "seam at ({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn the_pinched_bitmap_has_glass_in_the_tail_only_on_its_side() {
+        let flat = Flat { w: 8, h: 8, rgba: vec![255; 8 * 8 * 4] };
+        let n = 40;
+        let alpha = |o: &Outline, x: usize, y: usize| alpha_at(&lens_outline(&flat, n, o), n, x, y);
+        let left = Outline::new(Pinch::BottomLeft, 20.0);
+        let right = Outline::new(Pinch::BottomRight, 20.0);
+        assert!(alpha(&left, 1, n - 2) > 0 && alpha(&left, n - 2, n - 2) == 0);
+        assert!(alpha(&right, n - 2, n - 2) > 0 && alpha(&right, 1, n - 2) == 0);
+    }
+
+    #[test]
+    fn the_glass_key_tells_the_sides_apart() {
+        let key = GlassKey::new(false, false, 2.0);
+        assert_ne!(key.pinched(Pinch::BottomLeft), key.pinched(Pinch::BottomRight));
+        assert_ne!(key, key.pinched(Pinch::BottomLeft));
+        assert_eq!(key, key.pinched(Pinch::None));
+    }
 }
