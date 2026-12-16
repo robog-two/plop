@@ -5,7 +5,9 @@ edition = "2021"
 
 [dependencies]
 # Harper: a rule-based grammar and spelling checker that runs fully offline.
-# Its dictionary and part-of-speech tagger are built into the crate. No neural
-# network or language model is involved. The thesaurus is not needed, and
+# Its dictionary and part-of-speech tagger are built into the crate. The only
+# learned part is a 50 KB classifier that marks noun phrases (run on the CPU
+# through burn-ndarray). Nothing generates text and no language model is
+# involved. The thesaurus is not needed, and
 # concurrent makes the checker usable from a background thread.
 harper-core = { version = "3.2", default-features = false, features = ["concurrent"] }
