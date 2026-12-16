@@ -306,13 +306,6 @@ pub fn child_change(is_child: bool, visible: bool) -> ChildChange {
     }
 }
 
-/// Whether the platform must be told about a bubble this frame: when its
-/// visibility changed, or when it should be shown and its window is not a
-/// child, so the hub's flag can never stay out of step with the window.
-fn needs_platform_visibility(flag: bool, want: Presence, is_child: bool) -> bool {
-    flag != want.shown || want.child != is_child
-}
-
 /// What a bubble's window should be: seen or not, and a child of the document
 /// window or not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,11 +314,33 @@ pub struct Presence {
     pub child: bool,
 }
 
-/// A bubble whose place is in the document is a child, even before it is
-/// shown: its window must be on screen to draw the pictures it waits for. One
-/// parked far away is not, so a capture does not stretch to it.
-pub fn presence(shown: bool, member: bool) -> Presence {
-    Presence { shown, child: shown || member }
+impl Presence {
+    pub fn alpha(self) -> f64 {
+        if self.shown { 1.0 } else { 0.0 }
+    }
+
+    pub fn ignores_mouse(self) -> bool {
+        !self.shown
+    }
+}
+
+/// The one decision about a bubble's window each frame. A bubble with a place
+/// in the document (`member`) is a child even before it is shown: its window
+/// must be on screen to draw the pictures it waits for, and it is shown only
+/// once they are ready. A bubble parked far away is not a child, so a capture
+/// of the window does not stretch to it. `update` says whether the platform is
+/// to be told: when the hub's last `flag` differs, or the window is not a child
+/// when it should be (or is one when it should not), so the two never drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowPlan {
+    pub presence: Presence,
+    pub update: bool,
+}
+
+pub fn window_plan(member: bool, pictures_ready: bool, open: bool, gone: bool, flag: bool, is_child: bool) -> WindowPlan {
+    let shown = member && open && pictures_ready && !gone;
+    let presence = Presence { shown, child: member };
+    WindowPlan { presence, update: flag != shown || presence.child != is_child }
 }
 
 impl BubbleHub {
@@ -416,7 +431,7 @@ impl BubbleHub {
                     let ns = handle.update(cx, |_, window, cx| platform::ns_window(window).map(|ns| (ns, cx.entity_id()))).ok().flatten();
                     if let (Some((ns, view_id)), Some(parent)) = (ns, parent_ns) {
                         platform::attach_bubble(ns, parent);
-                        platform::set_visible(ns, presence(false, false));
+                        platform::set_visible(ns, Presence { shown: false, child: false });
                         hub.update(cx, |h, cx| {
                             // The bubble was just attached and is still hidden, so it is
                             // not a child window yet; it becomes one when first shown.
@@ -1121,8 +1136,9 @@ impl BubbleHub {
                     App::notify(cx, id);
                 }
             }
-            let presence = presence(visible, member[i]);
-            if needs_platform_visibility(b.visible, presence, platform::is_child(ns)) {
+            let plan = window_plan(member[i], b.pictures_ready(), open, gone, b.visible, platform::is_child(ns));
+            let (visible, presence) = (plan.presence.shown, plan.presence);
+            if plan.update {
                 let changed = visible != b.visible;
                 b.visible = visible;
                 platform::set_visible(ns, presence);
@@ -1895,20 +1911,58 @@ mod tests {
     }
 
     #[test]
-    fn a_shown_bubble_that_is_not_a_child_is_added_again() {
-        let shown = presence(true, true);
-        assert!(needs_platform_visibility(true, shown, false));
-        assert!(needs_platform_visibility(false, shown, false));
-        assert!(!needs_platform_visibility(true, shown, true));
-        assert!(!needs_platform_visibility(false, presence(false, false), false));
-        assert!(needs_platform_visibility(false, presence(false, false), true));
+    fn a_member_whose_pictures_are_not_ready_is_a_child_so_it_can_draw() {
+        // The 0.4.5 bug: no blue bubble could draw its pictures, so none was ever shown.
+        let plan = window_plan(true, false, true, false, false, false);
+        assert_eq!(plan.presence, Presence { shown: false, child: true });
+        assert_eq!(plan.presence.alpha(), 0.0);
+        assert!(plan.presence.ignores_mouse());
+        assert!(plan.update, "it is added although nothing is shown yet");
     }
 
     #[test]
-    fn a_bubble_in_the_document_is_a_child_before_it_is_shown_so_it_can_draw() {
-        assert_eq!(presence(false, true), Presence { shown: false, child: true });
-        assert_eq!(presence(false, false), Presence { shown: false, child: false });
-        assert_eq!(presence(true, false).child, true);
+    fn a_parked_bubble_is_not_a_child_and_a_ready_member_is_shown() {
+        let parked = window_plan(false, true, true, false, false, false);
+        assert_eq!(parked.presence, Presence { shown: false, child: false });
+        assert!(!parked.update);
+        let ready = window_plan(true, true, true, false, false, false);
+        assert_eq!(ready.presence, Presence { shown: true, child: true });
+        assert_eq!(ready.presence.alpha(), 1.0);
+        assert!(!ready.presence.ignores_mouse());
+        assert!(ready.update);
+        assert!(!window_plan(true, true, true, false, true, true).update);
+    }
+
+    #[test]
+    fn a_bubble_leaving_the_document_is_taken_out_of_the_children() {
+        let plan = window_plan(false, true, true, false, true, true);
+        assert_eq!(plan.presence, Presence { shown: false, child: false });
+        assert!(plan.update);
+    }
+
+    #[test]
+    fn a_gone_or_typing_member_is_hidden_but_stays_a_child() {
+        assert_eq!(window_plan(true, true, true, true, true, true).presence, Presence { shown: false, child: true });
+        assert_eq!(window_plan(true, true, false, false, true, true).presence, Presence { shown: false, child: true });
+    }
+
+    #[test]
+    fn window_plan_keeps_its_invariants_over_every_combination() {
+        for bits in 0..64u32 {
+            let [member, ready, open, gone, flag, child] = [0, 1, 2, 3, 4, 5].map(|k| bits >> k & 1 == 1);
+            let plan = window_plan(member, ready, open, gone, flag, child);
+            if member && !ready {
+                assert!(plan.presence.child, "pictures pending and member implies child");
+            }
+            if !member {
+                assert!(!plan.presence.child && !plan.presence.shown, "not a member is not a child");
+            }
+            if plan.presence.shown {
+                assert!(plan.presence.child);
+            }
+            // After the update the window and the flag agree, so nothing more is asked.
+            assert!(!window_plan(member, ready, open, gone, plan.presence.shown, plan.presence.child).update);
+        }
     }
 
     #[test]

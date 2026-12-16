@@ -487,16 +487,15 @@ fn set_visible_now(window: NsWindow, presence: crate::bubbles::Presence) {
         let parent: *mut AnyObject = msg_send![window, parentWindow];
         let attached = !parent.is_null();
         let owner = BUBBLE_PARENTS.with(|m| m.borrow().get(&(window as usize)).copied()).map_or(parent, |p| p as *mut AnyObject);
-        let visible = presence.shown;
-        let change = crate::bubbles::child_change(attached, presence.child);
+                let change = crate::bubbles::child_change(attached, presence.child);
         if change == crate::bubbles::ChildChange::Remove && attached {
             // The window stays ordered in, only transparent: ordering it out
             // would stop GPUI's display link and a later add would not bring
             // it back on screen.
             let _: () = msg_send![owner, removeChildWindow: window];
         }
-        let _: () = msg_send![window, setAlphaValue: if visible { 1.0f64 } else { 0.0f64 }];
-        let _: () = msg_send![window, setIgnoresMouseEvents: Bool::new(!visible)];
+        let _: () = msg_send![window, setAlphaValue: presence.alpha()];
+        let _: () = msg_send![window, setIgnoresMouseEvents: Bool::new(presence.ignores_mouse())];
         if change == crate::bubbles::ChildChange::Add && !owner.is_null() {
             let _: () = msg_send![owner, addChildWindow: window, ordered: NS_WINDOW_ABOVE];
         }
