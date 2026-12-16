@@ -1,5 +1,4 @@
-## What's new in 0.4.3
+## What's new in 0.4.4
 
-- You can now find text in your document. Choose View, then Find in Document, or press Command F. A small panel appears at the bottom right with arrows to move between results and a count of how many there are.
-- Press the R button to open a Replace field and swap one result at a time. Replacing counts as a normal edit, so you can undo it and find it in Document History.
-- Text that crosses a change of formatting, such as half bold and half plain, is not found yet.
+- The notice that tells you a new version of Plop is out now works. In earlier versions it could not connect, so it never appeared. Because of that, you will need to download this update by hand once. After that, Plop will let you know about new versions itself.
+- The white outline around the Plop logo at the top of the window is thicker, so it stands out more over the Beginning and End bars.
