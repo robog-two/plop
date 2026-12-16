@@ -8,6 +8,7 @@
 //! Positions are normalised to the droplet: its centre is (0, 0), its rim is
 //! at radius 1, and y grows downward. Colors are premultiplied RGBA in 0..1.
 
+use crate::bubble_shape::Outline;
 use crate::transition::ramp;
 
 pub type Rgba = [f32; 4];
@@ -160,17 +161,32 @@ pub fn coverage(r: f32, aa: f32) -> f32 {
 }
 
 pub fn shadow(x: f32, y: f32, p: &Palette) -> Rgba {
-    let d = x.hypot(y - SHADOW_DROP);
+    shadow_of(&Outline::CIRCLE, x, y, p)
+}
+
+/// The shadow of a droplet with the given outline.
+pub fn shadow_of(o: &Outline, x: f32, y: f32, p: &Palette) -> Rgba {
+    let d = o.rho(x, y - SHADOW_DROP);
     premul(p.shadow, p.shadow_alpha * (1.0 - ramp(d, SHADOW_NEAR, SHADOW_FAR)))
+}
+
+/// How much of the pixel at `(x, y)` lies inside the outline; `aa` is one
+/// pixel in droplet radii.
+pub fn coverage_of(o: &Outline, x: f32, y: f32, aa: f32) -> f32 {
+    (-o.sd(x, y) / aa + 0.5).clamp(0.0, 1.0)
 }
 
 /// The glass itself with the light gathered at its foot, before any text.
 pub fn body(x: f32, y: f32, aa: f32, p: &Palette) -> Rgba {
-    let r = x.hypot(y);
-    let c = coverage(r, aa);
+    body_of(&Outline::CIRCLE, x, y, aa, p)
+}
+
+pub fn body_of(o: &Outline, x: f32, y: f32, aa: f32, p: &Palette) -> Rgba {
+    let c = coverage_of(o, x, y, aa);
     if c == 0.0 {
         return [0.0; 4];
     }
+    let r = o.rho(x, y);
     let depth = ramp(r, 0.5, 1.0);
     let colour = mix(p.body, p.edge, depth);
     let alpha = p.body_alpha + (p.edge_alpha - p.body_alpha) * depth;
@@ -183,7 +199,11 @@ pub fn body(x: f32, y: f32, aa: f32, p: &Palette) -> Rgba {
 
 /// The soft curved highlight across the upper part, kept inside the rim.
 pub fn highlight(x: f32, y: f32, p: &Palette) -> Rgba {
-    let r = x.hypot(y);
+    highlight_of(&Outline::CIRCLE, x, y, p)
+}
+
+pub fn highlight_of(o: &Outline, x: f32, y: f32, p: &Palette) -> Rgba {
+    let r = o.rho(x, y);
     let ey = (y - HIGHLIGHT_CENTRE_Y) / HIGHLIGHT_HALF_HEIGHT;
     let e = ((x / HIGHLIGHT_HALF_WIDTH).powi(2) + ey * ey).sqrt();
     let shape = 1.0 - ramp(e, 0.5, 1.0);
@@ -197,6 +217,13 @@ pub fn highlight(x: f32, y: f32, p: &Palette) -> Rgba {
 /// the picture left for its shadow. `text` is the bent text as BGRA bytes,
 /// `diameter` by `diameter`, or empty for none.
 pub fn render(text: &[u8], diameter: usize, side: usize, p: &Palette) -> Vec<u8> {
+    render_outlined(text, diameter, side, p, &Outline::CIRCLE)
+}
+
+/// Like `render` for a droplet with the given outline, which fills the
+/// `diameter` square in the middle of the picture. The shape, its shadow, rim
+/// and highlight all follow the outline.
+pub fn render_outlined(text: &[u8], diameter: usize, side: usize, p: &Palette, o: &Outline) -> Vec<u8> {
     let mut out = vec![0u8; side * side * 4];
     let radius = diameter as f32 / 2.0;
     let centre = side as f32 / 2.0;
@@ -206,17 +233,17 @@ pub fn render(text: &[u8], diameter: usize, side: usize, p: &Palette) -> Vec<u8>
         for px in 0..side {
             let (x, y) = ((px as f32 + 0.5 - centre) / radius, (py as f32 + 0.5 - centre) / radius);
             // The shadow lies outside the glass and does not muddy it.
-            let k = 1.0 - coverage(x.hypot(y), aa);
-            let sh = shadow(x, y, p).map(|v| v * k);
-            let mut c = over(body(x, y, aa, p), sh);
+            let k = 1.0 - coverage_of(o, x, y, aa);
+            let sh = shadow_of(o, x, y, p).map(|v| v * k);
+            let mut c = over(body_of(o, x, y, aa, p), sh);
             if !text.is_empty() && px >= offset && py >= offset && px < offset + diameter && py < offset + diameter {
                 let at = ((py - offset) * diameter + (px - offset)) * 4;
                 let t = [text[at + 2], text[at + 1], text[at], text[at + 3]].map(|b| b as f32 / 255.0);
                 // The text lies on the glass, so it only shows where there is glass.
-                let k = coverage(x.hypot(y), aa);
+                let k = coverage_of(o, x, y, aa);
                 c = over([t[0] * k, t[1] * k, t[2] * k, t[3] * k], c);
             }
-            c = over(highlight(x, y, p), c);
+            c = over(highlight_of(o, x, y, p), c);
             let at = (py * side + px) * 4;
             // GPUI wants straight alpha, so the colors are divided by it.
             let a = c[3].max(1e-6);
@@ -382,5 +409,40 @@ mod tests {
     #[test]
     fn alpha_compositing_is_the_usual_over() {
         assert_eq!(over([0.5, 0.0, 0.0, 0.5], [0.0, 0.0, 1.0, 1.0]), [0.5, 0.0, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn the_circle_outline_renders_exactly_as_before() {
+        let text = vec![200u8; 24 * 24 * 4];
+        assert_eq!(render(&text, 24, 40, &YELLOW_LIGHT), render_outlined(&text, 24, 40, &YELLOW_LIGHT, &Outline::CIRCLE));
+        for (x, y) in [(0.0, 0.0), (0.4, -0.7), (1.1, 0.2)] {
+            assert_eq!(body(x, y, AA, &LIGHT), body_of(&Outline::CIRCLE, x, y, AA, &LIGHT));
+            assert_eq!(shadow(x, y, &LIGHT), shadow_of(&Outline::CIRCLE, x, y, &LIGHT));
+        }
+    }
+
+    #[test]
+    fn a_pinched_droplet_has_its_glass_and_shadow_in_the_tail() {
+        use crate::bubble_shape::Pinch;
+        let side = 80;
+        let alpha = |o: &Outline, x: usize, y: usize| render_outlined(&[], 60, side, &YELLOW_LIGHT, o)[(y * side + x) * 4 + 3];
+        let circle = Outline::CIRCLE;
+        let left = Outline::new(Pinch::BottomLeft, 30.0);
+        let right = Outline::new(Pinch::BottomRight, 30.0);
+        // Pixels inside the tail corner of the 60 pixel droplet at offset 10.
+        let (lx, rx, y) = (12, 67, 67);
+        assert!(alpha(&left, lx, y) > alpha(&circle, lx, y) + 100, "glass fills the left tail");
+        assert!(alpha(&right, rx, y) > alpha(&circle, rx, y) + 100);
+        assert!(alpha(&left, rx, y) < 200, "the right corner stays round");
+        // The tail is glass: deep rim colour, not shadow.
+        assert!(alpha(&left, lx, y) > 200);
+    }
+
+    #[test]
+    fn the_highlight_stays_inside_a_pinched_rim() {
+        use crate::bubble_shape::Pinch;
+        let o = Outline::new(Pinch::BottomLeft, 20.0);
+        assert_eq!(highlight_of(&o, -0.9, 0.9, &LIGHT)[3], 0.0);
+        assert!(highlight_of(&o, 0.0, -0.5, &LIGHT)[3] > 0.1);
     }
 }
