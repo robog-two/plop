@@ -4,11 +4,13 @@
 //! text. The text stays when the panel closes, so the next search starts with
 //! the last one.
 
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
     actions, canvas, div, prelude::*, Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
-    FocusHandle, KeyBinding, Pixels, Point, UTF16Selection, Window,
+    ClipboardItem, FocusHandle, KeyBinding, Pixels, Point, UTF16Selection, Window,
 };
 use plop_app::comment_input::Input;
 use plop_app::find::Step;
@@ -17,7 +19,8 @@ actions!(
     find_field,
     [
         FindBackspace, FindDelete, FindLeft, FindRight, FindHome, FindEnd, FindSubmit, FindPrevious, FindCancel,
-        FindSwitch
+        FindSwitch, FindSelectLeft, FindSelectRight, FindSelectHome, FindSelectEnd, FindWordLeft, FindWordRight,
+        FindSelectWordLeft, FindSelectWordRight
     ]
 );
 
@@ -34,6 +37,16 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-right", FindEnd, ctx),
         KeyBinding::new("home", FindHome, ctx),
         KeyBinding::new("end", FindEnd, ctx),
+        KeyBinding::new("shift-left", FindSelectLeft, ctx),
+        KeyBinding::new("shift-right", FindSelectRight, ctx),
+        KeyBinding::new("shift-home", FindSelectHome, ctx),
+        KeyBinding::new("shift-end", FindSelectEnd, ctx),
+        KeyBinding::new("shift-cmd-left", FindSelectHome, ctx),
+        KeyBinding::new("shift-cmd-right", FindSelectEnd, ctx),
+        KeyBinding::new("alt-left", FindWordLeft, ctx),
+        KeyBinding::new("alt-right", FindWordRight, ctx),
+        KeyBinding::new("shift-alt-left", FindSelectWordLeft, ctx),
+        KeyBinding::new("shift-alt-right", FindSelectWordRight, ctx),
         KeyBinding::new("enter", FindSubmit, ctx),
         KeyBinding::new("shift-enter", FindPrevious, ctx),
         KeyBinding::new("escape", FindCancel, ctx),
@@ -70,13 +83,28 @@ pub struct FindField {
     find: Input,
     replace: Input,
     active: Which,
+    /// Where each field's text starts and how big its room is, set when the
+    /// panel is drawn, so the mouse can be mapped to a character.
+    pub(crate) areas: [Rc<Cell<Bounds<Pixels>>>; 2],
+    /// How far each field's text is scrolled to the left, in pixels.
+    pub(crate) scroll: [Cell<f32>; 2],
+    /// The field a mouse press started a drag in.
+    dragging: Option<Which>,
 }
 
 impl EventEmitter<FindEvent> for FindField {}
 
 impl FindField {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        FindField { focus: cx.focus_handle(), find: Input::new(), replace: Input::new(), active: Which::Find }
+        FindField {
+            focus: cx.focus_handle(),
+            find: Input::new(),
+            replace: Input::new(),
+            active: Which::Find,
+            areas: Default::default(),
+            scroll: Default::default(),
+            dragging: None,
+        }
     }
 
     pub fn focus(&self) -> &FocusHandle {
@@ -100,6 +128,58 @@ impl FindField {
 
     pub fn active(&self) -> Which {
         self.active
+    }
+
+    pub(crate) fn slot(which: Which) -> usize {
+        which as usize
+    }
+
+    /// Selects everything in a field, as Tab and Cmd+F do.
+    pub fn select_all_of(&mut self, which: Which, cx: &mut Context<Self>) {
+        match which {
+            Which::Find => self.find.select_all(),
+            Which::Replace => self.replace.select_all(),
+        }
+        cx.emit(FindEvent::Redraw);
+        cx.notify();
+    }
+
+    /// A mouse press in a field: the caret goes to `at`, or with a double
+    /// click the word there is selected. Starts a drag.
+    pub fn press(&mut self, which: Which, at: usize, clicks: usize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate(which, window, cx);
+        let input = self.input_mut();
+        if clicks >= 2 {
+            let range = plop_app::comment_input::word_range(input.text(), at);
+            input.select(range);
+        } else {
+            input.move_to(at, extend);
+        }
+        self.dragging = Some(which);
+        window.notify_text_input_changed(&self.focus);
+        cx.emit(FindEvent::Redraw);
+        cx.notify();
+    }
+
+    /// The pointer moved with the button down: extends the selection.
+    pub fn drag_to(&mut self, at: impl FnOnce(Which, &Input) -> usize, cx: &mut Context<Self>) {
+        let Some(which) = self.dragging else { return };
+        let to = at(which, self.input(which));
+        let input = match which {
+            Which::Find => &mut self.find,
+            Which::Replace => &mut self.replace,
+        };
+        input.move_to(to, true);
+        cx.emit(FindEvent::Redraw);
+        cx.notify();
+    }
+
+    pub fn dragging(&self) -> Option<Which> {
+        self.dragging
+    }
+
+    pub fn end_drag(&mut self) {
+        self.dragging = None;
     }
 
     /// Sets both texts, for development snapshots.
@@ -157,6 +237,57 @@ impl FindField {
         self.edit(window, cx, Input::end);
     }
 
+    fn select_left(&mut self, _: &FindSelectLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, Input::select_left);
+    }
+
+    fn select_right(&mut self, _: &FindSelectRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, Input::select_right);
+    }
+
+    fn select_home(&mut self, _: &FindSelectHome, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, Input::select_home);
+    }
+
+    fn select_end(&mut self, _: &FindSelectEnd, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, Input::select_end);
+    }
+
+    fn word_left(&mut self, _: &FindWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, Input::word_left);
+    }
+
+    fn word_right(&mut self, _: &FindWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, Input::word_right);
+    }
+
+    fn select_word_left(&mut self, _: &FindSelectWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, Input::select_word_left);
+    }
+
+    fn select_word_right(&mut self, _: &FindSelectWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, Input::select_word_right);
+    }
+
+    fn select_all(&mut self, _: &crate::editor::SelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, Input::select_all);
+    }
+
+    fn copy(&mut self, _: &crate::editor::Copy, _: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input(self.active).selected_text();
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        }
+    }
+
+    fn cut(&mut self, _: &crate::editor::Cut, window: &mut Window, cx: &mut Context<Self>) {
+        let mut cut = None;
+        self.edit(window, cx, |input| cut = input.cut());
+        if let Some(text) = cut {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
     fn submit(&mut self, _: &FindSubmit, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(match self.active {
             Which::Find => FindEvent::Step(Step::Next),
@@ -204,6 +335,17 @@ impl Render for FindField {
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::select_left))
+            .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::previous))
             .on_action(cx.listener(Self::cancel))
@@ -239,8 +381,11 @@ impl EntityInputHandler for FindField {
 
     fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
         let input = self.input(self.active);
-        let at = input.to_utf16(input.cursor());
-        Some(UTF16Selection { range: at..at, reversed: false })
+        let range = input.selection();
+        Some(UTF16Selection {
+            range: input.to_utf16(range.start)..input.to_utf16(range.end),
+            reversed: input.anchor() > input.cursor(),
+        })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {

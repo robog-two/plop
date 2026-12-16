@@ -4,9 +4,11 @@
 //! of the app, and sits above the update notice and the status message.
 
 use gpui::{
-    Focusable,
-    canvas, div, point, prelude::*, px, AnyElement, Div, Hsla, MouseButton, PathBuilder, Role, Stateful, Window,
+    canvas, div, fill, point, prelude::*, px, size, AnyElement, App, Bounds, DispatchPhase, Div, Focusable, Hsla,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Role, SharedString, ShapedLine,
+    Stateful, TextAlign, TextRun, Window,
 };
+use plop_app::comment_input::Input;
 use plop_app::find::{self, Step};
 use plop_app::find_icon::{self, Seg};
 use plop_app::strings::t;
@@ -17,6 +19,66 @@ use crate::{bubbles, platform, theme::Theme, update_popup, Root};
 /// How see-through the card is. Reduce Transparency makes it opaque.
 const CARD_ALPHA: f32 = 0.78;
 const ROW_HEIGHT: f32 = 24.0;
+const TEXT_SIZE: f32 = 13.0;
+/// The room for a field's text: its width less the border and padding.
+const TEXT_VIEW_WIDTH: f32 = find::FIELD_WIDTH - 2.0 * (6.0 + 1.0);
+
+/// The text as the field draws it.
+fn shape_text(window: &Window, text: &str, color: Hsla) -> ShapedLine {
+    if text.is_empty() {
+        return ShapedLine::default();
+    }
+    let run = TextRun {
+        len: text.len(), font: plop_app::fonts::default_font(), color, background_color: None, underline: None,
+        strikethrough: None,
+    };
+    window.text_system().shape_line(SharedString::from(text.to_string()), px(TEXT_SIZE), &[run], None)
+}
+
+/// The byte offset of the character boundary closest to a point `x` pixels
+/// right of the start of the field's room, when the text is scrolled by `scroll`.
+fn index_at(window: &Window, text: &str, x: Pixels, scroll: f32) -> usize {
+    let line = shape_text(window, text, Hsla::default());
+    let x = f32::from(x) + scroll;
+    find::index_at_x(text, x, |i| line.x_for_index(i).into())
+}
+
+/// Draws a field: the selection behind the text, the text or the
+/// placeholder, and the caret when nothing is selected.
+fn paint_text(
+    window: &mut Window,
+    cx: &mut App,
+    bounds: Bounds<Pixels>,
+    input: &Input,
+    line: ShapedLine,
+    placeholder: Option<&str>,
+    scroll: Pixels,
+    active: bool,
+    theme: Theme,
+) {
+    let line_height = px(16.);
+    let top = bounds.origin.y + (bounds.size.height - line_height) / 2.0;
+    let left = bounds.origin.x - scroll;
+    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+        if let Some(text) = placeholder {
+            let shaped = shape_text(window, text, theme.muted);
+            shaped.paint(point(left, top), line_height, TextAlign::Left, None, window, cx).ok();
+        } else {
+            if input.has_selection() {
+                let range = input.selection();
+                let (a, b) = (line.x_for_index(range.start), line.x_for_index(range.end));
+                let rect = Bounds::new(point(left + a, top), size(b - a, line_height));
+                window.paint_quad(fill(rect, theme.selection));
+            }
+            line.paint(point(left, top), line_height, TextAlign::Left, None, window, cx).ok();
+        }
+        if active && !input.has_selection() {
+            let at = if placeholder.is_some() { px(0.) } else { line.x_for_index(input.cursor()) };
+            let caret = Bounds::new(point(left + at, top + px(0.5)), size(px(1.5), px(15.)));
+            window.paint_quad(fill(caret, theme.caret));
+        }
+    });
+}
 
 /// A stroked chevron in its box.
 fn chevron(segs: Vec<Seg>, size: (f32, f32), color: Hsla) -> impl IntoElement {
@@ -51,7 +113,10 @@ impl Root {
     /// Cmd+F: shows the panel and puts the caret in the find field.
     pub(crate) fn open_find(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
         self.find_open = true;
-        self.find.update(cx, |f, cx| f.activate(Which::Find, window, cx));
+        self.find.update(cx, |f, cx| {
+            f.activate(Which::Find, window, cx);
+            f.select_all_of(Which::Find, cx);
+        });
         self.refresh_find(cx);
         if self.find_current.is_none() {
             self.select_from_caret(window, cx);
@@ -161,34 +226,72 @@ impl Root {
             return;
         }
         let other = if self.find.read(cx).active() == Which::Find { Which::Replace } else { Which::Find };
-        self.find.update(cx, |f, cx| f.activate(other, window, cx));
+        self.find.update(cx, |f, cx| {
+            f.activate(other, window, cx);
+            f.select_all_of(other, cx);
+        });
     }
 
-    fn focus_field(&mut self, which: Which, window: &mut Window, cx: &mut gpui::Context<Self>) {
-        self.find.update(cx, |f, cx| f.activate(which, window, cx));
-    }
-
-    /// A text field of the panel, drawn from the field's text and caret.
+    /// A text field of the panel, drawn from the field's text, selection and
+    /// caret. The text is shaped here and the same way for the mouse, so a
+    /// click lands on the character that was drawn there.
     fn find_text_box(&self, which: Which, theme: Theme, window: &Window, cx: &mut gpui::Context<Self>) -> Stateful<Div> {
+        let field_entity = self.find.clone();
         let field = self.find.read(cx);
-        let input = field.input(which);
+        let input = field.input(which).clone();
         let active = field.active() == which && field.focus().is_focused(window);
+        let area = field.areas[crate::find_field::FindField::slot(which)].clone();
+        let slot = crate::find_field::FindField::slot(which);
         let (id, label, placeholder) = match which {
             Which::Find => ("find-text", "find.field_label", "find.placeholder"),
             Which::Replace => ("find-replace-text", "find.replace_field_label", "find.replace_placeholder"),
         };
-        let text = input.text();
-        let (before, after) = text.split_at(input.cursor().min(text.len()));
-        let caret = || div().w(px(1.5)).h(px(15.)).flex_none().bg(theme.caret);
-        let piece = |s: String| div().flex_none().whitespace_nowrap().child(s);
-        // Long text shows its end, where the caret usually is.
-        let long = text.chars().count() > 18;
-        let mut row = div().flex().items_center().w_full().overflow_hidden().when(long, |r| r.justify_end());
-        if text.is_empty() {
-            row = row.when(active, |r| r.child(caret())).child(piece(t(placeholder)).text_color(theme.muted));
-        } else {
-            row = row.child(piece(before.to_string())).when(active, |r| r.child(caret())).child(piece(after.to_string()));
-        }
+        // Keep the caret in view when the text is wider than the field.
+        let shaped = shape_text(window, input.text(), theme.text);
+        let scroll = find::scroll_to_show(
+            field.scroll[slot].get(),
+            shaped.x_for_index(input.cursor()).into(),
+            shaped.width().into(),
+            TEXT_VIEW_WIDTH,
+        );
+        field.scroll[slot].set(scroll);
+        let placeholder = input.text().is_empty().then(|| t(placeholder));
+        let scroll_px = px(scroll);
+        let move_entity = field_entity.clone();
+        let up_entity = field_entity.clone();
+        let paint_area = area.clone();
+        let text = div()
+            .w_full()
+            .h_full()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        paint_area.set(bounds);
+                        paint_text(window, cx, bounds, &input, shaped.clone(), placeholder.as_deref(), scroll_px, active, theme);
+                        // A drag goes on outside the field until the button is released.
+                        let (area, entity) = (paint_area.clone(), move_entity.clone());
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Capture || event.pressed_button != Some(MouseButton::Left) {
+                                return;
+                            }
+                            let x = event.position.x - area.get().origin.x;
+                            entity.update(cx, |f, cx| {
+                                let scroll = f.scroll[slot].get();
+                                f.drag_to(|_, input| index_at(window, input.text(), x, scroll), cx);
+                            });
+                        });
+                        let entity = up_entity.clone();
+                        window.on_mouse_event(move |_: &MouseUpEvent, _, _, cx| {
+                            if entity.read(cx).dragging().is_some() {
+                                entity.update(cx, |f, _| f.end_drag());
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_full(),
+            );
         div()
             .id(id)
             .role(Role::TextInput)
@@ -197,16 +300,25 @@ impl Root {
             .h(px(ROW_HEIGHT))
             .flex_none()
             .px(px(6.))
-            .flex()
-            .items_center()
+            .relative()
             .rounded(px(6.))
             .text_size(px(13.))
             .bg(theme.button.opacity(0.45))
             .border_1()
             .border_color(if active { theme.bar.opacity(0.7) } else { theme.muted.opacity(0.18) })
             .cursor_text()
-            .child(row)
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.focus_field(which, window, cx)))
+            .child(text)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    let field = this.find.read(cx);
+                    let x = event.position.x - field.areas[slot].get().origin.x;
+                    let scroll = field.scroll[slot].get();
+                    let at = index_at(window, field.input(which).text(), x, scroll);
+                    let extend = event.modifiers.shift && field.active() == which;
+                    this.find.update(cx, |f, cx| f.press(which, at, event.click_count, extend, window, cx));
+                }),
+            )
     }
 
     pub(crate) fn find_panel(&mut self, theme: Theme, window: &mut Window, cx: &mut gpui::Context<Self>) -> Option<Stateful<Div>> {
