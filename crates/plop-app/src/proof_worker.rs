@@ -67,3 +67,42 @@ impl Worker {
         answer
     }
 }
+
+impl Drop for Worker {
+    /// A job still running (the window closed, checking was switched off or
+    /// another document opened) is stale for good, so it stops at its next
+    /// paragraph and the thread ends instead of finishing the whole text.
+    fn drop(&mut self) {
+        self.latest.store(u64::MAX, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_dropped_worker_abandons_the_job_it_was_given() {
+        let worker = Worker::start();
+        let text = "teh cat. ".repeat(50);
+        let pieces = (0..50).map(|i| i * 9..i * 9 + 9).collect();
+        let mut answer = worker.check(1, text, pieces);
+        drop(worker);
+        let started = Instant::now();
+        loop {
+            match answer.try_recv() {
+                Ok(Some(result)) => {
+                    assert!(result.is_none(), "the job ran to the end for a window that is gone");
+                    break;
+                }
+                // The sender went away with the thread: nothing was drawn either.
+                Err(_) => break,
+                Ok(None) => {
+                    assert!(started.elapsed() < Duration::from_secs(60), "the worker never answered");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+}
