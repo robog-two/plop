@@ -397,6 +397,13 @@ pub fn attach_bubble(bubble: NsWindow, parent: NsWindow) {
         // A bubble starts hidden, so it is not a child yet: `set_visible`
         // adds it when it is first shown.
         BUBBLE_PARENTS.with(|m| m.borrow_mut().insert(bubble as usize, parent as usize));
+        // GPUI opens the window without ordering it in, and only an ordered
+        // in window renders and reports occlusion. Adding it as a child orders
+        // it in; taking it out again leaves it on screen, hidden by its
+        // alpha, and not a child (a capture would stretch to it).
+        let _: () = msg_send![bubble, setAlphaValue: 0.0f64];
+        let _: () = msg_send![parent, addChildWindow: bubble, ordered: NS_WINDOW_ABOVE];
+        let _: () = msg_send![parent, removeChildWindow: bubble];
     }
 }
 
