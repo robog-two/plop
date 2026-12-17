@@ -38,6 +38,7 @@ pub mod session;
 pub mod squiggle;
 pub mod status_glow;
 pub mod strings;
+pub mod textinput;
 pub mod styling;
 pub mod tags;
 pub mod transition;
