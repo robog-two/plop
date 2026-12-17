@@ -8,31 +8,22 @@
 use std::ops::Range;
 
 use gpui::{
-    actions, canvas, div, prelude::*, Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
+    actions, canvas, div, prelude::*, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
     FocusHandle, KeyBinding, Pixels, Point, UTF16Selection, Window,
 };
 use plop_app::comment_input::Input;
+use plop_app::textinput::{Motion, Unit};
 
-actions!(
-    comment_field,
-    [FieldBackspace, FieldDelete, FieldLeft, FieldRight, FieldHome, FieldEnd, FieldSubmit, FieldCancel]
-);
+use crate::field_keys::Editable;
+
+actions!(comment_field, [FieldSubmit, FieldCancel]);
 
 /// Keys for the field. Return posts and Escape cancels.
 pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some("CommentField");
-    vec![
-        KeyBinding::new("backspace", FieldBackspace, ctx),
-        KeyBinding::new("delete", FieldDelete, ctx),
-        KeyBinding::new("left", FieldLeft, ctx),
-        KeyBinding::new("right", FieldRight, ctx),
-        KeyBinding::new("cmd-left", FieldHome, ctx),
-        KeyBinding::new("cmd-right", FieldEnd, ctx),
-        KeyBinding::new("home", FieldHome, ctx),
-        KeyBinding::new("end", FieldEnd, ctx),
-        KeyBinding::new("enter", FieldSubmit, ctx),
-        KeyBinding::new("escape", FieldCancel, ctx),
-    ]
+    let mut keys = crate::field_keys::key_bindings("CommentField");
+    keys.extend([KeyBinding::new("enter", FieldSubmit, ctx), KeyBinding::new("escape", FieldCancel, ctx)]);
+    keys
 }
 
 /// What is being written.
@@ -129,36 +120,13 @@ impl CommentField {
         self.dragging = None;
     }
 
-    fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>, change: impl FnOnce(&mut Input)) {
+    /// Changes the text. `change` is told whether the draft is a reply.
+    fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>, change: impl FnOnce(&mut Input, bool)) {
         let Some(draft) = &mut self.draft else { return };
-        change(&mut draft.input);
+        change(&mut draft.input, draft.kind == Kind::Reply);
         window.notify_text_input_changed(&self.focus);
         cx.emit(FieldEvent::Changed);
         cx.notify();
-    }
-
-    fn backspace(&mut self, _: &FieldBackspace, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::backspace);
-    }
-
-    fn delete(&mut self, _: &FieldDelete, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::delete);
-    }
-
-    fn left(&mut self, _: &FieldLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::left);
-    }
-
-    fn right(&mut self, _: &FieldRight, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::right);
-    }
-
-    fn home(&mut self, _: &FieldHome, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::home);
-    }
-
-    fn end(&mut self, _: &FieldEnd, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::end);
     }
 
     fn submit(&mut self, _: &FieldSubmit, _: &mut Window, cx: &mut Context<Self>) {
@@ -169,39 +137,76 @@ impl CommentField {
         cx.emit(FieldEvent::Cancel);
     }
 
-    /// The Paste menu item and Cmd+V.
-    fn paste(&mut self, _: &crate::editor::Paste, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return };
-        self.replace_text_in_range(None, &text, window, cx);
+}
+
+impl Editable for CommentField {
+    fn motion(&mut self, motion: Motion, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let system = cx.text_system().clone();
+        self.edit(window, cx, |input, reply| {
+            // Wrapped and measured the way the bubble paints, so Up, Down and
+            // the line keys move along the lines that are on screen.
+            let measure = crate::card::draft_measure(&system, reply);
+            let lines = plop_app::textinput::wrap_lines(input.text(), plop_app::bubble_shape::wrap_width(), &measure);
+            input.apply(motion, extend, &lines, &measure);
+        });
     }
 
-    /// Undo and Redo belong to the document, which the field must not change.
-    fn ignore_undo(&mut self, _: &crate::Undo, _: &mut Window, _: &mut Context<Self>) {}
+    fn delete(&mut self, forward: bool, unit: Unit, window: &mut Window, cx: &mut Context<Self>) {
+        let system = cx.text_system().clone();
+        self.edit(window, cx, |input, reply| {
+            let measure = crate::card::draft_measure(&system, reply);
+            let lines = plop_app::textinput::wrap_lines(input.text(), plop_app::bubble_shape::wrap_width(), &measure);
+            if forward {
+                input.delete_by(unit, &lines);
+            } else {
+                input.backspace_by(unit, &lines);
+            }
+        });
+    }
 
-    fn ignore_redo(&mut self, _: &crate::Redo, _: &mut Window, _: &mut Context<Self>) {}
+    fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, |input, _| input.select_all());
+    }
+
+    fn copy(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.draft.as_ref().and_then(|d| d.input.copied()) else { return };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    fn cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut cut = None;
+        self.edit(window, cx, |input, _| cut = input.cut());
+        if let Some(text) = cut {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return };
+        self.edit(window, cx, |input, _| input.paste(&text));
+    }
+
+    fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, |input, _| {
+            input.undo();
+        });
+    }
+
+    fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, |input, _| {
+            input.redo();
+        });
+    }
 }
 
 impl Render for CommentField {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.focus.clone();
         let field = cx.entity();
-        div()
-            .id("comment_field")
-            .key_context("CommentField")
-            .track_focus(&self.focus)
-            .absolute()
-            .size_0()
-            .on_action(cx.listener(Self::backspace))
-            .on_action(cx.listener(Self::delete))
-            .on_action(cx.listener(Self::left))
-            .on_action(cx.listener(Self::right))
-            .on_action(cx.listener(Self::home))
-            .on_action(cx.listener(Self::end))
+        let field_div = div().id("comment_field").key_context("CommentField").track_focus(&self.focus).absolute().size_0();
+        crate::field_keys::bind(field_div, cx)
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::cancel))
-            .on_action(cx.listener(Self::paste))
-            .on_action(cx.listener(Self::ignore_undo))
-            .on_action(cx.listener(Self::ignore_redo))
             // Text from the keyboard and input methods comes through here.
             .child(
                 canvas(
@@ -242,7 +247,7 @@ impl EntityInputHandler for CommentField {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::unmark);
+        self.edit(window, cx, |input, _| input.unmark());
     }
 
     fn replace_text_in_range(
@@ -252,7 +257,7 @@ impl EntityInputHandler for CommentField {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.edit(window, cx, |input| input.replace_utf16(range_utf16, new_text));
+        self.edit(window, cx, |input, _| input.replace_utf16(range_utf16, new_text));
     }
 
     fn replace_and_mark_text_in_range(
@@ -263,7 +268,7 @@ impl EntityInputHandler for CommentField {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.edit(window, cx, |input| input.replace_and_mark_utf16(range_utf16, new_text, new_selected_utf16));
+        self.edit(window, cx, |input, _| input.replace_and_mark_utf16(range_utf16, new_text, new_selected_utf16));
     }
 
     fn bounds_for_range(

@@ -9,6 +9,7 @@ mod decor_window;
 mod decor_window;
 mod editor;
 mod exporting;
+mod field_keys;
 mod find_field;
 mod find_panel;
 #[cfg(all(test, feature = "snapshot"))]

@@ -14,45 +14,26 @@ use gpui::{
 };
 use plop_app::comment_input::Input;
 use plop_app::find::Step;
+use plop_app::textinput::{Motion, Unit};
 
-actions!(
-    find_field,
-    [
-        FindBackspace, FindDelete, FindLeft, FindRight, FindHome, FindEnd, FindSubmit, FindPrevious, FindCancel,
-        FindSwitch, FindSelectLeft, FindSelectRight, FindSelectHome, FindSelectEnd, FindWordLeft, FindWordRight,
-        FindSelectWordLeft, FindSelectWordRight
-    ]
-);
+use crate::field_keys::Editable;
+
+actions!(find_field, [FindSubmit, FindPrevious, FindCancel, FindSwitch]);
 
 /// Keys for the panel. Return goes to the next match, Shift+Return to the
-/// previous one, Escape closes and Tab moves between the two fields.
+/// previous one, Escape closes and Tab moves between the two fields. The keys
+/// for moving and deleting are the ones every text field has.
 pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some("FindField");
-    vec![
-        KeyBinding::new("backspace", FindBackspace, ctx),
-        KeyBinding::new("delete", FindDelete, ctx),
-        KeyBinding::new("left", FindLeft, ctx),
-        KeyBinding::new("right", FindRight, ctx),
-        KeyBinding::new("cmd-left", FindHome, ctx),
-        KeyBinding::new("cmd-right", FindEnd, ctx),
-        KeyBinding::new("home", FindHome, ctx),
-        KeyBinding::new("end", FindEnd, ctx),
-        KeyBinding::new("shift-left", FindSelectLeft, ctx),
-        KeyBinding::new("shift-right", FindSelectRight, ctx),
-        KeyBinding::new("shift-home", FindSelectHome, ctx),
-        KeyBinding::new("shift-end", FindSelectEnd, ctx),
-        KeyBinding::new("shift-cmd-left", FindSelectHome, ctx),
-        KeyBinding::new("shift-cmd-right", FindSelectEnd, ctx),
-        KeyBinding::new("alt-left", FindWordLeft, ctx),
-        KeyBinding::new("alt-right", FindWordRight, ctx),
-        KeyBinding::new("shift-alt-left", FindSelectWordLeft, ctx),
-        KeyBinding::new("shift-alt-right", FindSelectWordRight, ctx),
+    let mut keys = crate::field_keys::key_bindings("FindField");
+    keys.extend([
         KeyBinding::new("enter", FindSubmit, ctx),
         KeyBinding::new("shift-enter", FindPrevious, ctx),
         KeyBinding::new("escape", FindCancel, ctx),
         KeyBinding::new("tab", FindSwitch, ctx),
         KeyBinding::new("shift-tab", FindSwitch, ctx),
-    ]
+    ]);
+    keys
 }
 
 /// The two text fields of the panel.
@@ -88,8 +69,8 @@ pub struct FindField {
     pub(crate) areas: [Rc<Cell<Bounds<Pixels>>>; 2],
     /// How far each field's text is scrolled to the left, in pixels.
     pub(crate) scroll: [Cell<f32>; 2],
-    /// The field a mouse press started a drag in.
-    dragging: Option<Which>,
+    /// The field a mouse press started a drag in, what the press selected, and its click count.
+    dragging: Option<(Which, Range<usize>, usize)>,
 }
 
 impl EventEmitter<FindEvent> for FindField {}
@@ -144,18 +125,12 @@ impl FindField {
         cx.notify();
     }
 
-    /// A mouse press in a field: the caret goes to `at`, or with a double
-    /// click the word there is selected. Starts a drag.
+    /// A mouse press in a field: the caret goes to `at`, a double click selects
+    /// the word there and a triple click the whole text. Starts a drag.
     pub fn press(&mut self, which: Which, at: usize, clicks: usize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.activate(which, window, cx);
-        let input = self.input_mut();
-        if clicks >= 2 {
-            let range = plop_app::comment_input::word_range(input.text(), at);
-            input.select(range);
-        } else {
-            input.move_to(at, extend);
-        }
-        self.dragging = Some(which);
+        let origin = self.input_mut().press(at, clicks, extend);
+        self.dragging = Some((which, origin, clicks));
         window.notify_text_input_changed(&self.focus);
         cx.emit(FindEvent::Redraw);
         cx.notify();
@@ -163,19 +138,19 @@ impl FindField {
 
     /// The pointer moved with the button down: extends the selection.
     pub fn drag_to(&mut self, at: impl FnOnce(Which, &Input) -> usize, cx: &mut Context<Self>) {
-        let Some(which) = self.dragging else { return };
+        let Some((which, origin, clicks)) = self.dragging.clone() else { return };
         let to = at(which, self.input(which));
         let input = match which {
             Which::Find => &mut self.find,
             Which::Replace => &mut self.replace,
         };
-        input.move_to(to, true);
+        input.drag(origin, to, clicks);
         cx.emit(FindEvent::Redraw);
         cx.notify();
     }
 
     pub fn dragging(&self) -> Option<Which> {
-        self.dragging
+        self.dragging.as_ref().map(|d| d.0)
     }
 
     pub fn end_drag(&mut self) {
@@ -213,81 +188,6 @@ impl FindField {
         cx.notify();
     }
 
-    fn backspace(&mut self, _: &FindBackspace, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::backspace);
-    }
-
-    fn delete(&mut self, _: &FindDelete, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::delete);
-    }
-
-    fn left(&mut self, _: &FindLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::left);
-    }
-
-    fn right(&mut self, _: &FindRight, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::right);
-    }
-
-    fn home(&mut self, _: &FindHome, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::home);
-    }
-
-    fn end(&mut self, _: &FindEnd, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::end);
-    }
-
-    fn select_left(&mut self, _: &FindSelectLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::select_left);
-    }
-
-    fn select_right(&mut self, _: &FindSelectRight, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::select_right);
-    }
-
-    fn select_home(&mut self, _: &FindSelectHome, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::select_home);
-    }
-
-    fn select_end(&mut self, _: &FindSelectEnd, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::select_end);
-    }
-
-    fn word_left(&mut self, _: &FindWordLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::word_left);
-    }
-
-    fn word_right(&mut self, _: &FindWordRight, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::word_right);
-    }
-
-    fn select_word_left(&mut self, _: &FindSelectWordLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::select_word_left);
-    }
-
-    fn select_word_right(&mut self, _: &FindSelectWordRight, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::select_word_right);
-    }
-
-    fn select_all(&mut self, _: &crate::editor::SelectAll, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, Input::select_all);
-    }
-
-    fn copy(&mut self, _: &crate::editor::Copy, _: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input(self.active).selected_text();
-        if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-        }
-    }
-
-    fn cut(&mut self, _: &crate::editor::Cut, window: &mut Window, cx: &mut Context<Self>) {
-        let mut cut = None;
-        self.edit(window, cx, |input| cut = input.cut());
-        if let Some(text) = cut {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }
-    }
-
     fn submit(&mut self, _: &FindSubmit, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(match self.active {
             Which::Find => FindEvent::Step(Step::Next),
@@ -308,51 +208,64 @@ impl FindField {
         cx.emit(FindEvent::Switch);
     }
 
-    fn paste(&mut self, _: &crate::editor::Paste, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return };
-        self.replace_text_in_range(None, &text, window, cx);
+}
+
+impl Editable for FindField {
+    fn motion(&mut self, motion: Motion, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // One line, so Up and Down go to its ends and nothing is measured.
+        self.edit(window, cx, |input| input.apply(motion, extend, &[], &|_| 0.0));
     }
 
-    /// Undo and Redo belong to the document, which the field must not change.
-    fn ignore_undo(&mut self, _: &crate::Undo, _: &mut Window, _: &mut Context<Self>) {}
+    fn delete(&mut self, forward: bool, unit: Unit, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, |input| if forward { input.delete_by(unit, &[]) } else { input.backspace_by(unit, &[]) });
+    }
 
-    fn ignore_redo(&mut self, _: &crate::Redo, _: &mut Window, _: &mut Context<Self>) {}
+    fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, Input::select_all);
+    }
+
+    fn copy(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.input(self.active).copied() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut cut = None;
+        self.edit(window, cx, |input| cut = input.cut());
+        if let Some(text) = cut {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return };
+        self.edit(window, cx, |input| input.paste(&text));
+    }
+
+    fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, |input| {
+            input.undo();
+        });
+    }
+
+    fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, |input| {
+            input.redo();
+        });
+    }
 }
 
 impl Render for FindField {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.focus.clone();
         let field = cx.entity();
-        div()
-            .id("find_field")
-            .key_context("FindField")
-            .track_focus(&self.focus)
-            .absolute()
-            .size_0()
-            .on_action(cx.listener(Self::backspace))
-            .on_action(cx.listener(Self::delete))
-            .on_action(cx.listener(Self::left))
-            .on_action(cx.listener(Self::right))
-            .on_action(cx.listener(Self::home))
-            .on_action(cx.listener(Self::end))
-            .on_action(cx.listener(Self::select_left))
-            .on_action(cx.listener(Self::select_right))
-            .on_action(cx.listener(Self::select_home))
-            .on_action(cx.listener(Self::select_end))
-            .on_action(cx.listener(Self::word_left))
-            .on_action(cx.listener(Self::word_right))
-            .on_action(cx.listener(Self::select_word_left))
-            .on_action(cx.listener(Self::select_word_right))
-            .on_action(cx.listener(Self::select_all))
-            .on_action(cx.listener(Self::copy))
-            .on_action(cx.listener(Self::cut))
+        let field_div = div().id("find_field").key_context("FindField").track_focus(&self.focus).absolute().size_0();
+        crate::field_keys::bind(field_div, cx)
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::previous))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::switch))
-            .on_action(cx.listener(Self::paste))
-            .on_action(cx.listener(Self::ignore_undo))
-            .on_action(cx.listener(Self::ignore_redo))
             .child(
                 canvas(
                     |_, _, _| (),
