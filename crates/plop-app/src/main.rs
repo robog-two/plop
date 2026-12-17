@@ -151,6 +151,9 @@ pub struct Root {
     comment_text: String,
     /// The comments changed and are not yet in the package.
     comments_dirty: bool,
+    /// Words the spell checker leaves alone in this document, kept in the package.
+    dictionary: plop_app::dictionary::Dictionary,
+    dictionary_dirty: bool,
     /// The bubbles extracted from the text, kept in the package like the comments.
     bubbled: BubbledSet,
     /// The extracted bubbles changed and are not yet in the package.
@@ -422,6 +425,7 @@ impl Root {
                 this.collect_index(cx);
                 this.save_comments(cx);
                 this.save_bubbled(cx);
+                this.save_dictionary(cx);
             })
             .ok();
         })
@@ -477,6 +481,8 @@ impl Root {
         .detach();
         let writer = start.store.map(Writer::start);
         let comments = if writer.is_some() && !sample_mode() { comments::load(&start.package) } else { CommentSet::new() };
+        let dictionary = if writer.is_some() && !sample_mode() { plop_app::dictionary::load(&start.package) } else { Default::default() };
+        editor.update(cx, |e, cx| e.set_dictionary(dictionary.clone(), cx));
         let bubbled = if writer.is_some() && !sample_mode() { bubbled::load(&start.package) } else { BubbledSet::new() };
         #[cfg(feature = "snapshot")]
         let (comments, bubbled) = snapshot::demo_sets(comments, bubbled);
@@ -576,6 +582,8 @@ impl Root {
             find_fade: Default::default(),
             comment_text,
             comments_dirty: false,
+            dictionary,
+            dictionary_dirty: false,
             bubbled,
             bubbled_dirty: false,
             status_fade: Default::default(),
@@ -1078,6 +1086,46 @@ impl Root {
         self.push_comments(cx);
     }
 
+    /// Writes the document's dictionary when it changed, as the comments are.
+    /// True when nothing is left unsaved.
+    fn save_dictionary(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.dictionary_dirty || self.writer.is_none() || self.moving {
+            return !self.dictionary_dirty;
+        }
+        match plop_app::dictionary::save(&self.package, &self.dictionary) {
+            Ok(()) => {
+                self.dictionary_dirty = false;
+                true
+            }
+            Err(error) => {
+                self.show_failure(&StoreError::from(error), cx);
+                false
+            }
+        }
+    }
+
+    /// Adds a word to the document's dictionary, or takes it out. Added words
+    /// lose their squiggles at once. Removed words come back with a new check,
+    /// which the worker answers from what it remembers.
+    fn change_dictionary(&mut self, word: &str, add: bool, cx: &mut Context<Self>) {
+        let changed = if add { self.dictionary.add(word) } else { self.dictionary.remove(word) };
+        if !changed {
+            return;
+        }
+        self.dictionary_dirty = true;
+        self.save_dictionary(cx);
+        let dictionary = self.dictionary.clone();
+        self.editor.update(cx, |e, cx| e.set_dictionary(dictionary, cx));
+        if !add && self.proof.on {
+            self.proof.revision += 1;
+            if let Some(worker) = &self.proof_worker {
+                worker.set_latest(self.proof.revision);
+            }
+            self.schedule_proof(Duration::ZERO, cx);
+        }
+        cx.notify();
+    }
+
     /// Writes the extracted bubbles when they changed, as the comments are.
     /// True when nothing is left unsaved.
     fn save_bubbled(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1270,6 +1318,7 @@ impl Root {
         self.send_text(false, cx);
         let mut ok = self.save_comments(cx);
         ok &= self.save_bubbled(cx);
+        ok &= self.save_dictionary(cx);
         for answer in std::mem::take(&mut self.pending) {
             match answer.recv().unwrap_or_else(|_| Err(plop_app::writer::disconnected())) {
                 Ok(_) => {}
@@ -1488,6 +1537,11 @@ impl Root {
         self.field.update(cx, |field, cx| field.finish(cx));
         self.comments = if self.writer.is_some() { comments::load(&self.package) } else { CommentSet::new() };
         self.comments_dirty = false;
+        // So does the dictionary of words the spell checker leaves alone.
+        self.dictionary = if self.writer.is_some() { plop_app::dictionary::load(&self.package) } else { Default::default() };
+        self.dictionary_dirty = false;
+        let dictionary = self.dictionary.clone();
+        self.editor.update(cx, |e, cx| e.set_dictionary(dictionary, cx));
         // The extracted bubbles belong to the package too. Keeping the old
         // ones would write them into the new document.
         self.bubbled = if self.writer.is_some() { bubbled::load(&self.package) } else { BubbledSet::new() };
@@ -1802,6 +1856,8 @@ enum Choice {
     None,
     Command(Command),
     Fix(usize),
+    Add,
+    Remove,
 }
 
 /// Shows the right-click menu for a window, after the current update is over,
@@ -1822,10 +1878,12 @@ fn show_context_menu(window: gpui::AnyWindowHandle, context: menu::ContextState,
                     let (title, choice, enabled) = match line {
                         Line::Key(key) => (label(key), None, false),
                         Line::Text(text) => (text, None, false),
+                        Line::Add => (label("proof.add_word"), Some(Choice::Add), true),
+                        Line::Remove => (label("proof.remove_word"), Some(Choice::Remove), true),
                         Line::Fix(i) => {
                             let fix = &proof.fixes[i];
                             let title = if fix.is_empty() { tf("proof.remove", &[("word", word)]) } else { fix.clone() };
-                            (title, Some(i), true)
+                            (title, Some(Choice::Fix(i)), true)
                         }
                     };
                     entries.push(platform::PopEntry::Item(platform::PopItem {
@@ -1835,7 +1893,7 @@ fn show_context_menu(window: gpui::AnyWindowHandle, context: menu::ContextState,
                         checked: false,
                         symbol: None,
                     }));
-                    commands.push(choice.map_or(Choice::None, Choice::Fix));
+                    commands.push(choice.unwrap_or(Choice::None));
                 }
                 entries.push(platform::PopEntry::Separator);
                 commands.push(Choice::None);
@@ -1874,6 +1932,15 @@ fn show_context_menu(window: gpui::AnyWindowHandle, context: menu::ContextState,
                             window
                                 .downcast::<Root>()
                                 .and_then(|w| w.update(cx, |root, window, cx| root.editor.update(cx, |e, cx| e.apply_proof_fix(&proof, index, window, cx))).ok())
+                        });
+                    }
+                    return;
+                }
+                Some(choice @ (Choice::Add | Choice::Remove)) => {
+                    if let Some(word) = proof.as_ref().map(|p| p.original.clone()) {
+                        let add = matches!(choice, Choice::Add);
+                        cx.update(|cx| {
+                            window.downcast::<Root>().and_then(|w| w.update(cx, |root, _, cx| root.change_dictionary(&word, add, cx)).ok())
                         });
                     }
                     return;

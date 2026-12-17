@@ -20,6 +20,7 @@ use plop_app::hit::{self, Row};
 use plop_app::lists::{self, Backspace as BackspaceRule, Enter as EnterRule, ListKind};
 use plop_app::menu::{ContextState, Format, State};
 use plop_app::pending::{self, Event as PendingEvent};
+use plop_app::dictionary::Dictionary;
 use plop_app::proofing::{self, Mark};
 use plop_app::squiggle;
 use plop_app::styling::{self, Inline, Pending};
@@ -210,6 +211,8 @@ pub struct Editor {
     proofing: bool,
     /// The problems found, as visible offsets, drawn as squiggles under the text.
     proof_marks: Vec<Mark>,
+    /// Words the spell checker leaves alone in this document.
+    dictionary: Dictionary,
     /// The visible text the marks belong to, to move them along with an edit.
     proof_vis: String,
     /// When the text last changed, while checking is on.
@@ -251,6 +254,7 @@ impl Editor {
             find_marks: Vec::new(),
             proofing: false,
             proof_marks: Vec::new(),
+            dictionary: Dictionary::default(),
             proof_vis: String::new(),
             proof_edit: None,
             typing_span: None,
@@ -367,10 +371,19 @@ impl Editor {
 
     /// Replaces the problems to underline, with the ones found in the text as it is now.
     pub fn set_proof_marks(&mut self, marks: Vec<Mark>, cx: &mut Context<Self>) {
+        let marks = self.dictionary.filter(marks, &self.doc.vis);
         if self.proofing && self.proof_marks != marks {
             self.proof_marks = marks;
             cx.notify();
         }
+    }
+
+    /// Sets the document's dictionary and drops the marks it silences.
+    pub fn set_dictionary(&mut self, dictionary: Dictionary, cx: &mut Context<Self>) {
+        self.dictionary = dictionary;
+        let marks = std::mem::take(&mut self.proof_marks);
+        self.proof_marks = self.dictionary.filter(marks, &self.proof_vis);
+        cx.notify();
     }
 
     /// The problems drawn now are the ones found for an older text. Moves
@@ -951,7 +964,7 @@ impl Editor {
             }
         }
         let context = self.context_state(cx);
-        let proof = if self.proofing { proofing::menu_for(&self.proof_marks, &self.doc.vis, self.sel.clone()) } else { None };
+        let proof = if self.proofing { proofing::menu_for(&self.proof_marks, &self.doc.vis, self.sel.clone(), &self.dictionary) } else { None };
         crate::show_context_menu(window.window_handle(), context, proof, cx);
     }
 

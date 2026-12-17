@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use plop_check::{Finding, Help};
 
+use crate::dictionary::Dictionary;
+
 /// A problem to underline, as a range of the document's visible text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mark {
@@ -181,6 +183,8 @@ pub struct ProofMenu {
     pub spelling: bool,
     pub message: String,
     pub fixes: Vec<String>,
+    /// A word of the document's dictionary, offered for removal. Nothing is wrong with it.
+    pub known: bool,
 }
 
 /// One line at the top of the right-click menu.
@@ -192,12 +196,19 @@ pub enum Line {
     Text(String),
     /// A replacement that can be chosen, by its place in `fixes`.
     Fix(usize),
+    /// Adds the marked word to the document's dictionary.
+    Add,
+    /// Takes the word out of the document's dictionary.
+    Remove,
 }
 
 impl ProofMenu {
     /// The lines to show: what is wrong, then how to fix it.
     pub fn lines(&self) -> Vec<Line> {
         let mut out = Vec::new();
+        if self.known {
+            return vec![Line::Remove];
+        }
         if self.spelling {
             out.push(Line::Key("proof.spelling"));
         } else if self.message.is_empty() {
@@ -210,6 +221,9 @@ impl ProofMenu {
         } else {
             out.push(Line::Key("proof.replace_with"));
             out.extend((0..self.fixes.len()).map(Line::Fix));
+        }
+        if self.spelling {
+            out.push(Line::Add);
         }
         out
     }
@@ -224,14 +238,19 @@ impl ProofMenu {
 
 /// The menu for a click or selection `target` (an empty range is a caret)
 /// that lies inside one of the marks.
-pub fn menu_for(marks: &[Mark], text: &str, target: Range<usize>) -> Option<ProofMenu> {
-    let mark = visible(marks, text, None, false).find(|m| m.range.start <= target.start && target.end <= m.range.end)?;
+/// A selected word of the dictionary has no mark, and gets a menu to remove it.
+pub fn menu_for(marks: &[Mark], text: &str, target: Range<usize>, dictionary: &Dictionary) -> Option<ProofMenu> {
+    let Some(mark) = visible(marks, text, None, false).find(|m| m.range.start <= target.start && target.end <= m.range.end) else {
+        let word = text.get(target.clone()).filter(|w| !w.is_empty() && dictionary.contains(w))?;
+        return Some(ProofMenu { range: target, original: word.to_string(), spelling: false, message: String::new(), fixes: Vec::new(), known: true });
+    };
     Some(ProofMenu {
         range: mark.range.clone(),
         original: text[mark.range.clone()].to_string(),
         spelling: mark.spelling,
         message: mark.help.message.clone(),
         fixes: mark.help.fixes.clone(),
+        known: false,
     })
 }
 
@@ -481,35 +500,46 @@ mod tests {
     fn a_click_inside_a_mark_gets_its_menu_and_elsewhere_gets_none() {
         let text = "a teh b";
         let marks = [helped(2..5, true, "", &["the", "tea"])];
-        let menu = menu_for(&marks, text, 3..3).unwrap();
+        let menu = menu_for(&marks, text, 3..3, &Dictionary::default()).unwrap();
         assert_eq!((menu.range.clone(), menu.original.as_str()), (2..5, "teh"));
-        assert!(menu_for(&marks, text, 2..5).is_some(), "the whole word selected");
-        assert!(menu_for(&marks, text, 5..5).is_some(), "caret at the end of the word");
-        assert!(menu_for(&marks, text, 0..0).is_none());
-        assert!(menu_for(&marks, text, 1..4).is_none(), "a selection leaving the mark");
-        assert!(menu_for(&[helped(0..99, true, "", &[])], text, 0..0).is_none(), "marks off the text");
+        assert!(menu_for(&marks, text, 2..5, &Dictionary::default()).is_some(), "the whole word selected");
+        assert!(menu_for(&marks, text, 5..5, &Dictionary::default()).is_some(), "caret at the end of the word");
+        assert!(menu_for(&marks, text, 0..0, &Dictionary::default()).is_none());
+        assert!(menu_for(&marks, text, 1..4, &Dictionary::default()).is_none(), "a selection leaving the mark");
+        assert!(menu_for(&[helped(0..99, true, "", &[])], text, 0..0, &Dictionary::default()).is_none(), "marks off the text");
     }
 
     #[test]
     fn a_misspelling_explains_then_lists_the_words() {
-        let menu = menu_for(&[helped(2..5, true, "", &["the", "tea"])], "a teh b", 2..2).unwrap();
-        assert_eq!(menu.lines(), vec![Line::Key("proof.spelling"), Line::Key("proof.replace_with"), Line::Fix(0), Line::Fix(1)]);
-        let none = menu_for(&[helped(2..5, true, "", &[])], "a teh b", 2..2).unwrap();
-        assert_eq!(none.lines(), vec![Line::Key("proof.spelling"), Line::Key("proof.no_spelling_fix")]);
+        let menu = menu_for(&[helped(2..5, true, "", &["the", "tea"])], "a teh b", 2..2, &Dictionary::default()).unwrap();
+        assert_eq!(menu.lines(), vec![Line::Key("proof.spelling"), Line::Key("proof.replace_with"), Line::Fix(0), Line::Fix(1), Line::Add]);
+        let none = menu_for(&[helped(2..5, true, "", &[])], "a teh b", 2..2, &Dictionary::default()).unwrap();
+        assert_eq!(none.lines(), vec![Line::Key("proof.spelling"), Line::Key("proof.no_spelling_fix"), Line::Add]);
+    }
+
+    #[test]
+    fn a_word_of_the_dictionary_offers_its_removal() {
+        let mut dictionary = Dictionary::default();
+        dictionary.add("teh");
+        let menu = menu_for(&[], "a Teh b", 2..5, &dictionary).unwrap();
+        assert_eq!(menu.lines(), vec![Line::Remove]);
+        assert_eq!(menu.original, "Teh");
+        assert!(menu_for(&[], "a Teh b", 0..1, &dictionary).is_none());
+        assert!(menu_for(&[], "a Teh b", 3..3, &dictionary).is_none(), "a caret is no word");
     }
 
     #[test]
     fn a_grammar_problem_shows_its_message_then_its_fixes() {
-        let menu = menu_for(&[helped(2..4, false, "Use a here.", &["a"])], "x an y", 2..2).unwrap();
+        let menu = menu_for(&[helped(2..4, false, "Use a here.", &["a"])], "x an y", 2..2, &Dictionary::default()).unwrap();
         assert_eq!(menu.lines(), vec![Line::Text("Use a here.".into()), Line::Key("proof.replace_with"), Line::Fix(0)]);
-        let bare = menu_for(&[helped(2..4, false, "", &[])], "x an y", 2..2).unwrap();
+        let bare = menu_for(&[helped(2..4, false, "", &[])], "x an y", 2..2, &Dictionary::default()).unwrap();
         assert_eq!(bare.lines(), vec![Line::Key("proof.grammar"), Line::Key("proof.no_fix")]);
     }
 
     #[test]
     fn applying_a_fix_replaces_the_marked_text_only_while_it_is_unchanged() {
         let text = "a teh b";
-        let menu = menu_for(&[helped(2..5, true, "", &["the", ""])], text, 2..2).unwrap();
+        let menu = menu_for(&[helped(2..5, true, "", &["the", ""])], text, 2..2, &Dictionary::default()).unwrap();
         assert_eq!(menu.edit(text, 0), Some((2..5, "the".to_string())));
         assert_eq!(menu.edit(text, 1), Some((2..5, String::new())), "a removal");
         assert_eq!(menu.edit(text, 2), None);
