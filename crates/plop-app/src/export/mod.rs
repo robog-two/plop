@@ -20,6 +20,29 @@ use crate::tags::{self, Rgb};
 pub const PAGE_MARGIN: f64 = 72.0;
 /// The size of body text in a PDF, in points.
 pub const PAGE_BODY_SIZE: f64 = 12.0;
+/// The text color of a PDF, which Word and OpenDocument files share, as hex digits.
+pub const TEXT_COLOR_HEX: &str = "1D1D1F";
+/// The family of text in a PDF. Word and OpenDocument files name it too and
+/// fall back to Helvetica and Arial where it is not installed.
+pub const FONT_FAMILY: &str = "Avenir";
+/// The family a reader falls back to where the main one is not installed.
+pub const FALLBACK_FAMILY: &str = "Helvetica Neue";
+
+/// The space between two paragraphs in a PDF, in points: the editor's gap in
+/// proportion to the text size (12 of 17), and less between items of a list.
+pub fn gap_between(above: ListKind, below: ListKind) -> f64 {
+    f64::from(lists::gap_after(above, Some(below), 12.0)) * PAGE_BODY_SIZE / 17.0
+}
+
+/// The indent of the text of a list item in a PDF, in points.
+pub fn list_indent() -> f64 {
+    f64::from(lists::indent(ListKind::Bullet, PAGE_BODY_SIZE as f32))
+}
+
+/// How far a list marker ends before its text in a PDF, in points.
+pub fn marker_gap() -> f64 {
+    f64::from(lists::GAP_EM) * PAGE_BODY_SIZE
+}
 
 /// Text made safe for XML content or an attribute value. Characters XML cannot
 /// hold at all are dropped.

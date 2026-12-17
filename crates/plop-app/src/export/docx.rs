@@ -7,8 +7,12 @@ use std::io::{Cursor, Write};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use super::{blocks, xml_escape as esc, Block, PAGE_BODY_SIZE, PAGE_MARGIN};
-use crate::fonts::heading_scale;
+use super::pdf::Paper;
+use super::{
+    blocks, gap_between, list_indent, marker_gap, xml_escape as esc, Block, FALLBACK_FAMILY, FONT_FAMILY,
+    PAGE_BODY_SIZE, PAGE_MARGIN, TEXT_COLOR_HEX,
+};
+use crate::fonts::{heading_scale, LINE_HEIGHT};
 use crate::lists::ListKind;
 
 const W: &str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
@@ -17,9 +21,14 @@ const DECLARATION: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\
 const BULLETS: usize = 1;
 
 pub fn docx(raw: &str) -> Result<Vec<u8>, String> {
+    docx_on(raw, Paper::current())
+}
+
+/// A Word document on this paper.
+pub fn docx_on(raw: &str, paper: Paper) -> Result<Vec<u8>, String> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    let (document, lists) = document(raw);
+    let (document, lists) = document(raw, paper);
     let parts = [
         ("[Content_Types].xml", content_types()),
         ("_rels/.rels", rels("officeDocument", "word/document.xml")),
@@ -27,6 +36,7 @@ pub fn docx(raw: &str) -> Result<Vec<u8>, String> {
         ("word/_rels/document.xml.rels", document_rels()),
         ("word/styles.xml", styles()),
         ("word/numbering.xml", numbering(lists)),
+        ("word/fontTable.xml", font_table()),
     ];
     for (name, body) in parts {
         zip.start_file(name, options).map_err(|e| e.to_string())?;
@@ -43,7 +53,8 @@ fn content_types() -> String {
 <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
 <Override PartName=\"/word/document.xml\" ContentType=\"{word}.document.main+xml\"/>\
 <Override PartName=\"/word/styles.xml\" ContentType=\"{word}.styles+xml\"/>\
-<Override PartName=\"/word/numbering.xml\" ContentType=\"{word}.numbering+xml\"/></Types>"
+<Override PartName=\"/word/numbering.xml\" ContentType=\"{word}.numbering+xml\"/>\
+<Override PartName=\"/word/fontTable.xml\" ContentType=\"{word}.fontTable+xml\"/></Types>"
     )
 }
 
@@ -60,8 +71,14 @@ fn document_rels() -> String {
     format!(
         "{DECLARATION}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
 <Relationship Id=\"rId1\" Type=\"{base}/styles\" Target=\"styles.xml\"/>\
-<Relationship Id=\"rId2\" Type=\"{base}/numbering\" Target=\"numbering.xml\"/></Relationships>"
+<Relationship Id=\"rId2\" Type=\"{base}/numbering\" Target=\"numbering.xml\"/>\
+<Relationship Id=\"rId3\" Type=\"{base}/fontTable\" Target=\"fontTable.xml\"/></Relationships>"
     )
+}
+
+/// Lengths in Word are in twentieths of a point.
+fn twips(points: f64) -> u32 {
+    (points * 20.0).round() as u32
 }
 
 /// Sizes in Word are in half points.
@@ -81,9 +98,16 @@ fn styles() -> String {
         )
     };
     let body = half_points(0);
+    let font = format!(
+        "<w:rFonts w:ascii=\"{FONT_FAMILY}\" w:hAnsi=\"{FONT_FAMILY}\" w:eastAsia=\"{FONT_FAMILY}\" w:cs=\"{FONT_FAMILY}\"/>"
+    );
+    // Line spacing is in 240ths of a line, and the space after is the editor's gap.
+    let line = (f64::from(LINE_HEIGHT) * 240.0).round() as u32;
+    let after = twips(gap_between(ListKind::None, ListKind::None));
     format!(
-        "{DECLARATION}<w:styles {W}><w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val=\"{body}\"/>\
-<w:szCs w:val=\"{body}\"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after=\"0\"/></w:pPr>\
+        "{DECLARATION}<w:styles {W}><w:docDefaults><w:rPrDefault><w:rPr>{font}<w:color w:val=\"{TEXT_COLOR_HEX}\"/>\
+<w:sz w:val=\"{body}\"/><w:szCs w:val=\"{body}\"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr>\
+<w:spacing w:after=\"{after}\" w:line=\"{line}\" w:lineRule=\"auto\"/></w:pPr>\
 </w:pPrDefault></w:docDefaults>\
 <w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/><w:qFormat/></w:style>\
 {}{}{}</w:styles>",
@@ -93,13 +117,23 @@ fn styles() -> String {
     )
 }
 
+/// The font table, which gives the fallback for readers without the family.
+fn font_table() -> String {
+    format!(
+        "{DECLARATION}<w:fonts {W}><w:font w:name=\"{FONT_FAMILY}\"><w:altName w:val=\"{FALLBACK_FAMILY}\"/>\
+<w:family w:val=\"swiss\"/></w:font></w:fonts>"
+    )
+}
+
 /// Definitions of the two kinds of list, and one instance of the numbered
 /// kind for each of the `numbered` lists of the document.
 fn numbering(numbered: usize) -> String {
     let level = |format: &str, text: &str| {
         format!(
             "<w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"{format}\"/><w:lvlText w:val=\"{text}\"/>\
-<w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"360\" w:hanging=\"360\"/></w:pPr></w:lvl>"
+<w:lvlJc w:val=\"right\"/><w:pPr><w:ind w:left=\"{}\" w:hanging=\"{}\"/></w:pPr></w:lvl>",
+            twips(list_indent()),
+            twips(marker_gap())
         )
     };
     let mut out = format!(
@@ -161,10 +195,11 @@ fn runs(block: &Block) -> String {
 }
 
 /// The body of the document, and how many numbered lists it holds.
-fn document(raw: &str) -> (String, usize) {
+fn document(raw: &str, paper: Paper) -> (String, usize) {
     let mut body = String::new();
     let mut numbered = 0;
-    for block in blocks(raw) {
+    let all = blocks(raw);
+    for (i, block) in all.iter().enumerate() {
         // A numbered list starts where numbering returns to 1.
         if block.list == ListKind::Number && block.number == 1 {
             numbered += 1;
@@ -181,14 +216,21 @@ fn document(raw: &str) -> (String, usize) {
                 BULLETS + numbered.max(1)
             )),
         }
+        // Items of one kind of list sit closer than other paragraphs.
+        if let Some(next) = all.get(i + 1).filter(|n| block.list != ListKind::None && n.list == block.list) {
+            properties.push_str(&format!("<w:spacing w:after=\"{}\"/>", twips(gap_between(block.list, next.list))));
+        }
         let properties = if properties.is_empty() { String::new() } else { format!("<w:pPr>{properties}</w:pPr>") };
-        body.push_str(&format!("<w:p>{properties}{}</w:p>", runs(&block)));
+        body.push_str(&format!("<w:p>{properties}{}</w:p>", runs(block)));
     }
-    let margin = (PAGE_MARGIN * 20.0) as u32;
+    let margin = twips(PAGE_MARGIN);
+    let (width, height) = paper.size();
     let document = format!(
-        "{DECLARATION}<w:document {W}><w:body>{body}<w:sectPr><w:pgMar w:top=\"{margin}\" w:right=\"{margin}\" \
+        "{DECLARATION}<w:document {W}><w:body>{body}<w:sectPr><w:pgSz w:w=\"{}\" w:h=\"{}\"/><w:pgMar w:top=\"{margin}\" w:right=\"{margin}\" \
 w:bottom=\"{margin}\" w:left=\"{margin}\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr>\
-</w:body></w:document>"
+</w:body></w:document>",
+        twips(width),
+        twips(height)
     );
     (document, numbered)
 }
@@ -250,6 +292,30 @@ mod tests {
         let styles = part(&docx("x").unwrap(), "word/styles.xml");
         assert!(styles.contains("<w:sz w:val=\"24\"/>"));
         assert!(styles.contains("w:styleId=\"Heading1\"") && styles.contains("<w:sz w:val=\"41\"/>"));
+    }
+
+    #[test]
+    fn the_look_of_the_pdf_is_written() {
+        let bytes = docx_on("a\n<Bullet>b</Bullet>\n<Bullet>c</Bullet>\nd", Paper::Letter).unwrap();
+        let styles = part(&bytes, "word/styles.xml");
+        well_formed(&styles);
+        assert!(styles.contains("<w:rFonts w:ascii=\"Avenir\" w:hAnsi=\"Avenir\""), "{styles}");
+        assert!(styles.contains("<w:color w:val=\"1D1D1F\"/>"));
+        assert!(styles.contains("<w:spacing w:after=\"169\" w:line=\"348\" w:lineRule=\"auto\"/>"), "{styles}");
+        let fonts = part(&bytes, "word/fontTable.xml");
+        well_formed(&fonts);
+        assert!(fonts.contains("w:name=\"Avenir\"") && fonts.contains("w:altName"));
+        let xml = part(&bytes, "word/document.xml");
+        well_formed(&xml);
+        assert!(xml.contains("<w:pgSz w:w=\"12240\" w:h=\"15840\"/>"), "{xml}");
+        assert!(xml.contains("w:top=\"1440\" w:right=\"1440\""));
+        // Only the first of two items is close to the next.
+        assert_eq!(xml.matches("<w:spacing w:after=\"56\"/>").count(), 1, "{xml}");
+        let a4 = part(&docx_on("x", Paper::A4).unwrap(), "word/document.xml");
+        assert!(a4.contains("<w:pgSz w:w=\"11906\" w:h=\"16838\"/>"), "{a4}");
+        let numbering = part(&bytes, "word/numbering.xml");
+        well_formed(&numbering);
+        assert!(numbering.contains("<w:ind w:left=\"528\" w:hanging=\"96\"/>"), "{numbering}");
     }
 
     #[test]

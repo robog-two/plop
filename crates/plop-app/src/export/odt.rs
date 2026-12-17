@@ -8,8 +8,12 @@ use std::io::{Cursor, Write};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use super::{blocks, xml_escape as esc, Block, Run, PAGE_BODY_SIZE};
-use crate::fonts::heading_scale;
+use super::pdf::Paper;
+use super::{
+    blocks, gap_between, list_indent, xml_escape as esc, Block, Run, FALLBACK_FAMILY, FONT_FAMILY, PAGE_BODY_SIZE,
+    PAGE_MARGIN, TEXT_COLOR_HEX,
+};
+use crate::fonts::{heading_scale, LINE_HEIGHT};
 use crate::lists::ListKind;
 
 const MIME: &str = "application/vnd.oasis.opendocument.text";
@@ -21,6 +25,11 @@ xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" \
 xmlns:meta=\"urn:oasis:names:tc:opendocument:xmlns:meta:1.0\"";
 
 pub fn odt(raw: &str) -> Vec<u8> {
+    odt_on(raw, Paper::current())
+}
+
+/// An OpenDocument text on this paper.
+pub fn odt_on(raw: &str, paper: Paper) -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     let packed = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -31,7 +40,7 @@ pub fn odt(raw: &str) -> Vec<u8> {
     part("mimetype", stored, MIME);
     part("META-INF/manifest.xml", packed, &manifest());
     part("content.xml", packed, &content(raw));
-    part("styles.xml", packed, &styles());
+    part("styles.xml", packed, &styles(paper));
     part("meta.xml", packed, &meta());
     zip.finish().expect("writing to memory").into_inner()
 }
@@ -56,7 +65,11 @@ fn meta() -> String {
     )
 }
 
-fn styles() -> String {
+fn styles(paper: Paper) -> String {
+    let (width, height) = paper.size();
+    let margin = PAGE_MARGIN;
+    let line = (f64::from(LINE_HEIGHT) * 100.0).round() as u32;
+    let after = gap_between(ListKind::None, ListKind::None);
     let heading = |level: u8| {
         let size = PAGE_BODY_SIZE * f64::from(heading_scale(level));
         format!(
@@ -68,19 +81,33 @@ fo:font-weight=\"bold\"/></style:style>"
     };
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-<office:document-styles {NS} office:version=\"1.2\"><office:styles>\
-<style:default-style style:family=\"paragraph\"><style:text-properties fo:font-size=\"{PAGE_BODY_SIZE}pt\"/>\
-</style:default-style>\
-<style:style style:name=\"Standard\" style:family=\"paragraph\" style:class=\"text\"/>\
+<office:document-styles {NS} xmlns:svg=\"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0\" \
+office:version=\"1.2\"><office:font-face-decls>{}</office:font-face-decls><office:styles>\
+<style:default-style style:family=\"paragraph\"><style:paragraph-properties fo:line-height=\"{line}%\"/>\
+<style:text-properties style:font-name=\"{FONT_FAMILY}\" fo:font-size=\"{PAGE_BODY_SIZE}pt\" \
+fo:color=\"#{}\"/></style:default-style>\
+<style:style style:name=\"Standard\" style:family=\"paragraph\" style:class=\"text\">\
+<style:paragraph-properties fo:margin-top=\"0pt\" fo:margin-bottom=\"{after:.2}pt\"/></style:style>\
 {}{}{}</office:styles>\
 <office:automatic-styles><style:page-layout style:name=\"Layout\">\
-<style:page-layout-properties fo:margin-top=\"1in\" fo:margin-bottom=\"1in\" fo:margin-left=\"1in\" \
-fo:margin-right=\"1in\"/></style:page-layout></office:automatic-styles>\
+<style:page-layout-properties fo:page-width=\"{width:.2}pt\" fo:page-height=\"{height:.2}pt\" \
+fo:margin-top=\"{margin}pt\" fo:margin-bottom=\"{margin}pt\" fo:margin-left=\"{margin}pt\" \
+fo:margin-right=\"{margin}pt\"/></style:page-layout></office:automatic-styles>\
 <office:master-styles><style:master-page style:name=\"Standard\" style:page-layout-name=\"Layout\"/>\
 </office:master-styles></office:document-styles>",
+        font_face(),
+        TEXT_COLOR_HEX.to_lowercase(),
         heading(1),
         heading(2),
         heading(3)
+    )
+}
+
+/// The declaration of the family, with the family a reader falls back to.
+fn font_face() -> String {
+    format!(
+        "<style:font-face style:name=\"{FONT_FAMILY}\" svg:font-family=\"{FONT_FAMILY}, '{FALLBACK_FAMILY}', Arial\" \
+style:font-family-generic=\"swiss\" style:font-pitch=\"variable\"/>"
     )
 }
 
@@ -182,15 +209,20 @@ fn paragraph_text(block: &Block, spans: &mut Spans) -> String {
     out
 }
 
-fn element(block: &Block, spans: &mut Spans) -> String {
+/// The paragraph style of an item of a list that is followed by another item
+/// of the same list, which sits closer to it than other paragraphs.
+const CLOSE: &str = "Close";
+
+fn element(block: &Block, spans: &mut Spans, close: bool) -> String {
     let text = paragraph_text(block, spans);
+    let style = if close { CLOSE } else { "Standard" };
     if block.heading > 0 {
         let level = block.heading.min(3);
         format!("<text:h text:style-name=\"Heading_20_{level}\" text:outline-level=\"{level}\">{text}</text:h>")
     } else if text.is_empty() {
-        "<text:p text:style-name=\"Standard\"/>".to_string()
+        format!("<text:p text:style-name=\"{style}\"/>")
     } else {
-        format!("<text:p text:style-name=\"Standard\">{text}</text:p>")
+        format!("<text:p text:style-name=\"{style}\">{text}</text:p>")
     }
 }
 
@@ -199,7 +231,9 @@ fn content(raw: &str) -> String {
     let mut body = String::new();
     // The list being written, if any.
     let mut list = ListKind::None;
-    for block in blocks(raw) {
+    let all = blocks(raw);
+    for (i, block) in all.iter().enumerate() {
+        let close = block.list != ListKind::None && all.get(i + 1).is_some_and(|n| n.list == block.list);
         // A new list starts at a different kind, or where numbering returns to 1.
         let continues = block.list == list && !(block.list == ListKind::Number && block.number == 1);
         if !continues && list != ListKind::None {
@@ -212,9 +246,9 @@ fn content(raw: &str) -> String {
                 body.push_str(&format!("<text:list text:style-name=\"{style}\">"));
                 list = block.list;
             }
-            body.push_str(&format!("<text:list-item>{}</text:list-item>", element(&block, &mut spans)));
+            body.push_str(&format!("<text:list-item>{}</text:list-item>", element(block, &mut spans, close)));
         } else {
-            body.push_str(&element(&block, &mut spans));
+            body.push_str(&element(block, &mut spans, close));
         }
     }
     if list != ListKind::None {
@@ -223,7 +257,7 @@ fn content(raw: &str) -> String {
     let levels = |kind: &str| {
         (1..=1)
             .map(|level| {
-                let indent = "0.25in";
+                let indent = format!("{:.2}pt", list_indent());
                 let properties = format!(
                     "<style:list-level-properties text:list-level-position-and-space-mode=\"label-alignment\">\
 <style:list-level-label-alignment text:label-followed-by=\"listtab\" text:list-tab-stop-position=\"{indent}\" \
@@ -246,10 +280,13 @@ fo:text-indent=\"-{indent}\" fo:margin-left=\"{indent}\"/></style:list-level-pro
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <office:document-content {NS} office:version=\"1.2\"><office:automatic-styles>{}\
+<style:style style:name=\"{CLOSE}\" style:family=\"paragraph\" style:parent-style-name=\"Standard\">\
+<style:paragraph-properties fo:margin-bottom=\"{:.2}pt\"/></style:style>\
 <text:list-style style:name=\"Bullets\">{}</text:list-style>\
 <text:list-style style:name=\"Numbers\">{}</text:list-style>\
 </office:automatic-styles><office:body><office:text>{body}</office:text></office:body></office:document-content>",
         spans.xml(),
+        gap_between(ListKind::Bullet, ListKind::Bullet),
         levels("bullet"),
         levels("number")
     )
@@ -324,6 +361,24 @@ mod tests {
         assert!(xml.contains(">d</text:p>"));
         let trailing = body("a ");
         assert!(trailing.contains("a<text:s/></text:p>"), "{trailing}");
+    }
+
+    #[test]
+    fn the_look_of_the_pdf_is_written() {
+        let bytes = odt_on("<Bullet>a</Bullet>\n<Bullet>b</Bullet>\nc", Paper::Letter);
+        let styles = part(&bytes, "styles.xml");
+        well_formed(&styles);
+        assert!(styles.contains("style:font-name=\"Avenir\"") && styles.contains("fo:color=\"#1d1d1f\""), "{styles}");
+        assert!(styles.contains("svg:font-family=\"Avenir, 'Helvetica Neue', Arial\""), "{styles}");
+        assert!(styles.contains("fo:line-height=\"145%\"") && styles.contains("fo:margin-bottom=\"8.47pt\""), "{styles}");
+        assert!(styles.contains("fo:page-width=\"612.00pt\" fo:page-height=\"792.00pt\""), "{styles}");
+        assert!(styles.contains("fo:margin-left=\"72pt\""), "{styles}");
+        assert!(part(&odt_on("x", Paper::A4), "styles.xml").contains("fo:page-width=\"595.28pt\""));
+        let xml = part(&bytes, "content.xml");
+        well_formed(&xml);
+        assert!(xml.contains("style:name=\"Close\"") && xml.contains("fo:margin-bottom=\"2.82pt\""), "{xml}");
+        assert_eq!(xml.matches("text:style-name=\"Close\"").count(), 1, "{xml}");
+        assert!(xml.contains("fo:text-indent=\"-26.40pt\" fo:margin-left=\"26.40pt\""), "{xml}");
     }
 
     #[test]
