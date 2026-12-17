@@ -989,6 +989,7 @@ impl Root {
             let now = self.editor.read(cx).visible_text().to_string();
             let (start, removed, inserted) = comments::edit_between(&self.comment_text, &now);
             let before = self.comments.clone();
+            self.comments.resolve_deleted(start, removed, unix_seconds());
             self.comments.apply_edit(start, removed, inserted);
             if self.comments != before {
                 self.comments_dirty = true;

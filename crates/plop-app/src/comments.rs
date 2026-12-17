@@ -166,6 +166,18 @@ impl CommentSet {
         self.active().into_iter().filter(|c| covers(&c.anchor, at)).max_by_key(|c| (c.created, c.id)).map(|c| c.id)
     }
 
+    /// Resolves the open comments whose whole anchored text an edit (replacing
+    /// `removed_len` bytes at `start`) removed or overwrote. Call it before
+    /// `apply_edit`, while the anchors still describe the old text.
+    pub fn resolve_deleted(&mut self, start: usize, removed_len: usize, now: i64) {
+        for c in &mut self.comments {
+            if !c.resolved && fully_removed(&c.anchor, start, removed_len) {
+                c.resolved = true;
+                c.resolved_at = Some(now);
+            }
+        }
+    }
+
     /// Keeps anchors on their text after an edit that replaced `removed_len`
     /// bytes at `start` with `inserted_len` new bytes. Anchors after the edit
     /// shift, anchors around it grow or shrink, and an anchor whose text was
@@ -175,6 +187,12 @@ impl CommentSet {
             c.anchor = adjust(&c.anchor, start, removed_len, inserted_len);
         }
     }
+}
+
+/// Whether an edit replacing `removed` bytes at `start` covers all of a
+/// non-empty anchor.
+pub fn fully_removed(anchor: &Range<usize>, start: usize, removed: usize) -> bool {
+    !anchor.is_empty() && removed > 0 && anchor.start >= start && anchor.end <= start + removed
 }
 
 /// Whether a caret or selection lies inside an anchor, its ends included.
@@ -468,6 +486,29 @@ mod tests {
         assert!(s.set_body(a, "typed"));
         assert_eq!(s.get(a).unwrap().body, "typed");
         assert!(!s.set_body(9, "lost"));
+    }
+
+    #[test]
+    fn deleting_or_overwriting_the_whole_anchor_resolves_the_comment() {
+        let mut s = CommentSet::new();
+        let full = s.add(4..8, "a", 1);
+        let part = s.add(10..14, "b", 2);
+        let empty = s.add(6..6, "c", 3);
+        let done = s.add(4..8, "d", 4);
+        s.resolve(done, 5);
+        // Delete 3..9 (covers 4..8), or paste over it: same removed range.
+        s.resolve_deleted(3, 6, 99);
+        assert!(s.get(full).unwrap().resolved);
+        assert_eq!(s.get(full).unwrap().resolved_at, Some(99));
+        assert!(!s.get(part).unwrap().resolved);
+        assert!(!s.get(empty).unwrap().resolved);
+        assert_eq!(s.get(done).unwrap().resolved_at, Some(5));
+        // Partial removal, and pure insertion, change nothing.
+        s.resolve_deleted(12, 5, 99);
+        s.resolve_deleted(11, 0, 99);
+        assert!(!s.get(part).unwrap().resolved);
+        assert!(fully_removed(&(2..5), 2, 3));
+        assert!(!fully_removed(&(2..5), 3, 2));
     }
 
     #[test]
