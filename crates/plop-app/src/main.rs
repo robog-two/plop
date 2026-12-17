@@ -19,6 +19,7 @@ mod glass;
 #[path = "glass_other.rs"]
 mod glass;
 mod history;
+mod history_groups;
 mod history_popup;
 mod bubbled_popup;
 mod resolved_popup;

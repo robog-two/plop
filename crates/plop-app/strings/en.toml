@@ -188,6 +188,10 @@ deleted = "Deleted text"
 spacing = "Whitespace change"
 format = "Formatting change"
 checkpoint = "Checkpoint"
+group = "{count} edits"
+range = "{start} to {end}"
+closed = "›"
+open = "⌄"
 failed = "Couldn't update document history. {problem}"
 
 [find]

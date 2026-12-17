@@ -7,10 +7,15 @@ use gpui::{
 use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
 #[cfg(target_os = "macos")]
 use objc2_foundation::NSString;
+use std::collections::{HashMap, HashSet};
+
 use plop_app::strings::{t, tf};
 use plop_store::HistorySummary;
 
-use crate::{theme::Theme, Root, TITLE_BAR_HEIGHT};
+use crate::{
+    history_groups::{consolidate, Entry},
+    theme::Theme, Root, TITLE_BAR_HEIGHT,
+};
 
 pub(crate) const PANEL_WIDTH: f32 = 340.0;
 
@@ -21,9 +26,30 @@ pub(crate) struct HistoryPopup {
     pub focus: FocusHandle,
     pub current: i64,
     rows: Vec<Row>,
+    entries: Vec<Entry>,
+    groups: Vec<Group>,
+    expanded: HashSet<i64>,
+    items: Vec<Item>,
     lane_spacing: f32,
     graph_width: f32,
     list_scroll: ListState,
+}
+
+/// What one list line shows: a single edit (nested inside an open group or
+/// not) or a consolidated group.
+#[derive(Clone, Copy)]
+enum Item {
+    Edit(usize, bool),
+    Group(usize),
+}
+
+struct Group {
+    /// Newest member, which names the group while it is open or closed.
+    key: i64,
+    rows: Vec<usize>,
+    count: SharedString,
+    range: SharedString,
+    graph: GraphRow,
 }
 
 struct Row {
@@ -52,6 +78,7 @@ impl HistoryPopup {
         let dates = date_formatter(true);
         let times = date_formatter(false);
         let mut previous_day = String::new();
+        let stamps: Vec<(i64, i64)> = rows.iter().map(|r| (r.created_at, r.id)).collect();
         let rows: Vec<_> = rows
             .into_iter()
             .rev()
@@ -72,27 +99,197 @@ impl HistoryPopup {
                 }
             })
             .collect();
-        let selected = rows.iter().position(|row| row.id == current).unwrap_or(0);
-        let list_scroll = ListState::new(rows.len(), ListAlignment::Top, px(ROW_HEIGHT));
-        list_scroll.scroll_to(ListOffset {
-            item_ix: selected,
-            offset_in_item: px(0.),
-        });
+        let index: HashMap<i64, usize> = rows.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let entries = consolidate(&stamps, now);
+        let groups: Vec<Group> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Group { ids, newest, oldest } => {
+                    let members: Vec<usize> = ids.iter().filter_map(|id| index.get(id).copied()).collect();
+                    let first = members.iter().copied().min()?;
+                    let last = members.iter().copied().max()?;
+                    let start = display_date(&times, *oldest);
+                    let (from_day, to_day) =
+                        (display_date(&dates, *oldest), display_date(&dates, *newest));
+                    let range = if from_day == to_day {
+                        tf("history.range", &[("start", &start), ("end", &display_date(&times, *newest))])
+                    } else {
+                        tf(
+                            "history.range",
+                            &[
+                                ("start", &format!("{from_day} {start}")),
+                                ("end", &format!("{to_day} {}", display_date(&times, *newest))),
+                            ],
+                        )
+                    };
+                    Some(Group {
+                        key: ids[0],
+                        rows: members.clone(),
+                        count: tf("history.group", &[("count", &members.len().to_string())]).into(),
+                        range: range.into(),
+                        graph: GraphRow {
+                            above: rows[first].graph.above.clone(),
+                            below: rows[last].graph.below.clone(),
+                            node: 0,
+                            joins: None,
+                        },
+                    })
+                }
+                Entry::Edit(_) => None,
+            })
+            .collect();
         let lane_spacing = 20.0_f32.min(96.0 / lane_count as f32);
-        Self {
+        let mut popup = Self {
             current,
             rows,
+            entries,
+            groups,
+            expanded: HashSet::new(),
+            items: Vec::new(),
             focus,
             lane_spacing,
             graph_width: 31. + lane_spacing * (lane_count - 1) as f32,
-            list_scroll,
+            list_scroll: ListState::new(0, ListAlignment::Top, px(ROW_HEIGHT)),
+        };
+        popup.items = popup.build_items();
+        let selected = popup.item_for(current).unwrap_or(0);
+        popup.list_scroll = ListState::new(popup.items.len(), ListAlignment::Top, px(ROW_HEIGHT));
+        popup.list_scroll.scroll_to(ListOffset {
+            item_ix: selected,
+            offset_in_item: px(0.),
+        });
+        popup
+    }
+
+    /// The visible lines for the current expansion state, newest first.
+    fn build_items(&self) -> Vec<Item> {
+        let by_id: HashMap<i64, usize> =
+            self.rows.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
+        let mut items = Vec::new();
+        let mut group = 0;
+        for entry in &self.entries {
+            match entry {
+                Entry::Edit(id) => items.extend(by_id.get(id).map(|&row| Item::Edit(row, false))),
+                Entry::Group { .. } => {
+                    let info = &self.groups[group];
+                    items.push(Item::Group(group));
+                    if self.expanded.contains(&info.key) {
+                        items.extend(info.rows.iter().map(|&row| Item::Edit(row, true)));
+                    }
+                    group += 1;
+                }
+            }
         }
+        items
+    }
+
+    /// The line showing this edit, or else the group that holds it.
+    fn item_for(&self, id: i64) -> Option<usize> {
+        let row = self.rows.iter().position(|row| row.id == id)?;
+        self.items.iter().position(|item| match *item {
+            Item::Edit(r, _) => r == row,
+            Item::Group(g) => {
+                !self.expanded.contains(&self.groups[g].key) && self.groups[g].rows.contains(&row)
+            }
+        })
     }
 
     pub fn scroll_to_current(&self) {
-        if let Some(index) = self.rows.iter().position(|row| row.id == self.current) {
+        if let Some(index) = self.item_for(self.current) {
             self.list_scroll.scroll_to_reveal_item(index);
         }
+    }
+
+    /// Opens or closes a group in place, keeping the scroll position.
+    fn toggle(&mut self, group: usize) {
+        let Some(at) = self.items.iter().position(|i| matches!(i, Item::Group(g) if *g == group))
+        else {
+            return;
+        };
+        let key = self.groups[group].key;
+        let old = if self.expanded.contains(&key) { 1 + self.groups[group].rows.len() } else { 1 };
+        if !self.expanded.remove(&key) {
+            self.expanded.insert(key);
+        }
+        self.items = self.build_items();
+        let new = if self.expanded.contains(&key) { 1 + self.groups[group].rows.len() } else { 1 };
+        self.list_scroll.splice(at..at + old, new);
+    }
+
+    fn group_row(
+        &self,
+        index: usize,
+        group: usize,
+        theme: Theme,
+        cx: &mut gpui::Context<Root>,
+    ) -> gpui::AnyElement {
+        let info = &self.groups[group];
+        let open = self.expanded.contains(&info.key);
+        let label = format!("{}, {}", info.count, info.range);
+        div()
+            .relative()
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .child(
+                div()
+                    .id(("history-row", index))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .h(px(ROW_HEIGHT))
+                    .w_full()
+                    .pl(px(self.graph_width + 8.))
+                    .pr(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.button.opacity(0.44)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(panel) = &mut this.history {
+                            panel.toggle(group);
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.))
+                            .text_color(theme.muted)
+                            .whitespace_nowrap()
+                            .child(info.count.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(theme.muted)
+                            .whitespace_nowrap()
+                            .child(info.range.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(10.))
+                            .text_size(px(13.))
+                            .text_color(theme.muted)
+                            .child(t(if open { "history.open" } else { "history.closed" })),
+                    ),
+            )
+            .child(info.graph.render(
+                self.lane_spacing,
+                self.graph_width,
+                0.,
+                theme,
+                false,
+                false,
+                false,
+            ))
+            .into_any_element()
     }
 
     fn row(
@@ -102,7 +299,11 @@ impl HistoryPopup {
         theme: Theme,
         cx: &mut gpui::Context<Root>,
     ) -> gpui::AnyElement {
-        let row = &mut self.rows[index];
+        let (row_index, nested) = match self.items[index] {
+            Item::Edit(row, nested) => (row, nested),
+            Item::Group(group) => return self.group_row(index, group, theme, cx),
+        };
+        let row = &mut self.rows[row_index];
         let id = row.id;
         if let Some(writer) = writer.filter(|_| row.loading.is_none()) {
             let read = writer.read_history(move |store| store.history_texts(id));
@@ -117,7 +318,7 @@ impl HistoryPopup {
                     .await;
                 this.update(cx, |this, cx| {
                     if let Some(panel) = &mut this.history {
-                        panel.rows[index].title = title.into();
+                        panel.rows[row_index].title = title.into();
                         cx.notify();
                     }
                 })
@@ -138,7 +339,7 @@ impl HistoryPopup {
         label.push(row.time.to_string());
         label.push(row.title.to_string());
         let top = if row.day.is_some() { DAY_HEIGHT } else { 0. };
-        let inset = self.graph_width + 8.;
+        let inset = self.graph_width + 8. + if nested { 12. } else { 0. };
         div()
             .relative()
             .w_full()
@@ -210,6 +411,7 @@ impl HistoryPopup {
                 theme,
                 current,
                 row.checkpoint,
+                true,
             ))
             .into_any_element()
     }
@@ -291,6 +493,7 @@ impl GraphRow {
         theme: Theme,
         current: bool,
         checkpoint: bool,
+        marker: bool,
     ) -> impl IntoElement {
         let above = self.above.clone();
         let below = self.below.clone();
@@ -323,7 +526,7 @@ impl GraphRow {
                 if let Ok(path) = rail.build() {
                     window.paint_path(path, theme.muted.opacity(0.65));
                 }
-                let marker = |radius: f32, color: gpui::Hsla, window: &mut Window| {
+                let draw = |radius: f32, color: gpui::Hsla, window: &mut Window| {
                     let r = px(radius);
                     if checkpoint {
                         let mut shape = PathBuilder::fill();
@@ -341,19 +544,22 @@ impl GraphRow {
                         window.paint_quad(gpui::fill(bounds, color).corner_radii(r));
                     }
                 };
+                if !marker {
+                    return;
+                }
                 let radius = spacing.min(if checkpoint { 14. } else { 10. }) / 2.;
                 if current {
-                    marker(radius + 3., theme.caret, window);
-                    marker(radius + 2., theme.card, window);
-                    marker(radius, theme.caret, window);
+                    draw(radius + 3., theme.caret, window);
+                    draw(radius + 2., theme.card, window);
+                    draw(radius, theme.caret, window);
                 } else {
-                    marker(
+                    draw(
                         radius,
                         if checkpoint { theme.caret } else { theme.muted },
                         window,
                     );
                     if radius > 1.5 {
-                        marker(
+                        draw(
                             radius - if checkpoint { 1.8 } else { 1. },
                             theme.card,
                             window,
