@@ -1,3 +1,5 @@
-## What's new in 0.4.8
+## What's new in 0.4.9
 
-- Plop can now check your spelling and grammar. Turn it on or off under View, then Spelling & Grammar Errors. It is off each time you open a document. Misspelled words get a purple wavy underline, and grammar problems get a blue one.
+When you delete or paste over all of the text a comment is attached to, the comment is now marked resolved for you.
+
+Extracting a passage to a bubble now works in a crowded margin. The new purple bubble always appears and its animation plays.
