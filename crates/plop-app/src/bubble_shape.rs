@@ -314,64 +314,15 @@ pub fn scroll_for_caret(current: f32, caret_top: f32, caret_bottom: f32, body_h:
     }
 }
 
-/// Splits what is typed into lines no wider than `max_w`, as byte ranges that
-/// follow each other with nothing left out, so the caret can be found in them.
-/// A line breaks after the spaces that end a word, and a word that is wider
-/// than a line is cut between characters. `width` measures a piece of text,
-/// and spaces at the end of a line are not counted.
-pub fn wrap_draft(text: &str, max_w: f32, width: &dyn Fn(&str) -> f32) -> Vec<std::ops::Range<usize>> {
-    let bytes = text.as_bytes();
-    let mut words = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let start = i;
-        while i < bytes.len() && bytes[i] != b' ' {
-            i += 1;
-        }
-        while i < bytes.len() && bytes[i] == b' ' {
-            i += 1;
-        }
-        words.push((start, i));
-    }
-    let mut lines = Vec::new();
-    let (mut start, mut end) = (0, 0);
-    for (word_start, word_end) in words {
-        let shown_end = word_start + text[word_start..word_end].trim_end_matches(' ').len();
-        if width(&text[start..shown_end]) <= max_w {
-            end = word_end;
-            continue;
-        }
-        if end > start {
-            lines.push(start..end);
-            start = word_start;
-            if width(&text[start..shown_end]) <= max_w {
-                end = word_end;
-                continue;
-            }
-        }
-        // The word is wider than a line on its own.
-        let mut piece = start;
-        for (offset, c) in text[word_start..shown_end].char_indices() {
-            let at = word_start + offset;
-            if at > piece && width(&text[piece..at + c.len_utf8()]) > max_w {
-                lines.push(piece..at);
-                piece = at;
-            }
-        }
-        start = piece;
-        end = word_end;
-    }
-    lines.push(start..text.len());
-    lines
-}
+/// Splits what is typed into lines no wider than `max_w`. See
+/// `textinput::wrap_lines`.
+pub use crate::textinput::wrap_lines as wrap_draft;
 
 /// The line the caret is on and its distance from the left of that line. A
 /// caret where a line wraps belongs to the line that follows.
 pub fn caret_position(text: &str, lines: &[std::ops::Range<usize>], caret: usize, width: &dyn Fn(&str) -> f32) -> (usize, f32) {
-    let caret = caret.min(text.len());
-    let line = lines.iter().position(|r| caret < r.end).unwrap_or(lines.len().saturating_sub(1));
-    let from = lines.get(line).map_or(0, |r| r.start).min(caret);
-    (line, width(&text[from..caret]))
+    let (x, y) = crate::textinput::point_of_offset(text, lines, caret, 1.0, width);
+    (y as usize, x)
 }
 
 #[cfg(test)]

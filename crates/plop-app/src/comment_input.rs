@@ -5,7 +5,19 @@
 
 use std::ops::Range;
 
-use unicode_segmentation::UnicodeSegmentation;
+pub use crate::textinput::{word_after, word_before, word_range, Motion, Unit};
+use crate::textinput::{self, Measure, Selection};
+
+/// What undo goes back to: the text and where the caret and anchor were.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Snapshot {
+    text: String,
+    cursor: usize,
+    anchor: usize,
+}
+
+/// Undo goes back at most this many edits.
+const UNDO_LIMIT: usize = 100;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Input {
@@ -14,44 +26,10 @@ pub struct Input {
     /// The other end of the selection. Equal to the cursor when nothing is selected.
     anchor: usize,
     marked: Option<Range<usize>>,
-}
-
-/// One line only: line breaks and tabs become spaces and other control
-/// characters are dropped.
-fn clean(text: &str) -> String {
-    text.chars()
-        .filter_map(|c| match c {
-            '\n' | '\r' | '\t' => Some(' '),
-            c if c.is_control() => None,
-            c => Some(c),
-        })
-        .collect()
-}
-
-/// The start of the word before `at`: skips spaces and punctuation going
-/// left, then the word itself. 0 when there is none.
-pub fn word_before(text: &str, at: usize) -> usize {
-    text.split_word_bound_indices()
-        .filter(|(i, seg)| *i < at && seg.chars().any(char::is_alphanumeric))
-        .last()
-        .map_or(0, |(i, _)| i)
-}
-
-/// The end of the word after `at`, or the end of the text when there is none.
-pub fn word_after(text: &str, at: usize) -> usize {
-    text.split_word_bound_indices()
-        .find(|(i, seg)| i + seg.len() > at && seg.chars().any(char::is_alphanumeric))
-        .map_or(text.len(), |(i, seg)| i + seg.len())
-}
-
-/// The word containing byte offset `at` (or ending there), otherwise the run
-/// of spaces or punctuation around it, otherwise a caret.
-pub fn word_range(text: &str, at: usize) -> Range<usize> {
-    let at = at.min(text.len());
-    text.split_word_bound_indices()
-        .find(|(i, seg)| *i <= at && at < i + seg.len())
-        .or_else(|| text.split_word_bound_indices().last())
-        .map_or(at..at, |(i, seg)| i..i + seg.len())
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    /// The last change was typing at the caret, so typing on goes in the same undo step.
+    typing: bool,
 }
 
 impl Input {
@@ -137,12 +115,62 @@ impl Input {
     /// Replaces a byte range, or the marked text, or what is at the caret.
     /// The caret ends after the new text and nothing stays marked.
     pub fn replace(&mut self, range: Option<Range<usize>>, new_text: &str) {
+        let at_caret = range.is_none() && self.marked.is_none() && !self.has_selection();
         let range = self.fit(range.or_else(|| self.marked.clone()).unwrap_or_else(|| self.selection()));
-        let new_text = clean(new_text);
-        self.text.replace_range(range.clone(), &new_text);
-        self.cursor = range.start + new_text.len();
-        self.anchor = self.cursor;
+        let new_text = textinput::single_line(new_text);
+        self.change(range, &new_text, at_caret && !new_text.is_empty());
+    }
+
+    /// Makes one edit, with the caret after the new text. `typing` edits that
+    /// follow each other are one step for undo.
+    fn change(&mut self, range: Range<usize>, new_text: &str, typing: bool) {
+        self.record(typing);
+        let caret = textinput::replace(&mut self.text, range, new_text);
+        self.cursor = caret.head;
+        self.anchor = caret.head;
         self.marked = None;
+    }
+
+    /// Remembers the text for undo before it changes.
+    fn record(&mut self, typing: bool) {
+        if !(typing && self.typing) {
+            self.undo.push(Snapshot { text: self.text.clone(), cursor: self.cursor, anchor: self.anchor });
+            if self.undo.len() > UNDO_LIMIT {
+                self.undo.remove(0);
+            }
+        }
+        self.redo.clear();
+        self.typing = typing;
+    }
+
+    fn restore(&mut self, snap: Snapshot) {
+        self.text = snap.text;
+        self.cursor = snap.cursor;
+        self.anchor = snap.anchor;
+        self.marked = None;
+        self.typing = false;
+    }
+
+    fn now(&self) -> Snapshot {
+        Snapshot { text: self.text.clone(), cursor: self.cursor, anchor: self.anchor }
+    }
+
+    /// Goes back one edit. False when there is nothing to undo.
+    pub fn undo(&mut self) -> bool {
+        let Some(snap) = self.undo.pop() else { return false };
+        let now = self.now();
+        self.redo.push(now);
+        self.restore(snap);
+        true
+    }
+
+    /// Goes forward again after an undo. False when there is nothing to redo.
+    pub fn redo(&mut self) -> bool {
+        let Some(snap) = self.redo.pop() else { return false };
+        let now = self.now();
+        self.undo.push(now);
+        self.restore(snap);
+        true
     }
 
     pub fn replace_utf16(&mut self, range: Option<Range<usize>>, new_text: &str) {
@@ -178,49 +206,89 @@ impl Input {
     }
 
     fn previous(&self) -> usize {
-        self.text[..self.cursor].char_indices().next_back().map_or(0, |(i, _)| i)
+        textinput::prev_boundary(&self.text, self.cursor)
     }
 
     fn next(&self) -> usize {
-        self.text[self.cursor..].chars().next().map_or(self.cursor, |c| self.cursor + c.len_utf8())
+        textinput::next_boundary(&self.text, self.cursor)
     }
 
-    /// Removes the selection and puts the caret there. False when nothing was selected.
-    fn remove_selection(&mut self) -> bool {
-        if !self.has_selection() {
-            return false;
-        }
-        let range = self.selection();
-        self.text.replace_range(range.clone(), "");
-        self.cursor = range.start;
-        self.anchor = range.start;
-        self.marked = None;
-        true
+    /// The selection as the shared logic sees it.
+    pub fn selection_state(&self) -> Selection {
+        Selection { anchor: self.anchor, head: self.cursor }
+    }
+
+    /// Sets the selection, fitted to the text.
+    pub fn set_selection(&mut self, sel: Selection) {
+        let sel = sel.fit(&self.text);
+        self.anchor = sel.anchor;
+        self.cursor = sel.head;
+        self.typing = false;
     }
 
     pub fn backspace(&mut self) {
-        if self.remove_selection() {
-            return;
-        }
-        let from = self.previous();
-        self.text.replace_range(from..self.cursor, "");
-        self.cursor = from;
-        self.anchor = from;
-        self.marked = None;
+        self.backspace_by(Unit::Char, &[]);
     }
 
     pub fn delete(&mut self) {
-        if self.remove_selection() {
+        self.delete_by(Unit::Char, &[]);
+    }
+
+    /// Backspace, or Option+Backspace for a word and Cmd+Backspace for a line.
+    /// `lines` are the wrapped lines, empty for a field of one line.
+    pub fn backspace_by(&mut self, unit: Unit, lines: &[Range<usize>]) {
+        let range = textinput::delete_back_range(&self.text, lines, self.selection_state(), unit);
+        if !range.is_empty() {
+            self.change(range, "", false);
+        }
+    }
+
+    pub fn delete_by(&mut self, unit: Unit, lines: &[Range<usize>]) {
+        let range = textinput::delete_forward_range(&self.text, lines, self.selection_state(), unit);
+        if !range.is_empty() {
+            self.change(range, "", false);
+        }
+    }
+
+    /// Moves or, with `extend`, extends the selection.
+    pub fn apply(&mut self, motion: Motion, extend: bool, lines: &[Range<usize>], measure: Measure) {
+        let to = textinput::move_selection(&self.text, lines, self.selection_state(), motion, extend, measure);
+        self.set_selection(to);
+    }
+
+    /// A mouse press at byte offset `at`. Returns the range the press selected,
+    /// which a drag grows from.
+    pub fn press(&mut self, at: usize, clicks: usize, extend: bool) -> Range<usize> {
+        let sel = textinput::click(&self.text, self.selection_state(), at, clicks, extend);
+        self.set_selection(sel);
+        self.selection()
+    }
+
+    /// The pointer moved to `at` with the button held.
+    pub fn drag(&mut self, origin: Range<usize>, at: usize, clicks: usize) {
+        let sel = textinput::drag(&self.text, origin, at, clicks);
+        self.set_selection(sel);
+    }
+
+    /// The selected text for Copy, or None when nothing is selected.
+    pub fn copied(&self) -> Option<String> {
+        textinput::copied(&self.text, self.selection_state())
+    }
+
+    /// Pastes plain text over the selection.
+    pub fn paste(&mut self, clip: &str) {
+        let clip = textinput::single_line(clip);
+        if clip.is_empty() {
             return;
         }
-        let to = self.next();
-        self.text.replace_range(self.cursor..to, "");
-        self.marked = None;
+        let range = self.selection();
+        self.change(range, &clip, false);
     }
 
     /// Moves the caret to `at`. With `extend` the other end stays, so the
     /// text between them is selected; otherwise the selection goes.
     pub fn move_to(&mut self, at: usize, extend: bool) {
+        self.typing = false;
         self.cursor = self.floor(at);
         if !extend {
             self.anchor = self.cursor;
@@ -230,6 +298,7 @@ impl Input {
     /// Selects `range`, with the caret at its end.
     pub fn select(&mut self, range: Range<usize>) {
         let range = self.fit(range);
+        self.typing = false;
         self.anchor = range.start;
         self.cursor = range.end;
     }
@@ -292,8 +361,9 @@ impl Input {
 
     /// Cuts the selection out and returns it, or None when nothing is selected.
     pub fn cut(&mut self) -> Option<String> {
-        let text = self.has_selection().then(|| self.selected_text().to_string())?;
-        self.remove_selection();
+        let text = self.copied()?;
+        let range = self.selection();
+        self.change(range, "", false);
         Some(text)
     }
 }
@@ -512,5 +582,71 @@ mod tests {
         i.select(0..3);
         i.replace_and_mark_utf16(None, "ni", Some(2..2));
         assert_eq!((i.text(), i.marked(), i.has_selection()), ("ni", Some(0..2), false));
+    }
+
+    #[test]
+    fn undo_goes_back_by_typing_runs_and_redo_returns() {
+        let mut i = Input::new();
+        i.replace(None, "a");
+        i.replace(None, "b");
+        i.replace(None, "c");
+        i.backspace();
+        assert_eq!(i.text(), "ab");
+        assert!(i.undo());
+        assert_eq!(i.text(), "abc");
+        assert!(i.undo());
+        assert_eq!((i.text(), i.cursor()), ("", 0));
+        assert!(!i.undo());
+        assert!(i.redo());
+        assert_eq!(i.text(), "abc");
+        assert!(i.redo());
+        assert_eq!(i.text(), "ab");
+        assert!(!i.redo());
+        // A new edit drops what could be redone.
+        i.undo();
+        i.replace(None, "z");
+        assert!(!i.redo());
+    }
+
+    #[test]
+    fn moving_the_caret_starts_a_new_undo_step() {
+        let mut i = typed("ab");
+        i.home();
+        i.replace(None, "x");
+        i.replace(None, "y");
+        assert_eq!(i.text(), "xyab");
+        i.undo();
+        assert_eq!(i.text(), "ab");
+    }
+
+    #[test]
+    fn deleting_by_word_and_line_and_pasting() {
+        let mut i = typed("one two three");
+        i.backspace_by(Unit::Word, &[]);
+        assert_eq!(i.text(), "one two ");
+        i.backspace_by(Unit::Line, &[]);
+        assert_eq!((i.text(), i.cursor()), ("", 0));
+        let mut i = typed("one two");
+        i.home();
+        i.delete_by(Unit::Word, &[]);
+        assert_eq!(i.text(), " two");
+        i.paste("a\nb");
+        assert_eq!((i.text(), i.cursor()), ("a b two", 3));
+        i.select_all();
+        i.paste("");
+        assert_eq!(i.text(), "a b two");
+        assert_eq!(i.copied(), Some("a b two".to_string()));
+    }
+
+    #[test]
+    fn combining_marks_and_emoji_are_single_steps() {
+        let mut i = typed("e\u{301}\u{1f468}\u{200d}\u{1f469}");
+        i.left();
+        assert_eq!(i.cursor(), 3);
+        i.right();
+        i.backspace();
+        assert_eq!(i.text(), "e\u{301}");
+        i.backspace();
+        assert_eq!(i.text(), "");
     }
 }
