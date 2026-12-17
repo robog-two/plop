@@ -589,6 +589,42 @@ fn close_all(open: &[String]) -> String {
     open.iter().rev().map(|t| format!("</{}>", tag_name(t))).collect()
 }
 
+/// How far the pointer must travel from a press inside the selection before
+/// it counts as a drag of the text, in pixels.
+pub const DRAG_THRESHOLD: f32 = 4.0;
+
+/// Whether the pointer has gone far enough from where it was pressed to start
+/// moving the selected text instead of placing a caret.
+pub fn past_drag_threshold(down: (f32, f32), now: (f32, f32)) -> bool {
+    let (dx, dy) = (now.0 - down.0, now.1 - down.1);
+    dx * dx + dy * dy > DRAG_THRESHOLD * DRAG_THRESHOLD
+}
+
+/// Where dropped text goes once `src` is cut out: the drop offset moves back
+/// by the removed length when it is after the source. None when the drop is
+/// inside the source or at its edges, which moves nothing.
+pub fn drop_offset(src: &Range<usize>, at: usize) -> Option<usize> {
+    if at >= src.start && at <= src.end {
+        None
+    } else if at > src.end {
+        Some(at - (src.end - src.start))
+    } else {
+        Some(at)
+    }
+}
+
+/// Moves the visible range `src` to the visible offset `at`, as cut and paste
+/// do, with its styles. Gives the new raw text and the range the moved text
+/// now covers. None when the drop changes nothing. Not for use while codes
+/// are shown.
+pub fn move_range(doc: &Doc, src: &Range<usize>, at: usize) -> Option<(String, Range<usize>)> {
+    let to = drop_offset(src, at)?;
+    let fragment = copy_fragment(doc, src);
+    let without = parse(&doc.replace(src.clone(), ""));
+    let pasted = insert_fragment(&without, &(to..to), &fragment);
+    Some((pasted.raw, to..pasted.caret))
+}
+
 /// Replaces a visible range with a fragment made by `copy_fragment`. The text
 /// looks as it did when copied, whatever is around it. A heading of the
 /// fragment applies only to a line the pasted text fills: the first line when
@@ -680,6 +716,57 @@ mod tests {
 
     fn doc(raw: &str) -> Doc {
         parse(raw)
+    }
+
+    #[test]
+    fn drag_threshold_needs_real_travel() {
+        assert!(!past_drag_threshold((10., 10.), (12., 11.)));
+        assert!(!past_drag_threshold((10., 10.), (14., 10.)));
+        assert!(past_drag_threshold((10., 10.), (14.5, 10.)));
+        assert!(past_drag_threshold((10., 10.), (10., 3.)));
+    }
+
+    #[test]
+    fn drop_offset_adjusts_for_the_removed_range() {
+        assert_eq!(drop_offset(&(2..5), 0), Some(0));
+        assert_eq!(drop_offset(&(2..5), 1), Some(1));
+        assert_eq!(drop_offset(&(2..5), 6), Some(3));
+        assert_eq!(drop_offset(&(2..5), 9), Some(6));
+        for inside in 2..=5 {
+            assert_eq!(drop_offset(&(2..5), inside), None);
+        }
+    }
+
+    #[test]
+    fn move_range_moves_forward_and_back() {
+        let d = doc("abc def ghi");
+        let (raw, sel) = move_range(&d, &(0..4), 11).unwrap();
+        assert_eq!(parse(&raw).vis, "def ghiabc ");
+        assert_eq!(sel, 7..11);
+        let (raw, sel) = move_range(&d, &(8..11), 0).unwrap();
+        assert_eq!(parse(&raw).vis, "ghiabc def ");
+        assert_eq!(sel, 0..3);
+        assert!(move_range(&d, &(0..4), 2).is_none());
+    }
+
+    #[test]
+    fn move_range_handles_multibyte_text() {
+        let d = doc("héllo wörld ñ");
+        let src = 0.."héllo ".len();
+        let (raw, sel) = move_range(&d, &src, "héllo wörld".len()).unwrap();
+        assert_eq!(parse(&raw).vis, "wörldhéllo  ñ");
+        assert_eq!(&parse(&raw).vis[sel], "héllo ");
+    }
+
+    #[test]
+    fn move_range_keeps_styles() {
+        let d = doc("a <Bold>bc</Bold> d");
+        let (raw, sel) = move_range(&d, &(2..4), 0).unwrap();
+        let moved = parse(&raw);
+        assert_eq!(moved.vis, "bca  d");
+        assert_eq!(sel, 0..2);
+        assert!(moved.atoms[0].style.bold && moved.atoms[1].style.bold);
+        assert!(!moved.atoms[2].style.bold);
     }
 
     /// Checks the output is tidy and the visible text is the same, and

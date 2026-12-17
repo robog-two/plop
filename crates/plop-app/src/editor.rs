@@ -120,6 +120,14 @@ fn drawn_rows(rows: &[Anchor], scroll: f32, height: f32, above: f32) -> Range<us
     rows_between(rows, scroll - above, scroll + height)
 }
 
+/// A press inside the selection. The caret is placed on release, or the
+/// text is moved when the pointer went far enough.
+struct Press {
+    origin: Point<Pixels>,
+    at: usize,
+    drop: Option<usize>,
+}
+
 /// Whether a pointer move is part of a selection drag.
 fn still_dragging(pressed: Option<MouseButton>) -> bool {
     pressed == Some(MouseButton::Left)
@@ -197,6 +205,8 @@ pub struct Editor {
     layout: Option<Layout>,
     scroll_y: Pixels,
     selecting: bool,
+    /// A press inside the selection, waiting to become a click or a drag of the text.
+    press: Option<Press>,
     keep_cursor_visible: bool,
     last_anchors: Anchors,
     /// Bold, italic and heading choices made with only a caret, used by the next typed text.
@@ -246,6 +256,7 @@ impl Editor {
             layout: None,
             scroll_y: px(0.),
             selecting: false,
+            press: None,
             keep_cursor_visible: false,
             last_anchors: Anchors::default(),
             pending: Pending::default(),
@@ -935,8 +946,14 @@ impl Editor {
             return self.on_context_click(event, window, cx);
         }
         window.focus(&self.focus, cx);
-        self.selecting = true;
         let (at, below) = self.index_at_window(event.position);
+        let inside = at > self.sel.start && at < self.sel.end;
+        if inside && event.click_count == 1 && !event.modifiers.shift && self.can_style() {
+            self.selecting = false;
+            self.press = Some(Press { origin: event.position, at, drop: None });
+            return;
+        }
+        self.selecting = true;
         if let Some(word) = click_selection(&self.doc.vis, at, event.click_count).filter(|w| !w.is_empty()) {
             self.move_to(word.start, false, window, cx);
             self.select_to(word.end, false, window, cx);
@@ -982,11 +999,41 @@ impl Editor {
         ContextState { state, has_selection: !self.sel.is_empty(), clipboard_has_text }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.selecting = false;
+        let Some(press) = self.press.take() else { return };
+        match press.drop {
+            None => self.move_to(press.at, false, window, cx),
+            Some(at) => {
+                let src = self.sel.clone();
+                if let Some((raw, moved)) = styling::move_range(&self.doc, &src, at) {
+                    self.typing_span = None;
+                    self.finish_edit(raw, moved.end, None, PendingEvent::Pasted, window, cx);
+                    self.sel = moved;
+                    window.notify_text_selection_changed(&self.focus);
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(press) = &mut self.press {
+            if !still_dragging(event.pressed_button) {
+                self.press = None;
+                cx.notify();
+                return;
+            }
+            let (o, p) = (press.origin, event.position);
+            if press.drop.is_some() || styling::past_drag_threshold((f32::from(o.x), f32::from(o.y)), (f32::from(p.x), f32::from(p.y))) {
+                let (at, _) = self.index_at_window(event.position);
+                if let Some(press) = &mut self.press {
+                    press.drop = Some(at);
+                }
+                cx.notify();
+            }
+            return;
+        }
         if self.selecting {
             // A release that never arrived must not leave the selection following the pointer.
             if !still_dragging(event.pressed_button) {
@@ -1374,6 +1421,7 @@ impl Element for EditorElement {
             (e.sel.clone(), e.cursor(), e.caret_below)
         };
         let focused = self.editor.read(cx).focus.is_focused(window);
+        let drop_at = self.editor.read(cx).press.as_ref().and_then(|p| p.drop);
         let above = bounds.top() - window.content_mask().bounds.top();
         let scroll_y;
         {
@@ -1483,6 +1531,16 @@ impl Element for EditorElement {
             }
             let lo = sel.start.max(p.vis.start);
             let hi = sel.end.min(p.vis.end);
+            if let Some(d) = drop_at.filter(|d| *d >= p.vis.start && *d <= p.vis.end) {
+                let at = match &p.line {
+                    Some(l) => place(l, d - p.vis.start, p.line_height, false).unwrap_or_default(),
+                    None => point(px(0.), px(0.)),
+                };
+                cursor = Some(fill(
+                    Bounds::new(point(bounds.left() + p.indent + at.x, y0 + at.y), size(px(1.5), p.line_height)),
+                    theme.caret,
+                ));
+            }
             if sel.is_empty() {
                 if cursor_at >= p.vis.start && cursor_at <= p.vis.end {
                     let at = match &p.line {
