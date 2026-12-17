@@ -420,6 +420,11 @@ pub fn raise_above(window: NsWindow, parent: NsWindow) {
         if current.is_null() {
             return;
         }
+        // Re-adding a child orders the whole window group; while another app
+        // is active that sent the group behind every other app's windows.
+        if !is_active_app() {
+            return;
+        }
         let _: () = msg_send![parent, removeChildWindow: window];
         let _: () = msg_send![parent, addChildWindow: window, ordered: NS_WINDOW_ABOVE];
     }
