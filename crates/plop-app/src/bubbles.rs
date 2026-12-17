@@ -108,6 +108,18 @@ pub struct DraftView {
     pub caret: usize,
 }
 
+/// The cards that get a bubble: those in view, nearest the top first, at most
+/// `slots`. Cards named in `must` that are in view take a slot first, so a new
+/// bubble is never left out because older ones sit at or above its place.
+pub fn pick_cards(cards: &[CommentCard], visible: &std::ops::Range<usize>, slots: usize, must: &[CardKey]) -> Vec<CommentCard> {
+    let mut on_screen: Vec<&CommentCard> = cards.iter().filter(|c| visible.contains(&c.row)).collect();
+    on_screen.sort_by_key(|c| c.row);
+    let (first, rest): (Vec<&CommentCard>, Vec<&CommentCard>) = on_screen.into_iter().partition(|c| must.contains(&c.key()));
+    let mut picked: Vec<CommentCard> = first.into_iter().chain(rest).take(slots).cloned().collect();
+    picked.sort_by_key(|c| c.row);
+    picked
+}
+
 /// A comment card with its text wrapped and its size worked out.
 pub struct CommentFace {
     pub card: CommentCard,
@@ -756,18 +768,10 @@ impl BubbleHub {
         }
         let visible = self.anchors.visible.clone();
         // The ones nearest the top of the document come first, whatever their kind.
-        let mut on_screen: Vec<&CommentCard> = self.comment_cards.iter().filter(|c| visible.contains(&c.row)).collect();
-        on_screen.sort_by_key(|c| c.row);
-        let mut wanted: Vec<CommentCard> = on_screen.into_iter().take(COMMENT_SLOTS).cloned().collect();
-        // A comment being written always has a bubble, or its text could not be seen.
-        if let Some(writing) = self.comment_cards.iter().find(|c| c.draft.is_some() && visible.contains(&c.row)) {
-            if !wanted.iter().any(|c| c.key() == writing.key()) {
-                if wanted.len() >= COMMENT_SLOTS {
-                    wanted.pop();
-                }
-                wanted.push(writing.clone());
-            }
-        }
+        // A comment being written, and a bubble about to fly in, always have a bubble.
+        let mut must: Vec<CardKey> = self.flights.iter().map(|f| f.key).collect();
+        must.extend(self.comment_cards.iter().filter(|c| c.draft.is_some()).map(|c| c.key()));
+        let mut wanted = pick_cards(&self.comment_cards, &visible, COMMENT_SLOTS, &must);
         let mut keep: Vec<Option<CommentCard>> = vec![None; self.bubbles.len()];
         for i in BUBBLE_COUNT..self.bubbles.len() {
             let held = self.bubbles[i].comment.as_ref().map(|f| f.card.key());
@@ -1864,6 +1868,26 @@ fn to_raise(raised: Option<usize>, front: Option<usize>) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    fn idea(id: u64, row: usize) -> CommentCard {
+        CommentCard { kind: CardKind::Idea, id, row, body: String::new(), replies: Vec::new(), draft: None }
+    }
+
+    #[test]
+    fn a_new_bubble_at_a_crowded_place_still_gets_a_slot() {
+        let mut cards: Vec<CommentCard> = (1..=COMMENT_SLOTS as u64).map(|i| idea(i, 2)).collect();
+        cards.push(idea(99, 2));
+        let picked = pick_cards(&cards, &(0..10), COMMENT_SLOTS, &[(CardKind::Idea, 99)]);
+        assert_eq!(picked.len(), COMMENT_SLOTS);
+        assert!(picked.iter().any(|c| c.id == 99));
+    }
+
+    #[test]
+    fn without_a_new_bubble_the_nearest_the_top_win() {
+        let cards = vec![idea(1, 5), idea(2, 1), idea(3, 3)];
+        let picked = pick_cards(&cards, &(0..10), 2, &[]);
+        assert_eq!(picked.iter().map(|c| c.id).collect::<Vec<_>>(), vec![2, 3]);
+    }
+
     use super::*;
 
     #[test]
