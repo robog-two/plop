@@ -995,18 +995,39 @@ impl Root {
     /// Keeps the comments on their text after an edit, and shows them again
     /// beside the paragraphs they are now on.
     fn sync_comments(&mut self, cx: &mut Context<Self>) {
+        let moved = self.editor.update(cx, |e, _| e.take_move());
         if self.editor.read(cx).visible_text() != self.comment_text {
             let now = self.editor.read(cx).visible_text().to_string();
-            let (start, removed, inserted) = comments::edit_between(&self.comment_text, &now);
+            // A drag-move relocates the comments with the text, when it is
+            // exactly what changed; anything else is read as one edit.
+            let moved = moved.filter(|(src, to)| {
+                src.end <= self.comment_text.len()
+                    && self.comment_text.is_char_boundary(src.start)
+                    && self.comment_text.is_char_boundary(src.end)
+                    && {
+                        let mut t = self.comment_text.clone();
+                        let piece: String = t.drain(src.clone()).collect();
+                        *to <= t.len() && t.is_char_boundary(*to) && {
+                            t.insert_str(*to, &piece);
+                            t == now
+                        }
+                    }
+            });
             let before = self.comments.clone();
-            self.comments.resolve_deleted(start, removed, unix_seconds());
-            self.comments.apply_edit(start, removed, inserted);
+            let before_bubbled = self.bubbled.clone();
+            if let Some((src, to)) = moved {
+                self.comments.move_range(&src, to);
+                self.bubbled.move_range(&src, to);
+            } else {
+                let (start, removed, inserted) = comments::edit_between(&self.comment_text, &now);
+                self.comments.resolve_deleted(start, removed, unix_seconds());
+                self.comments.apply_edit(start, removed, inserted);
+                self.bubbled.apply_edit(start, removed, inserted);
+            }
             if self.comments != before {
                 self.comments_dirty = true;
             }
-            let before = self.bubbled.clone();
-            self.bubbled.apply_edit(start, removed, inserted);
-            if self.bubbled != before {
+            if self.bubbled != before_bubbled {
                 self.bubbled_dirty = true;
             }
             self.comment_text = now;

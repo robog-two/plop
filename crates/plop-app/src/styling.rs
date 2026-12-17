@@ -759,6 +759,23 @@ mod tests {
     }
 
     #[test]
+    fn move_range_selection_covers_the_moved_text_across_lines() {
+        let d = doc("ab\ncd\nef");
+        // The moved text holds a line break, and cutting it joins lines.
+        let (raw, sel) = move_range(&d, &(1..4), 8).unwrap();
+        let v = parse(&raw).vis;
+        assert_eq!(v, "ad\nefb\nc");
+        assert_eq!(&v[sel], "b\nc");
+        let (raw, sel) = move_range(&d, &(3..6), 0).unwrap();
+        let v = parse(&raw).vis;
+        assert_eq!(&v[sel.clone()], "cd\n");
+        assert_eq!(v, "cd\nab\nef");
+        let (raw, sel) = move_range(&d, &(0..3), 5).unwrap();
+        let v = parse(&raw).vis;
+        assert_eq!(&v[sel], "ab\n");
+    }
+
+    #[test]
     fn move_range_keeps_styles() {
         let d = doc("a <Bold>bc</Bold> d");
         let (raw, sel) = move_range(&d, &(2..4), 0).unwrap();

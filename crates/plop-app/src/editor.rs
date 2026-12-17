@@ -229,6 +229,9 @@ pub struct Editor {
     proof_edit: Option<std::time::Instant>,
     // Adjacent insertions may share an undo step. Other edits are independent.
     pub typing_span: Option<TypingSpan>,
+    /// The last drag-move of text not yet reported: the cut range and where
+    /// the text went in the text with it cut out. Taken by `take_move`.
+    pending_move: Option<(Range<usize>, usize)>,
     /// Set while Extract to Bubble edits, so the edit is told apart from typing.
     extracting: bool,
     pub theme: Theme,
@@ -269,6 +272,7 @@ impl Editor {
             proof_vis: String::new(),
             proof_edit: None,
             typing_span: None,
+            pending_move: None,
             extracting: false,
             theme,
         }
@@ -454,6 +458,12 @@ impl Editor {
     /// An immutable snapshot for background passage searches.
     pub fn document(&self) -> Arc<Doc> {
         self.doc.clone()
+    }
+
+    /// The drag-move done since the last call, if any, as (cut range, offset
+    /// the text went to once cut out), so comments can follow the text.
+    pub fn take_move(&mut self) -> Option<(Range<usize>, usize)> {
+        self.pending_move.take()
     }
 
     pub fn visible_text(&self) -> &str {
@@ -1008,6 +1018,7 @@ impl Editor {
                 let src = self.sel.clone();
                 if let Some((raw, moved)) = styling::move_range(&self.doc, &src, at) {
                     self.typing_span = None;
+                    self.pending_move = styling::drop_offset(&src, at).map(|to| (src.clone(), to));
                     self.finish_edit(raw, moved.end, None, PendingEvent::Pasted, window, cx);
                     self.sel = moved;
                     window.notify_text_selection_changed(&self.focus);

@@ -114,6 +114,13 @@ impl BubbledSet {
             b.anchor = adjust(&b.anchor, start, removed_len, inserted_len);
         }
     }
+
+    /// Keeps every spot on its text after the text in `src` moved to `to`.
+    pub fn move_range(&mut self, src: &std::ops::Range<usize>, to: usize) {
+        for b in &mut self.items {
+            b.anchor = crate::comments::move_anchor(&b.anchor, src, to);
+        }
+    }
 }
 
 /// One line per bubble:

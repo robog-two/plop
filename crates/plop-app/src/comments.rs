@@ -189,6 +189,31 @@ impl CommentSet {
     }
 }
 
+impl CommentSet {
+    /// Keeps anchors on their text after the text in `src` moved to `to`
+    /// (an offset in the text with `src` already cut out, as `drop_offset`
+    /// gives). Nothing is resolved by a move.
+    pub fn move_range(&mut self, src: &Range<usize>, to: usize) {
+        for c in &mut self.comments {
+            c.anchor = move_anchor(&c.anchor, src, to);
+        }
+    }
+}
+
+/// Where an anchor lies after the text in `src` moved to `to` (an offset in
+/// the text with `src` cut out). An anchor inside the moved text goes with
+/// it, text passed over shifts by the moved length, and an anchor that only
+/// partly overlaps the source is cut and the rest adjusted, as for an edit.
+pub fn move_anchor(anchor: &Range<usize>, src: &Range<usize>, to: usize) -> Range<usize> {
+    let len = src.end - src.start;
+    if !anchor.is_empty() && anchor.start >= src.start && anchor.end <= src.end {
+        let s = to + (anchor.start - src.start);
+        return s..s + (anchor.end - anchor.start);
+    }
+    let cut = adjust(anchor, src.start, len, 0);
+    adjust(&cut, to, 0, len)
+}
+
 /// Whether an edit replacing `removed` bytes at `start` covers all of a
 /// non-empty anchor.
 pub fn fully_removed(anchor: &Range<usize>, start: usize, removed: usize) -> bool {
@@ -412,6 +437,60 @@ pub fn edit_between(old: &str, new: &str) -> (usize, usize, usize) {
 
 #[cfg(test)]
 mod tests {
+    fn set_with(anchors: &[Range<usize>]) -> CommentSet {
+        let mut set = CommentSet::new();
+        for (i, a) in anchors.iter().enumerate() {
+            set.add(a.clone(), "c", i as i64);
+        }
+        set
+    }
+
+    fn anchors(set: &CommentSet) -> Vec<Range<usize>> {
+        set.active().into_iter().map(|c| c.anchor.clone()).collect()
+    }
+
+    #[test]
+    fn moving_text_forward_takes_its_comments_along() {
+        // "abc def ghi": move "abc " (0..4) to the end (drop at 11, so 7 once cut).
+        let mut set = set_with(&[0..3, 4..7, 8..11, 2..5]);
+        set.move_range(&(0..4), 7);
+        assert_eq!(anchors(&set), vec![7..10, 0..3, 4..7, 0..1]);
+        assert!(set.active().len() == 4);
+    }
+
+    #[test]
+    fn moving_text_back_shifts_the_passed_over_comments() {
+        // Move "ghi" (8..11) to the start.
+        let mut set = set_with(&[8..11, 0..3, 4..7, 9..10]);
+        set.move_range(&(8..11), 0);
+        assert_eq!(anchors(&set), vec![0..3, 3..6, 7..10, 1..2]);
+    }
+
+    #[test]
+    fn a_comment_beyond_the_move_stays_and_none_is_resolved() {
+        let mut set = set_with(&[12..15, 0..2]);
+        set.move_range(&(0..4), 7);
+        assert_eq!(anchors(&set), vec![12..15, 7..9]);
+        assert_eq!(set.active().len(), 2);
+    }
+
+    #[test]
+    fn a_move_counts_bytes_of_multibyte_text() {
+        // "h\u{e9}llo w\u{f6}rld": move "h\u{e9}llo " (0..7) after "w\u{f6}rld".
+        let mut set = set_with(&[1..4, 7..13]);
+        set.move_range(&(0..7), 6);
+        assert_eq!(anchors(&set), vec![7..10, 0..6]);
+    }
+
+    #[test]
+    fn a_comment_straddling_the_source_is_cut_as_an_edit_would() {
+        let mut set = set_with(&[2..6]);
+        set.move_range(&(4..8), 0);
+        let cut = adjust(&(2..6), 4, 4, 0);
+        assert_eq!(anchors(&set), vec![adjust(&cut, 0, 0, 4)]);
+        assert_eq!(set.active().len(), 1);
+    }
+
     #[test]
     fn marks_are_the_open_anchors_with_text() {
         let mut set = CommentSet::new();
