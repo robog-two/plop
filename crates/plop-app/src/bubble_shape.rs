@@ -210,7 +210,7 @@ pub fn plain_radii(w: f32, h: f32, usual: f32) -> Radii {
 pub const CONTROL_H: f32 = 22.0;
 
 /// The text field at the bottom of a comment while it is being written.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DraftLayout {
     /// The wrapped lines. One empty line when nothing is typed yet.
     pub lines: Vec<String>,
@@ -219,6 +219,10 @@ pub struct DraftLayout {
     /// Which line the caret is on and how far from the left of the text.
     pub caret_line: usize,
     pub caret_x: f32,
+    /// The byte range of each line in the text, for placing the caret from the mouse.
+    pub ranges: Vec<std::ops::Range<usize>>,
+    /// The selected pieces to paint: the line and where the piece starts and ends.
+    pub selection: Vec<(usize, f32, f32)>,
 }
 
 /// An open comment worked out once: its wrapped lines and its size.
@@ -499,7 +503,7 @@ mod tests {
 
     #[test]
     fn a_draft_adds_its_lines_and_a_gap_to_the_height() {
-        let draft = DraftLayout { lines: vec![String::new(), String::new()], placeholder: false, caret_line: 1, caret_x: 0.0 };
+        let draft = DraftLayout { lines: vec![String::new(), String::new()], placeholder: false, caret_line: 1, caret_x: 0.0, ..Default::default() };
         let reply = CommentLayout::new(vec!["a".into()], Vec::new()).with_draft(draft.clone());
         assert_eq!(reply.height, 2.0 * PAD + 3.0 * LINE + GAP);
         // A new comment has no body yet, so there is no gap above the field.
@@ -568,7 +572,7 @@ mod tests {
     #[test]
     fn a_long_draft_scrolls_to_keep_the_caret_line_in_view() {
         let lines = |n: usize| vec![String::new(); n];
-        let draft = |caret_line| DraftLayout { lines: lines(30), placeholder: false, caret_line, caret_x: 0.0 };
+        let draft = |caret_line| DraftLayout { lines: lines(30), placeholder: false, caret_line, caret_x: 0.0, ..Default::default() };
         let at_end = CommentLayout::new(Vec::new(), Vec::new()).with_draft(draft(29));
         let f = at_end.fit(MAX_HEIGHT);
         assert_eq!(f.height, 2.0 * PAD + f.body_h);

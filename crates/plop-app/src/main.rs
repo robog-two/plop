@@ -1022,7 +1022,7 @@ impl Root {
         self.editor.update(cx, |e, cx| e.set_comment_marks(marks, cx));
         let Some(hub) = self.hub.clone() else { return };
         let text = self.editor.read(cx).visible_text();
-        let writing = self.field.read(cx).draft().map(|d| (d.id, d.kind == CommentKind::Reply, d.input.text().to_string(), d.input.cursor()));
+        let writing = self.field.read(cx).draft().map(|d| (d.id, d.kind == CommentKind::Reply, d.input.text().to_string(), d.input.cursor(), d.input.anchor()));
         let cards: Vec<bubbles::CommentCard> = self
             .comments
             .active()
@@ -1036,7 +1036,7 @@ impl Root {
                 draft: writing
                     .as_ref()
                     .filter(|(id, ..)| *id == c.id)
-                    .map(|(_, reply, text, caret)| bubbles::DraftView { reply: *reply, text: text.clone(), caret: *caret }),
+                    .map(|(_, reply, text, caret, anchor)| bubbles::DraftView { reply: *reply, text: text.clone(), caret: *caret, anchor: *anchor }),
             })
             .collect();
         // An extracted bubble sits beside the paragraph it was taken from.
@@ -1209,6 +1209,21 @@ impl Root {
     /// comment or the reply, and every change is saved. A new comment with no
     /// text is taken away again. The keys go back to the document unless the
     /// user already moved to something else.
+    /// A press on the text of a comment being written, from its bubble.
+    pub(crate) fn press_draft(&mut self, at: usize, clicks: usize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.field.update(cx, |f, cx| f.press(at, clicks, extend, window, cx));
+    }
+
+    pub(crate) fn drag_draft(&mut self, at: usize, cx: &mut Context<Self>) {
+        self.field.update(cx, |f, cx| f.drag_to(at, cx));
+    }
+
+    pub(crate) fn release_draft(&mut self, cx: &mut Context<Self>) {
+        if self.field.read(cx).dragging() {
+            self.field.update(cx, |f, _| f.end_drag());
+        }
+    }
+
     fn end_draft(&mut self, post: bool, window: &mut Window, cx: &mut Context<Self>) {
         let had_keys = self.field.read(cx).focus().is_focused(window);
         let Some(draft) = self.field.update(cx, |field, cx| field.finish(cx)) else { return };

@@ -64,12 +64,33 @@ pub fn layout(title: &str, passage: &str, max_height: f32) -> Layout {
     Layout::new(title_lines, passage_lines, widths, max_height)
 }
 
+/// The width of text as a comment draft is painted: shaped by GPUI with the
+/// app's font, so the caret, the selection and the mouse agree with the
+/// letters on screen. A new comment is set in the medium weight and a reply in
+/// the regular one.
+pub fn draft_measure(system: &Arc<gpui::TextSystem>, reply: bool) -> impl Fn(&str) -> f32 {
+    use gpui::{px, FontWeight, Hsla, SharedString, TextRun, WindowTextSystem};
+    let shaper = WindowTextSystem::new(system.clone());
+    let font = gpui::Font { weight: if reply { FontWeight::NORMAL } else { FontWeight::MEDIUM }, ..plop_app::fonts::default_font() };
+    move |text: &str| {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let run = TextRun { len: text.len(), font: font.clone(), color: Hsla::default(), background_color: None, underline: None, strikethrough: None };
+        shaper
+            .shape_line(SharedString::from(text.to_string()), px(plop_app::bubble_shape::TEXT_PT), &[run], None)
+            .width()
+            .into()
+    }
+}
+
 /// Wraps a comment, its replies and the text being written, measuring with
 /// AppKit, or the text of an extracted bubble. The comment is set in a heavier weight than the replies. While
 /// something is being written there is a field below them, and otherwise a
-/// row of buttons.
-pub fn comment_layout(card: &crate::bubbles::CommentCard) -> plop_app::bubble_shape::CommentLayout {
-    use plop_app::bubble_shape::{caret_position, wrap_width, wrap_draft, CommentLayout, DraftLayout, TEXT_PT};
+/// row of buttons. The text being written is measured with GPUI when it is
+/// given the text system, as it is painted that way.
+pub fn comment_layout(card: &crate::bubbles::CommentCard, system: Option<&Arc<gpui::TextSystem>>) -> plop_app::bubble_shape::CommentLayout {
+    use plop_app::bubble_shape::{wrap_draft, wrap_width, CommentLayout, DraftLayout, TEXT_PT};
     let width = wrap_width();
     let wrap = |text: &str, weight: Weight| plop_app::popover::wrap_lines(text, width, &|s| glass::text_width(s, TEXT_PT, weight));
     // An extracted bubble holds the writer's own words in the regular weight.
@@ -81,11 +102,15 @@ pub fn comment_layout(card: &crate::bubbles::CommentCard) -> plop_app::bubble_sh
     let Some(draft) = &card.draft else { return layout.with_controls() };
     // A new comment is written in the weight it will have, and a reply in its own.
     let weight = if draft.reply { Weight::Regular } else { Weight::Semibold };
-    let measure = |s: &str| glass::text_width(s, TEXT_PT, weight);
-    let ranges = wrap_draft(&draft.text, width, &measure);
-    let (caret_line, caret_x) = caret_position(&draft.text, &ranges, draft.caret, &measure);
-    let lines = ranges.into_iter().map(|r| draft.text[r].to_string()).collect();
-    layout.with_draft(DraftLayout { lines, placeholder: draft.text.is_empty(), caret_line, caret_x })
+    let measure: Box<dyn Fn(&str) -> f32> = match system {
+        Some(system) => Box::new(draft_measure(system, draft.reply)),
+        None => Box::new(move |s: &str| glass::text_width(s, TEXT_PT, weight)),
+    };
+    let ranges = wrap_draft(&draft.text, width, &*measure);
+    let (caret_line, caret_x) = plop_app::bubble_shape::caret_position(&draft.text, &ranges, draft.caret, &*measure);
+    let selection = plop_app::textinput::selection_rects(&draft.text, &ranges, draft.caret.min(draft.anchor)..draft.caret.max(draft.anchor), &*measure);
+    let lines = ranges.iter().cloned().map(|r| draft.text[r].to_string()).collect();
+    layout.with_draft(DraftLayout { lines, placeholder: draft.text.is_empty(), caret_line, caret_x, ranges, selection })
 }
 
 pub fn build(layout: &Layout, theme: &Theme, scale: f32) -> Option<CardPictures> {

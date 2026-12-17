@@ -177,6 +177,21 @@ pub fn point_of_offset(text: &str, lines: &[Range<usize>], at: usize, line_h: f3
     (measure(&text[from..at]), i as f32 * line_h)
 }
 
+/// The pieces of a selection to paint, one per line it touches: the line, and
+/// how far from the left of the line the piece starts and ends.
+pub fn selection_rects(text: &str, lines: &[Range<usize>], sel: Range<usize>, measure: Measure) -> Vec<(usize, f32, f32)> {
+    let lines = lines_or_whole(text, lines);
+    let (a, b) = (floor_boundary(text, sel.start), floor_boundary(text, sel.end));
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let (from, to) = (a.max(line.start), b.min(line.end));
+        if from < to {
+            out.push((i, measure(&text[line.start..from]), measure(&text[line.start..to])));
+        }
+    }
+    out
+}
+
 /// Splits what is typed into lines no wider than `max_w`, as byte ranges that
 /// follow each other with nothing left out. A line breaks after the spaces
 /// that end a word, and a word that is wider than a line is cut between
@@ -614,6 +629,16 @@ mod tests {
             at = next_boundary(t, at);
         }
         assert_eq!(point_of_offset("", &[], 0, 20.0, &mono), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_selection_is_painted_in_a_piece_for_each_line() {
+        let t = "aaa bbb ccc";
+        let lines = vec![0..4, 4..8, 8..11];
+        assert_eq!(selection_rects(t, &lines, 1..6, &mono), vec![(0, 10.0, 40.0), (1, 0.0, 20.0)]);
+        assert_eq!(selection_rects(t, &lines, 5..5, &mono), vec![]);
+        assert_eq!(selection_rects(t, &lines, 0..99, &mono).len(), 3);
+        assert_eq!(selection_rects("", &[], 0..0, &mono), vec![]);
     }
 
     fn no_lines() -> Vec<Range<usize>> {

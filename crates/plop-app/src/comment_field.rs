@@ -64,13 +64,15 @@ pub enum FieldEvent {
 pub struct CommentField {
     focus: FocusHandle,
     draft: Option<Draft>,
+    /// What the press that began a drag selected, and its click count.
+    dragging: Option<(Range<usize>, usize)>,
 }
 
 impl EventEmitter<FieldEvent> for CommentField {}
 
 impl CommentField {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        CommentField { focus: cx.focus_handle(), draft: None }
+        CommentField { focus: cx.focus_handle(), draft: None, dragging: None }
     }
 
     pub fn focus(&self) -> &FocusHandle {
@@ -97,6 +99,34 @@ impl CommentField {
             cx.notify();
         }
         draft
+    }
+
+    /// A mouse press at byte offset `at` of the text: the caret goes there, or a
+    /// double click selects the word and a triple click everything, and a drag begins.
+    pub fn press(&mut self, at: usize, clicks: usize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = &mut self.draft else { return };
+        let origin = draft.input.press(at, clicks, extend);
+        self.dragging = Some((origin, clicks));
+        window.focus(&self.focus, cx);
+        window.notify_text_input_changed(&self.focus);
+        cx.emit(FieldEvent::Changed);
+        cx.notify();
+    }
+
+    /// The pointer moved to byte offset `at` with the button down.
+    pub fn drag_to(&mut self, at: usize, cx: &mut Context<Self>) {
+        let (Some(draft), Some((origin, clicks))) = (&mut self.draft, self.dragging.clone()) else { return };
+        draft.input.drag(origin, at, clicks);
+        cx.emit(FieldEvent::Changed);
+        cx.notify();
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.dragging.is_some()
+    }
+
+    pub fn end_drag(&mut self) {
+        self.dragging = None;
     }
 
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>, change: impl FnOnce(&mut Input)) {

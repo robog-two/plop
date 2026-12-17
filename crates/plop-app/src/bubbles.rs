@@ -106,6 +106,8 @@ pub struct DraftView {
     pub text: String,
     /// Where the caret is, as a byte offset into the text.
     pub caret: usize,
+    /// The other end of the selection. Equal to the caret when nothing is selected.
+    pub anchor: usize,
 }
 
 /// The cards that get a bubble: those in view, nearest the top first, at most
@@ -255,6 +257,8 @@ pub struct BubbleHub {
     raised: Option<usize>,
     /// New extracted bubbles on their way from the text to the margin.
     flights: Vec<Flight>,
+    /// For measuring the text of a comment being written the way it is painted.
+    text_system: Option<Arc<gpui::TextSystem>>,
 }
 
 /// One extracted bubble floating from the selection it was taken from to its
@@ -398,16 +402,18 @@ impl BubbleHub {
                 }
             })
             .collect();
-        BubbleHub { bubbles, parent: None, anchors: Anchors::default(), driver: None, tick_pending: false, gate: TypingGate::default(), started: Instant::now(), sample, searcher: None, dismissed_here: HashSet::new(), motion: Motion::new(total), comment_cards: Vec::new(), card_max_height: POPOVER_MAX_HEIGHT, glue: Glue::default(), one: OpenOne::default(), raised: None, flights: Vec::new() }
+        BubbleHub { bubbles, parent: None, anchors: Anchors::default(), driver: None, tick_pending: false, gate: TypingGate::default(), started: Instant::now(), sample, searcher: None, dismissed_here: HashSet::new(), motion: Motion::new(total), comment_cards: Vec::new(), card_max_height: POPOVER_MAX_HEIGHT, glue: Glue::default(), one: OpenOne::default(), raised: None, flights: Vec::new(), text_system: None }
     }
 
     /// Opens the eight bubble windows and attaches them to the document window.
     pub fn start(parent: WindowHandle<Root>, cx: &mut App) -> Entity<BubbleHub> {
         let hub = cx.new(|_| BubbleHub::new());
         let parent_ns = parent.update(cx, |_, window, _| platform::ns_window(window)).ok().flatten();
+        let system = cx.text_system().clone();
         hub.update(cx, |h, _| {
             h.parent = parent_ns;
             h.driver = Some(parent);
+            h.text_system = Some(system);
         });
         // The offscreen snapshots lay a window out at the size it was opened
         // with, so they open it as large as it ever gets.
@@ -434,7 +440,7 @@ impl BubbleHub {
                     window_background: WindowBackgroundAppearance::Transparent,
                     ..Default::default()
                 },
-                move |_, cx| cx.new(|_| BubbleView { hub: view_hub, index, revision: 0, key: None, pictures: None, pictures_task: None, comment_scroll: ScrollHandle::new(), comment_seen: std::cell::Cell::new(NO_COMMENT), comment_droplet: Default::default() }),
+                move |_, cx| cx.new(|_| BubbleView { hub: view_hub, index, revision: 0, key: None, pictures: None, pictures_task: None, comment_scroll: ScrollHandle::new(), comment_seen: std::cell::Cell::new(NO_COMMENT), comment_droplet: Default::default(), draft_area: Default::default() }),
             );
             let hub = hub.clone();
             cx.spawn(async move |cx| {
@@ -805,7 +811,7 @@ impl BubbleHub {
             // Typing changes the comment on every key. It stays open while that
             // goes on, and lets go of the pointer once the writing is over.
             let finished = b.comment.as_ref().is_some_and(|f| f.card.draft.is_some()) && card.draft.is_none();
-            let layout = card::comment_layout(&card);
+            let layout = card::comment_layout(&card, self.text_system.as_ref());
             b.comment = Some(Arc::new(CommentFace { card, layout }));
             b.active = true;
             b.dismissed = false;
@@ -845,6 +851,42 @@ impl BubbleHub {
         // The document hands its comments back to this hub, so it runs after this update.
         cx.defer(move |cx| {
             driver.update(cx, |root, window, cx| root.start_reply(id, window, cx)).ok();
+        });
+    }
+
+    /// The text being written in a comment bubble, where a point lies in it.
+    fn draft_offset(&self, index: usize, at: (f32, f32)) -> Option<usize> {
+        let face = self.bubbles[index].comment.as_ref()?;
+        let (draft, view) = (face.layout.draft.as_ref()?, face.card.draft.as_ref()?);
+        let system = self.text_system.as_ref()?;
+        let measure = card::draft_measure(system, view.reply);
+        Some(plop_app::textinput::offset_at_point(&view.text, &draft.ranges, at.0, at.1, bubble_shape::LINE, &measure))
+    }
+
+    /// A press on the text being written: the document, which holds the
+    /// field, places the caret or selects a word or a paragraph.
+    pub fn press_draft(&mut self, index: usize, at: (f32, f32), clicks: usize, extend: bool, cx: &mut Context<Self>) {
+        let Some(offset) = self.draft_offset(index, at) else { return };
+        let Some(driver) = self.driver else { return };
+        cx.defer(move |cx| {
+            driver.update(cx, |root, window, cx| root.press_draft(offset, clicks, extend, window, cx)).ok();
+        });
+    }
+
+    /// The pointer moved with the button down over the text being written.
+    pub fn drag_draft(&mut self, index: usize, at: (f32, f32), cx: &mut Context<Self>) {
+        let Some(driver) = self.driver else { return };
+        let Some(offset) = self.draft_offset(index, at) else { return };
+        cx.defer(move |cx| {
+            driver.update(cx, |root, _, cx| root.drag_draft(offset, cx)).ok();
+        });
+    }
+
+    /// The button went up: a drag in the text ends.
+    pub fn release_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(driver) = self.driver else { return };
+        cx.defer(move |cx| {
+            driver.update(cx, |root, _, cx| root.release_draft(cx)).ok();
         });
     }
 
@@ -1180,6 +1222,8 @@ pub struct BubbleView {
     comment_seen: std::cell::Cell<(CardKey, usize, (usize, usize, u32))>,
     /// The glass droplet of a comment or extracted bubble, with what it was made for.
     comment_droplet: std::cell::RefCell<Option<(CommentDropletKey, Arc<RenderImage>)>>,
+    /// Where the text being written was last painted, so the pointer can be mapped to a character.
+    draft_area: std::rc::Rc<std::cell::Cell<Bounds<gpui::Pixels>>>,
 }
 
 type CommentDropletKey = (droplet::Tint, String, GlassKey);
@@ -1494,7 +1538,7 @@ impl BubbleView {
         let (alpha_top, alpha_bottom) = bubble_shape::face_alphas(theme.dark);
         let r = if idea { bubble_shape::plain_radii(fw, fh, usual) } else { bubble_shape::comment_radii(fw, fh, usual, side) };
         let (hover_hub, reply_hub, resolve_hub) = (hub.clone(), hub.clone(), hub.clone());
-        let scroll_hub = hub;
+        let scroll_hub = hub.clone();
         // At rest the bubble is the same fisheye glass droplet as the other
         // bubbles, in yellow or violet, with the start of its text bent inside.
         let tint = if idea { droplet::Tint::Violet } else { droplet::Tint::Yellow };
@@ -1557,14 +1601,54 @@ impl BubbleView {
             let lines = div()
                 .when(draft.placeholder, |s| s.opacity(0.7))
                 .children(draft.lines.iter().map(|text| line(&if draft.placeholder { hint.clone() } else { text.clone() })));
+            // The selected text is shaded behind the letters.
+            let shading = draft.selection.iter().map(|&(row, x0, x1)| {
+                div()
+                    .absolute()
+                    .left(px(x0))
+                    .top(px(row as f32 * bubble_shape::LINE))
+                    .w(px(x1 - x0))
+                    .h(px(bubble_shape::LINE))
+                    .bg(theme.selection)
+            });
+            // The mouse places the caret and selects, from the same shaping as the paint.
+            let (area, down_hub, move_hub, up_hub) = (self.draft_area.clone(), hub.clone(), hub.clone(), hub.clone());
+            let (down_area, move_area) = (area.clone(), area.clone());
+            let tracker = canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    area.set(bounds);
+                    let (hub, area) = (move_hub.clone(), move_area.clone());
+                    window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Capture && event.pressed_button == Some(gpui::MouseButton::Left) {
+                            let at = event.position - area.get().origin;
+                            hub.update(cx, |h, cx| h.drag_draft(index, (at.x.into(), at.y.into()), cx));
+                        }
+                    });
+                    let hub = up_hub.clone();
+                    window.on_mouse_event(move |_: &gpui::MouseUpEvent, _, _, cx| {
+                        hub.update(cx, |h, cx| h.release_draft(cx));
+                    });
+                },
+            )
+            .absolute()
+            .size_full();
             div()
                 .id(("draft", index))
                 .role(Role::TextInput)
                 .aria_label(label)
                 .relative()
                 .font_weight(weight)
+                .cursor_text()
+                .on_mouse_down(gpui::MouseButton::Left, move |event: &gpui::MouseDownEvent, _, cx| {
+                    let at = event.position - down_area.get().origin;
+                    let (at, clicks, extend) = ((at.x.into(), at.y.into()), event.click_count, event.modifiers.shift);
+                    down_hub.update(cx, |h, cx| h.press_draft(index, at, clicks, extend, cx));
+                })
+                .child(tracker)
+                .children(shading)
                 .child(lines)
-                .child(caret)
+                .children(draft.selection.is_empty().then_some(caret))
         });
         // Quiet text buttons, like the ones on the other bubbles.
         let controls = layout.controls.then(|| {
