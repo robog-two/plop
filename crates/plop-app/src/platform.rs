@@ -1018,7 +1018,9 @@ pub fn pop_up(entries: &[PopEntry], at: Option<(f64, f64)>) -> Option<isize> {
         // Our own enabled state is used, not AppKit's guess from the responder chain.
         let _: () = msg_send![&*menu, setAutoenablesItems: Bool::NO];
 
-        let palette_len = entries.iter().take_while(|e| matches!(e, PopEntry::Item(i) if i.symbol.is_some())).count();
+        // The icon row is the first run of items with a symbol. Notes before it are plain rows.
+        let first = entries.iter().position(|e| matches!(e, PopEntry::Item(i) if i.symbol.is_some())).unwrap_or(entries.len());
+        let palette_len = entries[first..].iter().take_while(|e| matches!(e, PopEntry::Item(i) if i.symbol.is_some())).count();
         let mut index = 0;
         if palette_len > 0 {
             // The palette presentation style needs macOS 14.
@@ -1031,16 +1033,23 @@ pub fn pop_up(entries: &[PopEntry], at: Option<(f64, f64)>) -> Option<isize> {
                     let _: () = msg_send![&*palette, setSelectionMode: any];
                 }
                 let _: () = msg_send![&*palette, setAutoenablesItems: Bool::NO];
-                for entry in &entries[..palette_len] {
+                for entry in &entries[first..first + palette_len] {
                     if let PopEntry::Item(item) = entry {
                         let it = make_item(item, &target, true);
                         let _: () = msg_send![&*palette, addItem: &*it];
                     }
                 }
+                for entry in &entries[..first] {
+                    let it: Retained<AnyObject> = match entry {
+                        PopEntry::Item(item) => make_item(item, &target, false),
+                        PopEntry::Separator => msg_send![class!(NSMenuItem), separatorItem],
+                    };
+                    let _: () = msg_send![&*menu, addItem: &*it];
+                }
                 let holder: Retained<AnyObject> = msg_send![class!(NSMenuItem), new];
                 let _: () = msg_send![&*holder, setSubmenu: &*palette];
                 let _: () = msg_send![&*menu, addItem: &*holder];
-                index = palette_len;
+                index = first + palette_len;
             }
         }
         // Plain items, with checkmarks, for anything not shown in the palette.

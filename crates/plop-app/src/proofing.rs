@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use plop_check::Finding;
+use plop_check::{Finding, Help};
 
 /// A problem to underline, as a range of the document's visible text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +16,8 @@ pub struct Mark {
     pub range: Range<usize>,
     /// A misspelled word, drawn in the brand color. Anything else is drawn in blue.
     pub spelling: bool,
+    /// What to say about it and what could replace it.
+    pub help: Arc<Help>,
 }
 
 /// How long the text must be left alone before it is checked.
@@ -115,7 +117,7 @@ pub fn run(
                 cache.insert(part, found)
             }
         };
-        marks.extend(found.iter().map(|f| Mark { range: piece.start + f.range.start..piece.start + f.range.end, spelling: f.spelling }));
+        marks.extend(found.iter().map(|f| Mark { range: piece.start + f.range.start..piece.start + f.range.end, spelling: f.spelling, help: f.help.clone() }));
     }
     let keep: HashSet<&str> = pieces.iter().map(|p| &text[p.clone()]).collect();
     cache.retain_only(&keep);
@@ -145,7 +147,7 @@ pub fn shift_marks(marks: &[Mark], start: usize, removed: usize, inserted: usize
                 Some(m.clone())
             } else if m.range.start >= end {
                 let shift = |p: usize| p + inserted - removed;
-                Some(Mark { range: shift(m.range.start)..shift(m.range.end), spelling: m.spelling })
+                Some(Mark { range: shift(m.range.start)..shift(m.range.end), spelling: m.spelling, help: m.help.clone() })
             } else {
                 None
             }
@@ -168,6 +170,69 @@ pub fn visible<'a>(marks: &'a [Mark], text: &'a str, caret: Option<usize>, holdi
 /// Whether the word at the caret is still held back, given when the text last changed.
 pub fn holding(last_edit: Option<Instant>, now: Instant) -> bool {
     last_edit.is_some_and(|t| now.saturating_duration_since(t) < CARET_HOLD)
+}
+
+/// What the right-click menu says about a marked range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProofMenu {
+    pub range: Range<usize>,
+    /// The marked text when the menu opened, to notice a change before replacing it.
+    pub original: String,
+    pub spelling: bool,
+    pub message: String,
+    pub fixes: Vec<String>,
+}
+
+/// One line at the top of the right-click menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Line {
+    /// A note that cannot be chosen, from a string key.
+    Key(&'static str),
+    /// A note that cannot be chosen, in Harper's words.
+    Text(String),
+    /// A replacement that can be chosen, by its place in `fixes`.
+    Fix(usize),
+}
+
+impl ProofMenu {
+    /// The lines to show: what is wrong, then how to fix it.
+    pub fn lines(&self) -> Vec<Line> {
+        let mut out = Vec::new();
+        if self.spelling {
+            out.push(Line::Key("proof.spelling"));
+        } else if self.message.is_empty() {
+            out.push(Line::Key("proof.grammar"));
+        } else {
+            out.push(Line::Text(self.message.clone()));
+        }
+        if self.fixes.is_empty() {
+            out.push(Line::Key(if self.spelling { "proof.no_spelling_fix" } else { "proof.no_fix" }));
+        } else {
+            out.push(Line::Key("proof.replace_with"));
+            out.extend((0..self.fixes.len()).map(Line::Fix));
+        }
+        out
+    }
+
+    /// The edit that applies fix `index` to `text`: the range to replace and
+    /// its new text. None when the text there is no longer what was marked.
+    pub fn edit(&self, text: &str, index: usize) -> Option<(Range<usize>, String)> {
+        let fix = self.fixes.get(index)?;
+        (text.get(self.range.clone())? == self.original).then(|| (self.range.clone(), fix.clone()))
+    }
+}
+
+/// The menu for a click or selection `target` (an empty range is a caret)
+/// that lies inside one of the marks.
+pub fn menu_for(marks: &[Mark], text: &str, target: Range<usize>) -> Option<ProofMenu> {
+    let mark = visible(marks, text, None, false).find(|m| m.range.start <= target.start && target.end <= m.range.end)?;
+    Some(ProofMenu {
+        range: mark.range.clone(),
+        original: text[mark.range.clone()].to_string(),
+        spelling: mark.spelling,
+        message: mark.help.message.clone(),
+        fixes: mark.help.fixes.clone(),
+    })
 }
 
 /// The checking state of one document window. It starts off for every
@@ -215,11 +280,11 @@ mod tests {
     use super::*;
 
     fn found(range: Range<usize>, spelling: bool) -> Finding {
-        Finding { range, spelling }
+        Finding { range, spelling, help: Arc::default() }
     }
 
     fn mark(range: Range<usize>, spelling: bool) -> Mark {
-        Mark { range, spelling }
+        Mark { range, spelling, help: Arc::default() }
     }
 
     #[test]
@@ -405,6 +470,51 @@ mod tests {
         assert!(!s.on && s.last_edit.is_none());
         assert!(!s.accepts(pending), "a result on its way is dropped");
         assert!(!s.accepts(s.revision), "and nothing is accepted while off");
+    }
+
+    fn helped(range: Range<usize>, spelling: bool, message: &str, fixes: &[&str]) -> Mark {
+        let help = Help { message: message.into(), fixes: fixes.iter().map(|f| f.to_string()).collect() };
+        Mark { range, spelling, help: Arc::new(help) }
+    }
+
+    #[test]
+    fn a_click_inside_a_mark_gets_its_menu_and_elsewhere_gets_none() {
+        let text = "a teh b";
+        let marks = [helped(2..5, true, "", &["the", "tea"])];
+        let menu = menu_for(&marks, text, 3..3).unwrap();
+        assert_eq!((menu.range.clone(), menu.original.as_str()), (2..5, "teh"));
+        assert!(menu_for(&marks, text, 2..5).is_some(), "the whole word selected");
+        assert!(menu_for(&marks, text, 5..5).is_some(), "caret at the end of the word");
+        assert!(menu_for(&marks, text, 0..0).is_none());
+        assert!(menu_for(&marks, text, 1..4).is_none(), "a selection leaving the mark");
+        assert!(menu_for(&[helped(0..99, true, "", &[])], text, 0..0).is_none(), "marks off the text");
+    }
+
+    #[test]
+    fn a_misspelling_explains_then_lists_the_words() {
+        let menu = menu_for(&[helped(2..5, true, "", &["the", "tea"])], "a teh b", 2..2).unwrap();
+        assert_eq!(menu.lines(), vec![Line::Key("proof.spelling"), Line::Key("proof.replace_with"), Line::Fix(0), Line::Fix(1)]);
+        let none = menu_for(&[helped(2..5, true, "", &[])], "a teh b", 2..2).unwrap();
+        assert_eq!(none.lines(), vec![Line::Key("proof.spelling"), Line::Key("proof.no_spelling_fix")]);
+    }
+
+    #[test]
+    fn a_grammar_problem_shows_its_message_then_its_fixes() {
+        let menu = menu_for(&[helped(2..4, false, "Use a here.", &["a"])], "x an y", 2..2).unwrap();
+        assert_eq!(menu.lines(), vec![Line::Text("Use a here.".into()), Line::Key("proof.replace_with"), Line::Fix(0)]);
+        let bare = menu_for(&[helped(2..4, false, "", &[])], "x an y", 2..2).unwrap();
+        assert_eq!(bare.lines(), vec![Line::Key("proof.grammar"), Line::Key("proof.no_fix")]);
+    }
+
+    #[test]
+    fn applying_a_fix_replaces_the_marked_text_only_while_it_is_unchanged() {
+        let text = "a teh b";
+        let menu = menu_for(&[helped(2..5, true, "", &["the", ""])], text, 2..2).unwrap();
+        assert_eq!(menu.edit(text, 0), Some((2..5, "the".to_string())));
+        assert_eq!(menu.edit(text, 1), Some((2..5, String::new())), "a removal");
+        assert_eq!(menu.edit(text, 2), None);
+        assert_eq!(menu.edit("a xyz b", 0), None, "the text changed since");
+        assert_eq!(menu.edit("a", 0), None);
     }
 
     #[test]

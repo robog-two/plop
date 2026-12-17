@@ -951,7 +951,15 @@ impl Editor {
             }
         }
         let context = self.context_state(cx);
-        crate::show_context_menu(window.window_handle(), context, cx);
+        let proof = if self.proofing { proofing::menu_for(&self.proof_marks, &self.doc.vis, self.sel.clone()) } else { None };
+        crate::show_context_menu(window.window_handle(), context, proof, cx);
+    }
+
+    /// Applies one suggestion from the right-click menu as a normal edit.
+    pub fn apply_proof_fix(&mut self, menu: &proofing::ProofMenu, index: usize, window: &Window, cx: &mut Context<Self>) {
+        if let Some((range, text)) = menu.edit(&self.doc.vis, index) {
+            self.replace_range(range, &text, window, cx);
+        }
     }
 
     /// What the right-click menu shows for the current selection and clipboard.

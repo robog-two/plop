@@ -1796,9 +1796,17 @@ fn install_menus(cx: &mut App, document_open: bool, format: menu::Format) {
     .detach();
 }
 
+/// What a row of the right-click menu does when chosen.
+#[derive(Clone, Copy)]
+enum Choice {
+    None,
+    Command(Command),
+    Fix(usize),
+}
+
 /// Shows the right-click menu for a window, after the current update is over,
 /// then runs the chosen command on that window with the same actions as the menu bar.
-fn show_context_menu(window: gpui::AnyWindowHandle, context: menu::ContextState, cx: &mut App) {
+fn show_context_menu(window: gpui::AnyWindowHandle, context: menu::ContextState, proof: Option<plop_app::proofing::ProofMenu>, cx: &mut App) {
     cx.spawn(async move |cx| {
         let mut context = context;
         // Reopening in place keeps the menu where it was, and nothing animates.
@@ -1806,6 +1814,32 @@ fn show_context_menu(window: gpui::AnyWindowHandle, context: menu::ContextState,
         loop {
             let mut commands = Vec::new();
             let mut entries = Vec::new();
+            // What is wrong with the marked text and how to fix it comes first.
+            if let Some(proof) = &proof {
+                use plop_app::proofing::Line;
+                let word = proof.original.as_str();
+                for line in proof.lines() {
+                    let (title, choice, enabled) = match line {
+                        Line::Key(key) => (label(key), None, false),
+                        Line::Text(text) => (text, None, false),
+                        Line::Fix(i) => {
+                            let fix = &proof.fixes[i];
+                            let title = if fix.is_empty() { tf("proof.remove", &[("word", word)]) } else { fix.clone() };
+                            (title, Some(i), true)
+                        }
+                    };
+                    entries.push(platform::PopEntry::Item(platform::PopItem {
+                        title,
+                        tag: commands.len() as isize,
+                        enabled,
+                        checked: false,
+                        symbol: None,
+                    }));
+                    commands.push(choice.map_or(Choice::None, Choice::Fix));
+                }
+                entries.push(platform::PopEntry::Separator);
+                commands.push(Choice::None);
+            }
             for entry in menu::context_menu(context) {
                 match entry {
                     Entry::Item(i) => {
@@ -1821,15 +1855,31 @@ fn show_context_menu(window: gpui::AnyWindowHandle, context: menu::ContextState,
                             checked: i.checked,
                             symbol,
                         }));
-                        commands.push(i.command);
+                        commands.push(Choice::Command(i.command));
                     }
-                    _ => entries.push(platform::PopEntry::Separator),
+                    _ => {
+                        entries.push(platform::PopEntry::Separator);
+                        commands.push(Choice::None);
+                    }
                 }
             }
             // No App borrow is held here, so the menu's own event loop is safe.
             // Escape or a click elsewhere ends it with no choice.
             let Some(tag) = platform::pop_up(&entries, Some(at)) else { return };
-            let Some(command) = usize::try_from(tag).ok().and_then(|i| commands.get(i).copied()) else { return };
+            let command = match usize::try_from(tag).ok().and_then(|i| commands.get(i).copied()) {
+                Some(Choice::Command(command)) => command,
+                Some(Choice::Fix(index)) => {
+                    if let Some(proof) = proof.clone() {
+                        cx.update(|cx| {
+                            window
+                                .downcast::<Root>()
+                                .and_then(|w| w.update(cx, |root, window, cx| root.editor.update(cx, |e, cx| e.apply_proof_fix(&proof, index, window, cx))).ok())
+                        });
+                    }
+                    return;
+                }
+                _ => return,
+            };
             let keep_open = menu::keeps_menu_open(command);
             let (sender, done) = futures::channel::oneshot::channel();
             cx.update(|cx| {

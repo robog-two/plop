@@ -153,6 +153,14 @@ words_many = "{count} words"
 pages_one = "About {count} page"
 pages_many = "About {count} pages"
 
+[proof]
+spelling = "Possible misspelling"
+grammar = "Possible grammar problem"
+replace_with = "Replace with"
+no_spelling_fix = "No suggestions for this word"
+no_fix = "No suggested fix"
+remove = "Remove {word}"
+
 [export]
 failed = "Couldn't export {name}. {problem}"
 no_pdf = "The PDF could not be made."
