@@ -312,6 +312,24 @@ pub enum ChildChange {
     Keep,
 }
 
+/// What a window held before a bubble operation, for `should_restore_front`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrontState {
+    pub key: bool,
+    pub main: bool,
+    pub app_active: bool,
+}
+
+/// Whether a window that held the front before adding, removing or closing a
+/// child window has lost it and must be brought forward again. Those calls can
+/// send the parent behind other apps' windows and take its key status while
+/// the app stays active. A window that was not in front is left alone, and so
+/// is one that is not in front because the user switched apps meanwhile.
+pub fn should_restore_front(before: FrontState, after: FrontState) -> bool {
+    let was_front = before.app_active && (before.key || before.main);
+    was_front && after.app_active && !after.key
+}
+
 /// Only a bubble that is shown is a child window. A window capture covers the
 /// window and every child, so a hidden bubble must not be one.
 pub fn child_change(is_child: bool, visible: bool) -> ChildChange {
@@ -1952,6 +1970,20 @@ fn to_raise(raised: Option<usize>, front: Option<usize>) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    fn st(key: bool, main: bool, app_active: bool) -> FrontState {
+        FrontState { key, main, app_active }
+    }
+
+    #[test]
+    fn front_is_restored_only_when_a_front_window_lost_key_in_an_active_app() {
+        assert!(should_restore_front(st(true, true, true), st(false, false, true)));
+        assert!(should_restore_front(st(false, true, true), st(false, true, true)));
+        assert!(!should_restore_front(st(true, true, true), st(true, true, true)));
+        assert!(!should_restore_front(st(false, false, true), st(false, false, true)));
+        assert!(!should_restore_front(st(true, true, false), st(false, false, false)));
+        assert!(!should_restore_front(st(true, true, true), st(false, false, false)));
+    }
+
     fn idea(id: u64, row: usize) -> CommentCard {
         CommentCard { kind: CardKind::Idea, id, row, body: String::new(), replies: Vec::new(), draft: None }
     }

@@ -377,6 +377,31 @@ pub fn make_borderless(window: NsWindow) {
     }
 }
 
+use crate::bubbles::FrontState;
+
+fn front_state(window: NsWindow) -> FrontState {
+    unsafe {
+        let main: Bool = msg_send![window, isMainWindow];
+        FrontState { key: is_key_window(window), main: main.as_bool(), app_active: is_active_app() }
+    }
+}
+
+/// Runs an operation that adds, removes, orders in or closes a child window,
+/// and puts `parent` back in front if the operation took the front from it.
+pub fn with_front_guard<R>(parent: NsWindow, operation: impl FnOnce() -> R) -> R {
+    if parent.is_null() {
+        return operation();
+    }
+    let before = front_state(parent);
+    let result = operation();
+    if crate::bubbles::should_restore_front(before, front_state(parent)) {
+        unsafe {
+            let _: () = msg_send![parent, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
+        }
+    }
+    result
+}
+
 /// Makes a pop up window into a bubble that belongs to `parent`: normal level,
 /// behind other apps whenever the parent is, no shadow, and never key or main,
 /// so a click cannot take the keyboard from the document.
@@ -402,8 +427,10 @@ pub fn attach_bubble(bubble: NsWindow, parent: NsWindow) {
         // it in; taking it out again leaves it on screen, hidden by its
         // alpha, and not a child (a capture would stretch to it).
         let _: () = msg_send![bubble, setAlphaValue: 0.0f64];
-        let _: () = msg_send![parent, addChildWindow: bubble, ordered: NS_WINDOW_ABOVE];
-        let _: () = msg_send![parent, removeChildWindow: bubble];
+        with_front_guard(parent, || {
+            let _: () = msg_send![parent, addChildWindow: bubble, ordered: NS_WINDOW_ABOVE];
+            let _: () = msg_send![parent, removeChildWindow: bubble];
+        });
     }
 }
 
@@ -425,8 +452,10 @@ pub fn raise_above(window: NsWindow, parent: NsWindow) {
         if !is_active_app() {
             return;
         }
-        let _: () = msg_send![parent, removeChildWindow: window];
-        let _: () = msg_send![parent, addChildWindow: window, ordered: NS_WINDOW_ABOVE];
+        with_front_guard(parent, || {
+            let _: () = msg_send![parent, removeChildWindow: window];
+            let _: () = msg_send![parent, addChildWindow: window, ordered: NS_WINDOW_ABOVE];
+        });
     }
 }
 
@@ -455,10 +484,13 @@ pub fn window_number(window: NsWindow) -> isize {
 pub fn close(window: NsWindow) {
     unsafe {
         let parent: *mut AnyObject = msg_send![window, parentWindow];
-        if !parent.is_null() {
-            let _: () = msg_send![parent, removeChildWindow: window];
-        }
-        let _: () = msg_send![window, close];
+        let owner = BUBBLE_PARENTS.with(|m| m.borrow().get(&(window as usize)).copied()).map_or(parent, |p| p as *mut AnyObject);
+        with_front_guard(owner, || {
+            if !parent.is_null() {
+                let _: () = msg_send![parent, removeChildWindow: window];
+            }
+            let _: () = msg_send![window, close];
+        });
         BUBBLE_PARENTS.with(|m| m.borrow_mut().remove(&(window as usize)));
     }
 }
@@ -493,6 +525,7 @@ fn set_visible_now(window: NsWindow, presence: crate::bubbles::Presence) {
         let attached = !parent.is_null();
         let owner = BUBBLE_PARENTS.with(|m| m.borrow().get(&(window as usize)).copied()).map_or(parent, |p| p as *mut AnyObject);
                 let change = crate::bubbles::child_change(attached, presence.child);
+        with_front_guard(owner, || {
         if change == crate::bubbles::ChildChange::Remove && attached {
             // The window stays ordered in, only transparent: ordering it out
             // would stop GPUI's display link and a later add would not bring
@@ -504,6 +537,7 @@ fn set_visible_now(window: NsWindow, presence: crate::bubbles::Presence) {
         if change == crate::bubbles::ChildChange::Add && !owner.is_null() {
             let _: () = msg_send![owner, addChildWindow: window, ordered: NS_WINDOW_ABOVE];
         }
+        });
     }
 }
 
@@ -1071,7 +1105,13 @@ pub fn pop_up(entries: &[PopEntry], at: Option<(f64, f64)>) -> Option<isize> {
             Some((x, y)) => NSPoint::new(x, y),
             None => msg_send![class!(NSEvent), mouseLocation],
         };
-        let _: Bool = msg_send![&*menu, popUpMenuPositioningItem: None::<&AnyObject>, atLocation: at, inView: None::<&AnyObject>];
+        // The window that is key before the menu opens must still be in front
+        // when it closes (tracking ends before the chosen action runs).
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let front: *mut AnyObject = msg_send![app, keyWindow];
+        with_front_guard(front, || {
+            let _: Bool = msg_send![&*menu, popUpMenuPositioningItem: None::<&AnyObject>, atLocation: at, inView: None::<&AnyObject>];
+        });
         // The target stays alive until tracking has ended.
         drop(menu);
         drop(target);
